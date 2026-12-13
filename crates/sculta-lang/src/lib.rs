@@ -242,6 +242,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         ),
         "scene" => Ok(
             "Sculta-Pipe // Multi-Object Scene Graph, Hierarchy & Instancing:\n\
+             - `marker(\"hand_socket\", at=(x,y,z), rot=(rx,ry,rz))` — named empty node in `--scene` GLB (Godot `Node3D`: attach points, spawn points); rot is Euler degrees like `rot()`\n\
              - `part = expr | group(\"pavilion/drum\")` or `group(\"pavilion/drum\", [\"a\", \"b\"])` — build nested glTF parents. Both forms accept pivot=\"origin\" (default), \"base\", \"center\" or (x,y,z) in world units. Bounds include all descendants.\n\
              - `inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=..., group=\"pavilion/grille\", name=\"bar\")` — spawn lightweight instances sharing 1 `Arc<PolyMesh>` prototype (O(1) RAM, 1-line observe summary, shared glTF mesh).\n\
              - `part | decal_anchor(\"label\", size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=\"foil_sticker\")` — attach an OBB decal projection frame (auto-transforms with part & exports in glTF `extras` / `asset.extras.sculta_decals`).\n\

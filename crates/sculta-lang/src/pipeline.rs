@@ -654,6 +654,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "between" => 2,
         "tangents" => 4,
         "decal_anchor" | "anchor" => 6,
+        "marker" => 3,
         _ => return None,
     })
 }
@@ -778,6 +779,7 @@ const CALL_NAMES: &[&str] = &[
     "tangents",
     "decal_anchor",
     "anchor",
+    "marker",
     "sqrt",
     "sin",
     "cos",
@@ -978,6 +980,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "decal_anchor" | "anchor" => &[
             "part", "name", "size", "at", "origin", "normal", "up", "mode",
         ],
+        "marker" => &["name", "at", "pos", "rot", "rotate"],
         _ => return None,
     })
 }
@@ -2751,6 +2754,27 @@ impl<'a> Parser<'a> {
                 )?;
                 self.scene
                     .add_part_decal_anchor(part_opt, anchor)
+                    .map_err(|e| self.map_scene_err(&ctx, e))?;
+                return Ok(Val::Bool(true));
+            }
+            "marker" => {
+                let mname = kw
+                    .get("name")
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: marker(name, at=(x,y,z), rot=(rx,ry,rz)) needs a name"))?
+                    .as_str(&ctx)?
+                    .to_string();
+                let v3 = |keys: &[&str], idx: usize| -> Result<Option<Vec3>, String> {
+                    keys.iter()
+                        .find_map(|k| kw.get(*k))
+                        .or_else(|| pos.get(idx))
+                        .map(|v| v.as_vec3(&ctx))
+                        .transpose()
+                };
+                let at = v3(&["at", "pos"], 1)?.unwrap_or(Vec3::ZERO);
+                let rot_deg = v3(&["rot", "rotate"], 2)?.unwrap_or(Vec3::ZERO);
+                self.scene
+                    .set_marker(&mname, sculta_core::SceneMarker { at, rot_deg })
                     .map_err(|e| self.map_scene_err(&ctx, e))?;
                 return Ok(Val::Bool(true));
             }
