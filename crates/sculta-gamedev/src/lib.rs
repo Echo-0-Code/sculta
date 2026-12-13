@@ -16,6 +16,7 @@ pub mod qa;
 pub mod qem_policy;
 pub mod sdf_ao;
 pub mod sidecar;
+pub mod textures;
 pub mod trim;
 pub mod uv_policy;
 pub mod uvs;
@@ -51,6 +52,7 @@ pub use sidecar::{
     split_kit_scene, AssetManifest, BatchItemResult, BatchOptions, BatchReport, ManifestSocket,
     SplitKitOptions, SplitKitReport, SplitPartResult,
 };
+pub use textures::TextureSet;
 pub use trim::{project_trim_sheet_uv0, TrimSheetLayout, TrimSheetReport, TrimStrip};
 pub use uvs::{
     apply_box_uv0, compute_triangle_tangents, generate_lightmap_uv1, measure_texel_density,

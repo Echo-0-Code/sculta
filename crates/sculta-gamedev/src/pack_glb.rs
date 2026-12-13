@@ -25,6 +25,7 @@ use crate::materials::{
     build_palette_uv_atlas, MaterialVariant, PaletteAtlas, PaletteAtlasSummary,
 };
 use crate::normals::{compute_face_weighted_normals, DEFAULT_FWN_POWER, DEFAULT_FWN_SMOOTH_DEG};
+use crate::textures::TextureSet;
 use crate::trim::{project_trim_sheet_uv0, TrimSheetLayout, TrimSheetReport};
 use crate::uvs::{
     compute_triangle_tangents, generate_lightmap_uv1, measure_texel_density, project_box_uv0,
@@ -74,6 +75,8 @@ pub struct CompileOptions {
     /// Maximum vertices per convex hull (default `32` for PhysX/Jolt/UE5 `UCX_` fast-path).
     pub max_hull_verts: usize,
     pub concavity_threshold: f64,
+    /// PBR texture sets that replace the flat colour of the material with the same name.
+    pub texture_sets: Vec<TextureSet>,
     /// Named attachment sockets (`SOCKET_<name>`).
     pub sockets: Vec<SocketSpec>,
     /// Write collider nodes into the `.glb`. Turned off when a Godot `.tscn` sidecar
@@ -119,6 +122,7 @@ impl CompileOptions {
             concavity_threshold: 0.08,
             sockets: Vec::new(),
             embed_colliders: true,
+            texture_sets: Vec::new(),
             unlit: false,
             weighted_normals: false,
             weighted_normal_power: DEFAULT_FWN_POWER,
@@ -296,6 +300,9 @@ struct GlbBuilder {
     extensions_used: Vec<String>,
     extensions_required: Vec<String>,
     variant_names: Vec<String>,
+    texture_sets: Vec<TextureSet>,
+    /// glTF texture indices per texture set, filled on first use.
+    set_textures: Vec<Option<[Option<usize>; 3]>>,
 }
 
 impl GlbBuilder {
@@ -313,7 +320,41 @@ impl GlbBuilder {
             extensions_used: Vec::new(),
             extensions_required: Vec::new(),
             variant_names: Vec::new(),
+            texture_sets: Vec::new(),
+            set_textures: Vec::new(),
         }
+    }
+
+    /// Texture indices `[base colour, normal, ORM]` for set `i`, with a tiling sampler.
+    fn textures_for_set(&mut self, i: usize) -> [Option<usize>; 3] {
+        if let Some(done) = self.set_textures[i] {
+            return done;
+        }
+        let set = self.texture_sets[i].clone();
+        // Sampler 0 is the clamped default the baked-map paths rely on.
+        if self.samplers.is_empty() {
+            self.samplers.push(json!({
+                "magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071
+            }));
+        }
+        let repeat = self.samplers.len();
+        self.samplers.push(json!({
+            "magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497
+        }));
+        let maps = [
+            ("basecolor", set.base_color),
+            ("normal", set.normal),
+            ("orm", set.orm),
+        ];
+        let ids = maps.map(|(kind, png)| {
+            png.map(|png| {
+                let tex = self.push_png_texture(&format!("{}_{kind}", set.material), &png);
+                self.textures[tex]["sampler"] = json!(repeat);
+                tex
+            })
+        });
+        self.set_textures[i] = Some(ids);
+        ids
     }
 
     fn set_variants(&mut self, names: Vec<String>) {
@@ -753,6 +794,24 @@ impl GlbBuilder {
         }
         if !exts.is_empty() {
             obj.insert("extensions".into(), Value::Object(exts));
+        }
+
+        if let Some(i) = self.texture_sets.iter().position(|s| s.material == m.name) {
+            let [base, normal, orm] = self.textures_for_set(i);
+            let pbr = &mut obj["pbrMetallicRoughness"];
+            if let Some(t) = base {
+                pbr["baseColorTexture"] = json!({ "index": t });
+                pbr["baseColorFactor"] = json!([1.0, 1.0, 1.0, base_color[3]]);
+            }
+            if let Some(t) = orm {
+                pbr["metallicRoughnessTexture"] = json!({ "index": t });
+                pbr["metallicFactor"] = json!(1.0);
+                pbr["roughnessFactor"] = json!(1.0);
+                obj.insert("occlusionTexture".into(), json!({ "index": t }));
+            }
+            if let Some(t) = normal {
+                obj.insert("normalTexture".into(), json!({ "index": t }));
+            }
         }
 
         self.materials.push(Value::Object(obj));
@@ -1382,7 +1441,29 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
     };
 
     // 6. Pack binary glTF 2.0
+    if !opts.texture_sets.is_empty() {
+        if baked_maps.is_some() || palette_atlas.is_some() {
+            return Err(GameError::InvalidGeometry(
+                "texture sets cannot be combined with --bake-maps or palette UVs".into(),
+            ));
+        }
+        let have: Vec<&str> = working.materials.iter().map(|m| m.name.as_str()).collect();
+        if let Some(missing) = opts
+            .texture_sets
+            .iter()
+            .find(|s| !have.contains(&s.material.as_str()))
+        {
+            return Err(GameError::InvalidGeometry(format!(
+                "texture set names material '{}', but the model has: {}",
+                missing.material,
+                have.join(", ")
+            )));
+        }
+    }
+
     let mut builder = GlbBuilder::new();
+    builder.set_textures = vec![None; opts.texture_sets.len()];
+    builder.texture_sets.clone_from(&opts.texture_sets);
     let mut mat_index_map = Vec::with_capacity(working.materials.len());
     let mut variant_mappings: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut variant_names_out: Vec<String> = Vec::new();

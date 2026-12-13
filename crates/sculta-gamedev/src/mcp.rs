@@ -19,6 +19,7 @@ use crate::sidecar::{
     build_asset_manifest, generate_godot_tscn, relative_resource_path, split_kit_scene,
     SplitKitOptions,
 };
+use crate::textures::TextureSet;
 use crate::trim::TrimSheetLayout;
 use crate::uvs::Uv0Mode;
 use crate::vcolor::{AoMode, BakeOptions};
@@ -131,6 +132,7 @@ pub fn tools_list_json() -> Value {
         ("max_hulls", json!({ "type": "integer" })),
         ("max_hull_verts", json!({ "type": "integer" })),
         ("tscn_out", json!({ "type": "string" })),
+        ("textures", json!({ "type": "object" })),
         ("manifest_out", json!({ "type": "string" })),
         (
             "sockets",
@@ -390,6 +392,15 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
                 }));
             }
 
+            if let Some(map) = args.get("textures").and_then(Value::as_object) {
+                for (material, dir) in map {
+                    let dir = dir
+                        .as_str()
+                        .ok_or("textures: each value is a folder path")?;
+                    opts.texture_sets
+                        .push(TextureSet::from_dir(material, Path::new(dir))?);
+                }
+            }
             if engine == GameEngine::Godot && args.get("tscn_out").is_some() {
                 opts.embed_colliders = false;
             }

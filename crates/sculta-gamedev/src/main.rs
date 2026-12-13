@@ -6,6 +6,7 @@
 //! - `2`: invalid CLI usage
 //! - `3`: QA gate failed (`sculta-gamedev check`)
 
+use sculta_gamedev::TextureSet;
 use sculta_gamedev::{
     audit_game_mesh, audit_game_scene, batch_compile_paths, build_asset_manifest,
     compile_game_mesh, compile_game_scene, generate_colliders_capped, generate_godot_tscn,
@@ -36,6 +37,7 @@ fn print_help() {
          \x20   --trim-sheet <ultimate|layout.json>        Snap faces by CAD tags (bevel/top/side) onto horizontal trim strips\n\
          \x20   --weighted-normals                         Exact pre-triangulation Face-Weighted Normals on CAD n-gons\n\
          \x20   --weighted-normal-power <p>                FWN area exponent (default: 2.0)\n\
+         \x20   --texture <mat=folder>                     Embed basecolor/normal/orm PNGs on mat (repeatable)\n\
          \x20   --variant <Name=mat:r,g,b[:m[:r]];...>     Add KHR_materials_variants finish/theme (repeatable)\n\
          \x20   --box-uv <meters>                          World-scale UV0 meters per tile (default: 1.0)\n\
          \x20   --uv1 / --no-uv1                           Generate lightmap TEXCOORD_1\n\
@@ -257,6 +259,7 @@ fn run_compile(args: &[String]) -> ExitCode {
     let mut weighted_normal_power = DEFAULT_FWN_POWER;
     let mut trim_sheet: Option<TrimSheetLayout> = None;
     let mut variants: Vec<MaterialVariant> = Vec::new();
+    let mut texture_sets: Vec<TextureSet> = Vec::new();
     let mut no_vcache = false;
     let mut lods: Vec<f64> = Vec::new();
     let mut collider_override: Option<Option<ColliderKind>> = None;
@@ -338,6 +341,15 @@ fn run_compile(args: &[String]) -> ExitCode {
                         weighted_normals = true;
                         weighted_normal_power = v;
                     }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--texture" => {
+                match next_arg(args, &mut i, "--texture").and_then(TextureSet::parse_spec) {
+                    Ok(v) => texture_sets.push(v),
                     Err(msg) => {
                         eprintln!("error: {msg}");
                         return ExitCode::from(2);
@@ -553,6 +565,7 @@ fn run_compile(args: &[String]) -> ExitCode {
     opts.max_hulls = max_hulls;
     opts.max_hull_verts = max_hull_verts;
     opts.sockets = sockets;
+    opts.texture_sets = texture_sets;
     if engine == GameEngine::Godot {
         opts.embed_colliders = tscn_out.is_none();
         if tscn_out.is_none() && !opts.lod_ratios.is_empty() {
