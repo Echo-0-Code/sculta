@@ -1,17 +1,17 @@
-//! Generates genuine 3D studio renders and UV1/benchmark data from `forma-gamedev`
+//! Generates genuine 3D studio renders and UV1/benchmark data from `sculta-gamedev`
 //! into a target output directory for release visuals.
 //!
 //! Usage:
-//! `cargo run --release -p forma-gamedev --example release_showcase -- <out_dir>`
+//! `cargo run --release -p sculta-gamedev --example release_showcase -- <out_dir>`
 
-use forma_core::render::render_view_png;
-use forma_core::{Material, PolyMesh, Scene};
-use forma_gamedev::{
+use sculta_core::render::render_view_png;
+use sculta_core::{Material, PolyMesh, Scene};
+use sculta_gamedev::{
     bake_pbr_maps, bake_vertex_colors, compile_game_scene, generate_colliders,
     generate_lightmap_uv1, generate_lod_chain, merge_parts_non_boolean, AoMode, BakeOptions,
     ColliderKind, CompileOptions, GameEngine, LodOptions, SocketSpec, Uv0Mode,
 };
-use forma_lang::{eval_script, Dialect};
+use sculta_lang::{eval_script, Dialect};
 use serde_json::json;
 use std::path::PathBuf;
 

@@ -1,6 +1,6 @@
 //! CAD-native material workflows:
 //! 1. **1-Draw-Call Color-Palette UV Atlas (`--palette-uv` / `Uv0Mode::Palette`)** — packs all
-//!    Forma `mat(...)` slots into a tiny `64×64` (8×8 swatches of `8×8` texels) display-sRGB
+//!    Sculta `mat(...)` slots into a tiny `64×64` (8×8 swatches of `8×8` texels) display-sRGB
 //!    Albedo PNG + Packed ORM (`R=1.0, G=roughness, B=metallic`) PNG and maps every face's `UV0`
 //!    to the center of its material swatch. Enables the Synty / KayKit / LowPolyCrate 1-material
 //!    indie workflow with **1 draw call** and zero external texture files.
@@ -10,7 +10,7 @@
 
 use crate::bake::encode_rgb_png;
 use crate::{GameError, Result};
-use forma_core::{Material, PolyMesh};
+use sculta_core::{Material, PolyMesh};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -122,7 +122,7 @@ pub fn build_palette_uv_atlas(mesh: &PolyMesh) -> PaletteAtlas {
     }
 }
 
-/// Property overrides applied to a named Forma material inside a `KHR_materials_variants` theme.
+/// Property overrides applied to a named Sculta material inside a `KHR_materials_variants` theme.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MaterialOverride {
     /// Display sRGB `[r, g, b]` override (values in `0.0..=1.0`).
@@ -164,7 +164,7 @@ impl MaterialOverride {
     }
 }
 
-/// A named glTF 2.0 `KHR_materials_variants` theme mapping Forma material names (or `"*"` wildcard)
+/// A named glTF 2.0 `KHR_materials_variants` theme mapping Sculta material names (or `"*"` wildcard)
 /// to property overrides.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MaterialVariant {
@@ -173,7 +173,7 @@ pub struct MaterialVariant {
 }
 
 impl MaterialVariant {
-    /// Look up the matching override for a Forma material name (exact match, case-insensitive match,
+    /// Look up the matching override for a Sculta material name (exact match, case-insensitive match,
     /// or `"*"` wildcard fallback).
     #[must_use]
     pub fn override_for(&self, mat_name: &str) -> Option<&MaterialOverride> {

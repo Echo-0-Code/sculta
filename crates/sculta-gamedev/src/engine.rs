@@ -8,7 +8,7 @@
 //!   not mesh names alone — see godotengine/godot#115869).
 //! - **Unity**: `<name>_LOD0..N` for automatic `LODGroup` import, `<name>_COL_NN` colliders,
 //!   `SOCKET_<name>` attachment transforms.
-//! - **Three.js / Bevy**: clean glTF 2.0 hierarchy with `extras.forma_role` metadata,
+//! - **Three.js / Bevy**: clean glTF 2.0 hierarchy with `extras.sculta_role` metadata,
 //!   `1 unit = 1 meter`, Y-up right-handed coordinates.
 
 use crate::{GameError, Result};
@@ -66,7 +66,7 @@ impl GameEngine {
                 label: "Unity (glTFast / GLB)",
                 unit_label: "meters (1 unit = 1 m, Y-up)",
                 lod_suffix_template: "{name}_LOD{i}",
-                collider_note: "Child collider nodes {name}_COL_{nn} with extras.forma_role='collider'",
+                collider_note: "Child collider nodes {name}_COL_{nn} with extras.sculta_role='collider'",
                 socket_prefix: "SOCKET_",
                 default_tri_budget: 30_000,
                 default_max_draw_calls: 4,
@@ -92,7 +92,7 @@ impl GameEngine {
                 label: "Three.js / WebGL / WebGPU (glTF 2.0)",
                 unit_label: "meters (1 unit = 1 m, Y-up)",
                 lod_suffix_template: "{name}_LOD{i}",
-                collider_note: "Collider nodes {name}_COL_{nn} with extras.forma_role='collider'",
+                collider_note: "Collider nodes {name}_COL_{nn} with extras.sculta_role='collider'",
                 socket_prefix: "SOCKET_",
                 default_tri_budget: 15_000,
                 default_max_draw_calls: 3,
@@ -105,7 +105,7 @@ impl GameEngine {
                 label: "Bevy (glTF 2.0 / Avian / Rapier)",
                 unit_label: "meters (1 unit = 1 m, Y-up)",
                 lod_suffix_template: "{name}_LOD{i}",
-                collider_note: "Collider nodes {name}_COL_{nn} with extras.forma_role='collider'",
+                collider_note: "Collider nodes {name}_COL_{nn} with extras.sculta_role='collider'",
                 socket_prefix: "SOCKET_",
                 default_tri_budget: 30_000,
                 default_max_draw_calls: 4,
@@ -235,11 +235,11 @@ impl FromStr for PivotMode {
     }
 }
 
-/// Named attachment / gameplay socket transform in Forma Z-up coordinates.
+/// Named attachment / gameplay socket transform in Sculta Z-up coordinates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SocketSpec {
     pub name: String,
-    /// Position in Forma Z-up model space before pivot recentering (or absolute if `Keep`).
+    /// Position in Sculta Z-up model space before pivot recentering (or absolute if `Keep`).
     pub position: [f64; 3],
 }
 

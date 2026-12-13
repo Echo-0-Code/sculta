@@ -2,7 +2,7 @@
 //!
 //! Combines two complementary UV engines:
 //! 1. **World-Scale Box UV0** (`project_box_uv0`): Z-up-aligned uniform texel density
-//!    (`1 UV = scale_per_uv` m) for tiling modular architecture and trim sheets (Forma #67).
+//!    (`1 UV = scale_per_uv` m) for tiling modular architecture and trim sheets (Sculta #67).
 //! 2. **Hullyeah Adaptive UV Unwrapper & MaxRects Atlas Packer** (`unwrap_hullyeah_atlas`,
 //!    ported from `wrong-nebula/hullyeah`):
 //!    - Compiled-in `int8` Per-Mesh UV Strategy Controller (`1,468 B`, Top-2 selection) +
@@ -22,8 +22,8 @@ use crate::uv_policy::{
     PackRule, TriUvContext, UvConfig, UV_CONFIGS,
 };
 use crate::{GameError, Result};
-use forma_core::math::Vec3;
-use forma_core::PolyMesh;
+use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;

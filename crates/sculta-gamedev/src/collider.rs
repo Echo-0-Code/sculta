@@ -6,11 +6,11 @@
 use crate::engine::{ColliderNamingKind, GameEngine};
 use crate::hull_policy::{extract_plane_features, score_plane, PlaneQuery, SPLIT_FRACS};
 use crate::{GameError, Result};
-use forma_core::invariants::MeshInvariants;
-use forma_core::math::Vec3;
-use forma_core::primitives::{make_box, make_cylinder, make_sphere};
-use forma_core::remesh::bisect_mesh;
-use forma_core::PolyMesh;
+use sculta_core::invariants::MeshInvariants;
+use sculta_core::math::Vec3;
+use sculta_core::primitives::{make_box, make_cylinder, make_sphere};
+use sculta_core::remesh::bisect_mesh;
+use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use std::collections::{HashMap, HashSet};

@@ -1,8 +1,8 @@
 //! Compact pure-Rust AABB Binary Volume Hierarchy (`TriBvh`) for fast ray occlusion
 //! (BVH raytraced AO) and closest-point surface queries (high-to-low normal/ORM baking & Hausdorff).
 
-use forma_core::math::Vec3;
-use forma_core::PolyMesh;
+use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BvhTri {

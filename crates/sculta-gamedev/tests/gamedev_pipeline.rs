@@ -1,6 +1,6 @@
-use forma_core::primitives::{make_box, make_sphere, make_torus};
-use forma_core::Scene;
-use forma_gamedev::{
+use sculta_core::primitives::{make_box, make_sphere, make_torus};
+use sculta_core::Scene;
+use sculta_gamedev::{
     analyze_vertex_cache, audit_game_scene, bake_vertex_colors, batch_compile_paths,
     build_asset_manifest, build_vertex_fetch_remap, compile_game_scene, compute_triangle_tangents,
     convex_hull_3d, decimate_hullyeah_qem, generate_colliders, generate_godot_tscn,
@@ -9,7 +9,7 @@ use forma_gamedev::{
     CompileOptions, GameEngine, LodOptions, PivotMode, QaOptions, SocketSpec, Uv0Mode,
     DEFAULT_MAX_HULL_VERTS,
 };
-use forma_lang::{eval_script, Dialect};
+use sculta_lang::{eval_script, Dialect};
 use serde_json::{json, Value};
 
 fn parse_glb_json(glb: &[u8]) -> Value {
@@ -226,7 +226,7 @@ fn colliders_and_coacd_decomp_preserve_archway_passability() {
     }
 
     let single_hull = convex_hull_3d(&arch.verts).expect("arch convex hull");
-    let single_vol = forma_core::MeshInvariants::compute(&single_hull).volume.abs();
+    let single_vol = sculta_core::MeshInvariants::compute(&single_hull).volume.abs();
 
     let (decomp_cols, decomp_rep) = generate_colliders(
         "arch",
@@ -427,7 +427,7 @@ fn mcp_server_handles_all_five_tools() {
     .expect("presets response");
     assert_eq!(presets_resp["result"]["isError"], json!(false));
 
-    let out_glb = std::env::temp_dir().join("forma_gamedev_mcp_test.glb");
+    let out_glb = std::env::temp_dir().join("sculta_gamedev_mcp_test.glb");
     let compile_resp = mcp::handle_request(&json!({
         "jsonrpc": "2.0",
         "id": 3,
@@ -459,7 +459,7 @@ fn mcp_server_handles_all_five_tools() {
 
 #[test]
 fn cli_binary_presets_check_and_compile() {
-    let bin = env!("CARGO_BIN_EXE_forma-gamedev");
+    let bin = env!("CARGO_BIN_EXE_sculta-gamedev");
 
     let presets_out = std::process::Command::new(bin)
         .args(["presets", "--json"])
@@ -569,7 +569,7 @@ fn hullyeah_qem_lod_preserves_materials_silhouette_and_low_hausdorff() {
         .iter()
         .map(|n| scene.get_part(n).expect("part").as_ref())
         .collect();
-    let merged = forma_gamedev::merge_parts_non_boolean(&refs);
+    let merged = sculta_gamedev::merge_parts_non_boolean(&refs);
 
     let levels = generate_lod_chain(
         "beacon",
@@ -613,7 +613,7 @@ fn hullyeah_qem_lod_preserves_materials_silhouette_and_low_hausdorff() {
 
     // Direct decimate_hullyeah_qem API check
     let dec = decimate_hullyeah_qem(&merged, 400).expect("direct qem decimate");
-    assert!(forma_core::MeshInvariants::compute(&dec).is_valid_solid());
+    assert!(sculta_core::MeshInvariants::compute(&dec).is_valid_solid());
 }
 
 #[test]
@@ -744,13 +744,13 @@ fn upgrade_1_to_6_fast_sdf_ao_uv_lods_quantize_hull32_pbr_bake_and_batch_tscn() 
     assert!(manifest.quantized);
     assert_eq!(manifest.sockets_yup.len(), 1);
 
-    let batch_dir = std::env::temp_dir().join("forma_gamedev_batch_test");
+    let batch_dir = std::env::temp_dir().join("sculta_gamedev_batch_test");
     let in_dir = batch_dir.join("in");
     let out_dir = batch_dir.join("out");
     let _ = std::fs::remove_dir_all(&batch_dir);
     std::fs::create_dir_all(&in_dir).expect("create in dir");
-    let f1 = in_dir.join("crate.forma");
-    let f2 = in_dir.join("pillar.forma");
+    let f1 = in_dir.join("crate.sculta");
+    let f2 = in_dir.join("pillar.sculta");
     std::fs::write(&f1, "p = box(1, 1, 1) | move(0, 0, 0.5)").expect("write f1");
     std::fs::write(&f2, "p = cyl(0.4, 2.0, 16) | move(0, 0, 1.0)").expect("write f2");
 
@@ -777,7 +777,7 @@ fn upgrade_1_to_6_fast_sdf_ao_uv_lods_quantize_hull32_pbr_bake_and_batch_tscn() 
 
 #[test]
 fn cad_native_fwn_palette_variants_trim_sheet_and_split_kit() {
-    use forma_gamedev::{
+    use sculta_gamedev::{
         compute_face_weighted_normals, parse_variant_spec, project_trim_sheet_uv0,
         split_kit_scene, SplitKitOptions, TrimSheetLayout,
     };
@@ -882,7 +882,7 @@ fn cad_native_fwn_palette_variants_trim_sheet_and_split_kit() {
     assert_eq!(trim_uvs.len(), panel.faces.len());
     assert!(
         trim_rep.tagged_faces_matched > 0,
-        "expected Forma CAD tags (bevel/top/side/bottom) to match trim strips"
+        "expected Sculta CAD tags (bevel/top/side/bottom) to match trim strips"
     );
     for face_uv in &trim_uvs {
         for uv in face_uv {
@@ -926,7 +926,7 @@ fn cad_native_fwn_palette_variants_trim_sheet_and_split_kit() {
     )
     .expect("eval modular kit");
 
-    let split_dir = std::env::temp_dir().join("forma_gamedev_split_kit_test");
+    let split_dir = std::env::temp_dir().join("sculta_gamedev_split_kit_test");
     let _ = std::fs::remove_dir_all(&split_dir);
     let mut split_tpl = CompileOptions::for_engine(GameEngine::Godot, "tile");
     split_tpl.weighted_normals = true;
@@ -967,8 +967,8 @@ fn cad_native_fwn_palette_variants_trim_sheet_and_split_kit() {
     }
 
     // Verify CLI `split` and MCP `split_parts`
-    let bin = env!("CARGO_BIN_EXE_forma-gamedev");
-    let cli_split_dir = std::env::temp_dir().join("forma_gamedev_cli_split_test");
+    let bin = env!("CARGO_BIN_EXE_sculta-gamedev");
+    let cli_split_dir = std::env::temp_dir().join("sculta_gamedev_cli_split_test");
     let _ = std::fs::remove_dir_all(&cli_split_dir);
     let cli_out = std::process::Command::new(bin)
         .args([
@@ -994,7 +994,7 @@ fn cad_native_fwn_palette_variants_trim_sheet_and_split_kit() {
     assert!(cli_split_dir.join("a.glb").exists());
     assert!(cli_split_dir.join("b.tscn").exists());
 
-    let mcp_resp = forma_gamedev::mcp::handle_request(&json!({
+    let mcp_resp = sculta_gamedev::mcp::handle_request(&json!({
         "jsonrpc": "2.0",
         "id": 99,
         "method": "tools/call",

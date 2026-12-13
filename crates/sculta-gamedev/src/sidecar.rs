@@ -6,8 +6,8 @@ use crate::engine::{GameEngine, SocketSpec};
 use crate::pack_glb::{compile_game_mesh, compile_game_scene, CompileOptions, CompileReport};
 use crate::qa::{audit_game_mesh, audit_game_scene, GameQaReport, QaOptions};
 use crate::{load_game_path, GameError, LoadedGameInput, Result};
-use forma_core::math::Vec3;
-use forma_core::Scene;
+use sculta_core::math::Vec3;
+use sculta_core::Scene;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -117,7 +117,7 @@ pub fn generate_godot_tscn(
             if vi > 0 {
                 out.push_str(", ");
             }
-            // Forma Z-up (x, y, z) -> Godot Y-up (x, z, -y)
+            // Sculta Z-up (x, y, z) -> Godot Y-up (x, z, -y)
             let _ = write!(out, "{:.5}, {:.5}, {:.5}", v.x, v.z, -v.y);
         }
         out.push_str(")\n");
@@ -188,7 +188,7 @@ pub struct BatchReport {
     pub items: Vec<BatchItemResult>,
 }
 
-/// Compile a list of input `.forma`/`.glb`/`.obj`/`.stl` files in parallel across `opts.jobs`
+/// Compile a list of input `.sculta`/`.glb`/`.obj`/`.stl` files in parallel across `opts.jobs`
 /// worker threads using `std::thread::scope` (zero external dependencies).
 pub fn batch_compile_paths(
     inputs: &[PathBuf],
@@ -382,7 +382,7 @@ fn process_one_batch_item(path: &Path, out_dir: &Path, opts: &BatchOptions) -> B
     }
 }
 
-/// Configuration for splitting a multi-part parametric `.forma` kit script into individually
+/// Configuration for splitting a multi-part parametric `.sculta` kit script into individually
 /// grounded `.glb` tiles (plus optional per-tile `.tscn` / `.manifest.json` + combined `kit_manifest.json`).
 #[derive(Debug, Clone)]
 pub struct SplitKitOptions {
@@ -417,8 +417,8 @@ pub struct SplitKitReport {
     pub parts: Vec<SplitPartResult>,
 }
 
-/// Split every named part in a Forma `Scene` into its own individually pivot-normalized `.glb`
-/// tile in `out_dir` (ideal for authoring modular wall/prop kits in 1 `.forma` script for Godot
+/// Split every named part in a Sculta `Scene` into its own individually pivot-normalized `.glb`
+/// tile in `out_dir` (ideal for authoring modular wall/prop kits in 1 `.sculta` script for Godot
 /// `GridMap`/`MeshLibrary`, Unity Prefabs, and Unreal modular snap grids).
 pub fn split_kit_scene(
     scene: &Scene,
@@ -433,7 +433,7 @@ pub fn split_kit_scene(
     }
     std::fs::create_dir_all(out_dir)?;
 
-    let mut owned_parts: Vec<(String, forma_core::PolyMesh)> = Vec::with_capacity(names.len());
+    let mut owned_parts: Vec<(String, sculta_core::PolyMesh)> = Vec::with_capacity(names.len());
     for name in names {
         let part = scene.get_part(&name)?;
         owned_parts.push((name, part.as_ref().clone()));
@@ -496,7 +496,7 @@ pub fn split_kit_scene(
 
 fn compile_one_split_part(
     part_name: &str,
-    mesh: &forma_core::PolyMesh,
+    mesh: &sculta_core::PolyMesh,
     out_dir: &Path,
     opts: &SplitKitOptions,
 ) -> SplitPartResult {

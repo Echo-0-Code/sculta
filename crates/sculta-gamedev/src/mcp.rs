@@ -1,8 +1,8 @@
-//! Opt-in JSON-RPC 2.0 stdio MCP server for `forma-gamedev`.
+//! Opt-in JSON-RPC 2.0 stdio MCP server for `sculta-gamedev`.
 //!
-//! Exposes 5 focused game-development tools without touching `forma-mcp`'s core token budget:
+//! Exposes 5 focused game-development tools without touching `sculta-mcp`'s core token budget:
 //! - `gamedev_presets`: List engine presets (Godot, Unity, Unreal, Three.js, Bevy) & naming rules.
-//! - `gamedev_check`: Run the 8-check Game-Readiness QA Gate on `.forma`/`.glb`/`.obj`/`.stl` or inline script.
+//! - `gamedev_check`: Run the 8-check Game-Readiness QA Gate on `.sculta`/`.glb`/`.obj`/`.stl` or inline script.
 //! - `gamedev_compile`: Compile a multi-part scene or mesh into a game-ready `.glb` (non-boolean batching,
 //!   world-scale UV0, lightmap UV1, MikkTSpace tangents, optional raycast AO/toon `COLOR_0`, Forsyth vertex
 //!   cache optimization, LOD chain, CoACD convex colliders, `SOCKET_` nodes, `KHR_materials_unlit`).
@@ -39,11 +39,11 @@ pub fn tools_list_json() -> Value {
         });
     let check = json!({
             "name": "gamedev_check",
-            "description": "Run the 8-check deterministic Game-Readiness QA Gate (tri budget, draw calls, watertightness, degenerate tris, UV texel density, Forsyth ACMR, scale sanity, pivot grounding) on a .forma/.glb/.obj/.stl file or inline Forma-Pipe script.",
+            "description": "Run the 8-check deterministic Game-Readiness QA Gate (tri budget, draw calls, watertightness, degenerate tris, UV texel density, Forsyth ACMR, scale sanity, pivot grounding) on a .sculta/.glb/.obj/.stl file or inline Sculta-Pipe script.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "input": { "type": "string", "description": "Path to .forma/.glb/.obj/.stl or inline Forma-Pipe script" },
+                    "input": { "type": "string", "description": "Path to .sculta/.glb/.obj/.stl or inline Sculta-Pipe script" },
                     "engine": { "type": "string", "enum": ["godot", "unity", "unreal", "threejs", "bevy"] },
                     "max_tris": { "type": "integer" },
                     "max_draw_calls": { "type": "integer" },
@@ -54,7 +54,7 @@ pub fn tools_list_json() -> Value {
         });
     let mut compile_props = serde_json::Map::new();
     for (k, v) in [
-        ("input", json!({ "type": "string", "description": "Path to .forma/.glb/.obj/.stl or inline Forma-Pipe script" })),
+        ("input", json!({ "type": "string", "description": "Path to .sculta/.glb/.obj/.stl or inline Sculta-Pipe script" })),
         ("out", json!({ "type": "string", "description": "Output .glb file path" })),
         ("engine", json!({ "type": "string", "enum": ["godot", "unity", "unreal", "threejs", "bevy"] })),
         ("name", json!({ "type": "string", "description": "Asset root name used for LOD/collider naming" })),
@@ -64,7 +64,7 @@ pub fn tools_list_json() -> Value {
         ("weighted_normal_power", json!({ "type": "number", "description": "Area exponent for Face-Weighted Normals (default: 2.0)" })),
         ("trim_sheet", json!({ "type": "string", "description": "Trim-sheet preset ('ultimate') or JSON layout string/file path" })),
         ("variants", json!({ "type": "array", "items": { "type": "string" }, "description": "KHR_materials_variants specs: 'Name=mat:r,g,b[:metal[:rough]];...'" })),
-        ("split_parts", json!({ "type": "boolean", "description": "Split multi-part .forma scene into individually grounded .glb tiles inside 'out' directory" })),
+        ("split_parts", json!({ "type": "boolean", "description": "Split multi-part .sculta scene into individually grounded .glb tiles inside 'out' directory" })),
         ("box_uv_meters", json!({ "type": "number" })),
         ("generate_uv1", json!({ "type": "boolean" })),
         ("uv1_res", json!({ "type": "integer" })),
@@ -99,7 +99,7 @@ pub fn tools_list_json() -> Value {
     }
     let compile = json!({
         "name": "gamedev_compile",
-        "description": "Compile a Forma script or mesh into an engine-ready binary .glb with non-boolean multi-material batching (or 1-draw-call baked PBR/ORM), pivot normalization, Box/Hullyeah Atlas UV0, lightmap UV1, MikkTSpace TANGENT, Fast-SDF-AO COLOR_0, KHR_mesh_quantization, Forsyth vcache, UV-preserving LODs, CoACD colliders (V<=32), SOCKET_ nodes, and optional .tscn/.manifest.json.",
+        "description": "Compile a Sculta script or mesh into an engine-ready binary .glb with non-boolean multi-material batching (or 1-draw-call baked PBR/ORM), pivot normalization, Box/Hullyeah Atlas UV0, lightmap UV1, MikkTSpace TANGENT, Fast-SDF-AO COLOR_0, KHR_mesh_quantization, Forsyth vcache, UV-preserving LODs, CoACD colliders (V<=32), SOCKET_ nodes, and optional .tscn/.manifest.json.",
         "inputSchema": {
             "type": "object",
             "properties": Value::Object(compile_props),
@@ -318,7 +318,7 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
                 .unwrap_or(false)
             {
                 let LoadedGameInput::Scene(scene) = loaded else {
-                    return Err("split_parts requires a multi-part .forma scene script".into());
+                    return Err("split_parts requires a multi-part .sculta scene script".into());
                 };
                 let emit_tscn = args.get("tscn_out").is_some();
                 let emit_manifest = args.get("manifest_out").is_some();
@@ -476,7 +476,7 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
                 "report": report
             }))
         }
-        other => Err(format!("unknown forma-gamedev MCP tool '{other}'")),
+        other => Err(format!("unknown sculta-gamedev MCP tool '{other}'")),
     }
 }
 
@@ -496,7 +496,7 @@ pub fn handle_request(req: &Value) -> Option<Value> {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "forma-gamedev",
+                        "name": "sculta-gamedev",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }

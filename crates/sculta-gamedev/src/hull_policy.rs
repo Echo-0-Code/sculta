@@ -5,7 +5,7 @@
 //! Evaluates 7 candidate cut fractions across X/Y/Z + PCA/diagonal axes in microseconds and
 //! ranks them so exact watertight `bisect_mesh` only runs on the Top-4 predicted winners.
 
-use forma_core::math::{Aabb, Vec3};
+use sculta_core::math::{Aabb, Vec3};
 
 pub const NUM_FEATURES: usize = 16;
 

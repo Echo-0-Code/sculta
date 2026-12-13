@@ -1,6 +1,6 @@
 //! Procedural vertex color baker (`COLOR_0`) for stylized, retro, low-poly, and untextured props.
 //!
-//! Addresses Forma issue #65 (vertex color / `COLOR_0` support for stylized games):
+//! Addresses Sculta issue #65 (vertex color / `COLOR_0` support for stylized games):
 //! - **Fast-SDF-AO (default, `wrong-nebula/Fast-SDF-AO` + Hullyeah `int8` calibrator):**
 //!   3D exact Felzenszwalb-Huttenlocher EDT + 13-tap rotation-invariant hemisphere SDF cone AO
 //!   with zero Monte Carlo grain — orders of magnitude faster on mid/high-poly meshes.
@@ -12,8 +12,8 @@
 use crate::bvh::TriBvh;
 use crate::sdf_ao::{eval_fast_sdf_ao, SdfGrid};
 use crate::{GameError, Result};
-use forma_core::math::{Aabb, Vec3};
-use forma_core::PolyMesh;
+use sculta_core::math::{Aabb, Vec3};
+use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -61,7 +61,7 @@ pub struct BakeOptions {
     pub top_tint_srgb: [f32; 3],
     /// Strength of the vertical Z gradient in `[0.0, 1.0]` (default `0.35`).
     pub gradient_strength: f64,
-    /// Directional sun vector in Forma Z-up space (default `[0.55, -0.45, 0.70]`).
+    /// Directional sun vector in Sculta Z-up space (default `[0.55, -0.45, 0.70]`).
     pub sun_dir: [f64; 3],
     /// Optional quantized cel-shading steps (e.g., `Some(3)` for 3-band toon shading, `None` for smooth).
     pub toon_steps: Option<u8>,

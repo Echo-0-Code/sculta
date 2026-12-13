@@ -1,6 +1,6 @@
-//! `forma-gamedev`: Opt-in pure-Rust game-asset compiler, QA gate, CLI, and stdio MCP plugin for Forma.
+//! `sculta-gamedev`: Opt-in pure-Rust game-asset compiler, QA gate, CLI, and stdio MCP plugin for Sculta.
 //!
-//! Zero impact on core `forma` binary size, `forma.wasm`, or `forma-mcp` token budget.
+//! Zero impact on core `forma` binary size, `forma.wasm`, or `sculta-mcp` token budget.
 
 pub mod bake;
 pub mod bvh;
@@ -61,9 +61,9 @@ pub use vcache::{
 };
 pub use vcolor::{bake_vertex_colors, AoMode, BakeOptions};
 
-use forma_core::import::import_mesh_bytes;
-use forma_core::{PolyMesh, Scene};
-use forma_lang::{eval_script, Dialect};
+use sculta_core::import::import_mesh_bytes;
+use sculta_core::{PolyMesh, Scene};
+use sculta_lang::{eval_script, Dialect};
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -75,8 +75,8 @@ pub enum GameError {
     #[error("import error: {0}")]
     Import(String),
     #[error("scene error: {0}")]
-    Scene(#[from] forma_core::SceneError),
-    #[error("forma-lang evaluation error: {0}")]
+    Scene(#[from] sculta_core::SceneError),
+    #[error("sculta-lang evaluation error: {0}")]
     Lang(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -126,7 +126,7 @@ impl LoadedGameInput {
     }
 }
 
-/// Load a `.forma`, `.glb`, `.gltf`, `.obj`, `.stl`, or `.3mf` file from disk.
+/// Load a `.sculta`, `.glb`, `.gltf`, `.obj`, `.stl`, or `.3mf` file from disk.
 pub fn load_game_path(path: &Path) -> Result<LoadedGameInput> {
     let ext = path
         .extension()
@@ -140,14 +140,14 @@ pub fn load_game_path(path: &Path) -> Result<LoadedGameInput> {
 /// Load geometry from raw bytes given a file extension (`forma`, `glb`, `obj`, `stl`, `3mf`).
 pub fn load_game_bytes(bytes: &[u8], ext: &str) -> Result<LoadedGameInput> {
     match ext.to_ascii_lowercase().as_str() {
-        "forma" | "fp" | "" => {
+        "sculta" | "fp" | "" => {
             let src = std::str::from_utf8(bytes)
                 .map_err(|e| GameError::Lang(format!("script is not valid UTF-8: {e}")))?;
             let mut scene = Scene::new();
             eval_script(&mut scene, Dialect::Pipe, src).map_err(GameError::Lang)?;
             if scene.part_names().is_empty() {
                 return Err(GameError::InvalidGeometry(
-                    "Forma script produced no named parts".into(),
+                    "Sculta script produced no named parts".into(),
                 ));
             }
             Ok(LoadedGameInput::Scene(scene))
@@ -164,7 +164,7 @@ pub fn load_game_bytes(bytes: &[u8], ext: &str) -> Result<LoadedGameInput> {
     }
 }
 
-/// Load either a file path on disk (when it exists) or an inline Forma-Pipe script string.
+/// Load either a file path on disk (when it exists) or an inline Sculta-Pipe script string.
 pub fn load_game_path_or_inline(input: &str) -> Result<(LoadedGameInput, String)> {
     let path = Path::new(input);
     if path.exists() && path.is_file() {
@@ -176,7 +176,7 @@ pub fn load_game_path_or_inline(input: &str) -> Result<(LoadedGameInput, String)
         let loaded = load_game_path(path)?;
         return Ok((loaded, stem));
     }
-    let loaded = load_game_bytes(input.as_bytes(), "forma")?;
+    let loaded = load_game_bytes(input.as_bytes(), "sculta")?;
     let name = loaded.default_asset_name();
     Ok((loaded, name))
 }

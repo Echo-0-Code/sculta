@@ -1,19 +1,19 @@
 //! Exact pre-triangulation **Face-Weighted Normals (FWN)** for mid-poly hard-surface CAD assets.
 //!
 //! Made famous by *Star Citizen*, *Alien: Isolation*, and *Sunset Overdrive*: instead of baking
-//! unique normal maps to hide low-poly shading gradients, Forma's exact CAD bevels (`bevel("all", r)`)
+//! unique normal maps to hide low-poly shading gradients, Sculta's exact CAD bevels (`bevel("all", r)`)
 //! combine with area-weighted vertex normals computed directly on un-triangulated `PolyMesh` n-gons
 //! *before* triangulation.
 //!
-//! Why Forma has an unfair advantage over mesh-only post-processors:
-//! - Forma's `PolyMesh` retains exact un-triangulated n-gon face areas (`A_f`), so large planar
+//! Why Sculta has an unfair advantage over mesh-only post-processors:
+//! - Sculta's `PolyMesh` retains exact un-triangulated n-gon face areas (`A_f`), so large planar
 //!   panels are never fragmented into uneven triangles before weighting.
-//! - Forma faces carry semantic CAD tags (`"bevel"`, `"chamfer"`, `"fillet"`, `"top"`, `"side"`),
+//! - Sculta faces carry semantic CAD tags (`"bevel"`, `"chamfer"`, `"fillet"`, `"top"`, `"side"`),
 //!   allowing bevel strips to smoothly bridge adjacent 90° flat panels while large flat panels
 //!   stay >99.5% optically planar (zero pillowy shading gradients!).
 
-use forma_core::math::Vec3;
-use forma_core::PolyMesh;
+use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
 
 /// Default exponent `p` in `weight = area^p * corner_angle * tag_factor`.
 /// `p = 2.0` gives crisp planar panels with smooth specular highlights along CAD chamfers.
@@ -22,9 +22,9 @@ pub const DEFAULT_FWN_POWER: f64 = 2.0;
 /// Default crease threshold (degrees) for smooth normal grouping across adjacent faces.
 pub const DEFAULT_FWN_SMOOTH_DEG: f64 = 65.0;
 
-/// Returns true if a Forma `PolyMesh` face carries a bevel/chamfer/fillet semantic tag.
+/// Returns true if a Sculta `PolyMesh` face carries a bevel/chamfer/fillet semantic tag.
 #[inline]
-fn is_bevel_tagged(tags: &[String]) -> bool {
+fn is_bevel_tagged(tags: &[sculta_core::Tag]) -> bool {
     tags.iter().any(|t| {
         let low = t.to_ascii_lowercase();
         low.contains("bevel") || low.contains("chamfer") || low.contains("fillet")

@@ -1,21 +1,21 @@
-//! Randomized fuzzing & performance benchmark suite for `forma-gamedev`.
+//! Randomized fuzzing & performance benchmark suite for `sculta-gamedev`.
 //!
 //! Run fuzzing + benchmarks in release mode:
 //! ```bash
-//! cargo test --release -p forma-gamedev --test fuzz_and_bench -- --nocapture
+//! cargo test --release -p sculta-gamedev --test fuzz_and_bench -- --nocapture
 //! ```
 
-use forma_core::math::Vec3;
-use forma_core::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
-use forma_core::{Material, MeshInvariants, PolyMesh, Scene};
-use forma_gamedev::{
+use sculta_core::math::Vec3;
+use sculta_core::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+use sculta_core::{Material, MeshInvariants, PolyMesh, Scene};
+use sculta_gamedev::{
     analyze_vertex_cache, audit_game_mesh, audit_game_scene, bake_vertex_colors,
     build_vertex_fetch_remap, compile_game_mesh, compile_game_scene, compute_triangle_tangents,
     convex_hull_3d, generate_colliders, generate_lightmap_uv1, generate_lod_chain, mcp,
     measure_texel_density, optimize_vertex_cache, project_box_uv0, BakeOptions, ColliderKind,
     CompileOptions, GameEngine, LodOptions, PivotMode, QaOptions, SocketSpec, Uv0Mode,
 };
-use forma_lang::{eval_script, Dialect};
+use sculta_lang::{eval_script, Dialect};
 use serde_json::{json, Value};
 use std::str::FromStr;
 use std::time::Instant;
@@ -140,7 +140,7 @@ fn random_mesh(rng: &mut Rng, idx: usize) -> PolyMesh {
             make_torus(maj, min, ms, ns, 1)
         }
         _ => {
-            // Concave CSG notch / archway via Forma-Pipe
+            // Concave CSG notch / archway via Sculta-Pipe
             let w = rng.f64_range(1.2, 3.5);
             let d = rng.f64_range(0.4, 2.0);
             let h = rng.f64_range(1.2, 3.5);
@@ -484,7 +484,7 @@ fn benchmark_gamedev_pipeline_suite() {
         },
     ];
 
-    println!("\n=== forma-gamedev Pipeline Benchmark Suite (Fast-SDF-AO + Hullyeah UV/LOD/Hull + Quantized GLB) ===");
+    println!("\n=== sculta-gamedev Pipeline Benchmark Suite (Fast-SDF-AO + Hullyeah UV/LOD/Hull + Quantized GLB) ===");
     println!(
         "{:<18} | {:>5} | {:>4} | {:>6} | {:>12} | {:>6} | {:>6} | {:>11} | {:>9} | {:>5} | {:>11}",
         "asset",
@@ -511,7 +511,7 @@ fn benchmark_gamedev_pipeline_suite() {
         for n in &names {
             refs.push(scene.get_part(n).expect("part").as_ref());
         }
-        let merged = forma_gamedev::merge_parts_non_boolean(&refs);
+        let merged = sculta_gamedev::merge_parts_non_boolean(&refs);
 
         // Stage 1: UV0
         let t0 = Instant::now();

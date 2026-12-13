@@ -1,6 +1,6 @@
 //! Game-ready binary glTF 2.0 (`.glb`) compiler.
 //!
-//! Packs multi-part Forma scenes into a single engine-ready `.glb` with:
+//! Packs multi-part Sculta scenes into a single engine-ready `.glb` with:
 //! - **Non-boolean multi-material batching** (or **1 single draw call** when `--bake-maps` bakes
 //!   Normal + Packed ORM `[R=AO, G=Roughness, B=Metallic]` + Albedo PNGs into the `.glb`!).
 //! - **Pivot normalization** (`BottomCenter`, `Center`, `BottomCorner`, or `Keep`).
@@ -35,8 +35,8 @@ use crate::uvs::{
 use crate::vcache::{analyze_vertex_cache, build_vertex_fetch_remap, optimize_vertex_cache};
 use crate::vcolor::{bake_vertex_colors, srgb_to_linear_f32, BakeOptions};
 use crate::{GameError, Result};
-use forma_core::math::Vec3;
-use forma_core::{Material, PolyMesh, Scene};
+use sculta_core::math::Vec3;
+use sculta_core::{Material, PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -80,7 +80,7 @@ pub struct CompileOptions {
     pub sockets: Vec<SocketSpec>,
     /// Emit `KHR_materials_unlit` on materials (for baked-lighting / stylized / retro assets).
     pub unlit: bool,
-    /// Compute exact pre-triangulation Face-Weighted Normals (`area^p`) on Forma `PolyMesh` n-gons
+    /// Compute exact pre-triangulation Face-Weighted Normals (`area^p`) on Sculta `PolyMesh` n-gons
     /// (Star Citizen / Alien: Isolation mid-poly hard-surface shading).
     pub weighted_normals: bool,
     /// Exponent `p` for Face-Weighted Normals (default `2.0`).
@@ -165,14 +165,14 @@ pub struct CompiledGameAsset {
     pub baked_maps: Option<BakedPbrMaps>,
 }
 
-/// Convert Forma Z-up `(x, y, z)` to glTF 2.0 Y-up `(x, z, -y)` (determinant +1, preserves CCW).
+/// Convert Sculta Z-up `(x, y, z)` to glTF 2.0 Y-up `(x, z, -y)` (determinant +1, preserves CCW).
 #[inline]
-fn forma_to_gltf_pos(p: Vec3) -> [f32; 3] {
+fn sculta_to_gltf_pos(p: Vec3) -> [f32; 3] {
     [p.x as f32, p.z as f32, -p.y as f32]
 }
 
 #[inline]
-fn forma_to_gltf_norm(n: Vec3) -> [f32; 3] {
+fn sculta_to_gltf_norm(n: Vec3) -> [f32; 3] {
     let nu = if n.len_sq() > 1e-18 {
         n.normalized()
     } else {
@@ -826,7 +826,7 @@ impl GlbBuilder {
             "asset".into(),
             json!({
                 "version": "2.0",
-                "generator": "forma-gamedev 0.1.0"
+                "generator": "sculta-gamedev 0.1.0"
             }),
         );
         root.insert("scene".into(), json!(0));
@@ -939,7 +939,7 @@ fn mesh_gltf_quant_trs(mesh: &PolyMesh) -> ([f32; 3], [f32; 3]) {
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
     for &v in &mesh.verts {
-        let p = forma_to_gltf_pos(v);
+        let p = sculta_to_gltf_pos(v);
         for k in 0..3 {
             bmin[k] = bmin[k].min(p[k]);
             bmax[k] = bmax[k].max(p[k]);
@@ -1016,8 +1016,8 @@ fn pack_visual_mesh(
             for [c0, c1, c2] in mesh.triangulate_face_corners(fi) {
                 for ci in [c0, c1, c2] {
                     let vi = f.verts[ci];
-                    let pos = forma_to_gltf_pos(mesh.verts[vi]);
-                    let norm = forma_to_gltf_norm(
+                    let pos = sculta_to_gltf_pos(mesh.verts[vi]);
+                    let norm = sculta_to_gltf_norm(
                         corner_normals
                             .get(fi)
                             .and_then(|cn| cn.get(ci))
@@ -1223,7 +1223,7 @@ fn pack_visual_mesh(
 
 /// Pack a lightweight collider mesh (positions + `u16`/`u32` indices only).
 fn pack_collider_mesh(builder: &mut GlbBuilder, name: &str, mesh: &PolyMesh) -> usize {
-    let positions: Vec<[f32; 3]> = mesh.verts.iter().map(|&v| forma_to_gltf_pos(v)).collect();
+    let positions: Vec<[f32; 3]> = mesh.verts.iter().map(|&v| sculta_to_gltf_pos(v)).collect();
     let mut indices: Vec<u32> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         for [c0, c1, c2] in mesh.triangulate_face_corners(fi) {
@@ -1262,7 +1262,7 @@ fn push_visual_node(
     }
     node.insert(
         "extras".into(),
-        json!({ "forma_role": "visual", "lod": lod_index }),
+        json!({ "sculta_role": "visual", "lod": lod_index }),
     );
     let idx = builder.nodes.len();
     builder.nodes.push(Value::Object(node));
@@ -1548,7 +1548,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
             "name": col.name,
             "mesh": col_mesh_idx,
             "extras": {
-                "forma_role": "collider",
+                "sculta_role": "collider",
                 "collider_kind": col.kind,
                 "engine": opts.engine.as_str()
             }
@@ -1562,12 +1562,12 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
     for sock in &opts.sockets {
         let sname = opts.engine.format_socket_name(&sock.name);
         let p = Vec3::new(sock.position[0], sock.position[1], sock.position[2]) + pivot_delta;
-        let t = forma_to_gltf_pos(p);
+        let t = sculta_to_gltf_pos(p);
         let n_idx = builder.nodes.len();
         builder.nodes.push(json!({
             "name": sname,
             "translation": t,
-            "extras": { "forma_role": "socket" }
+            "extras": { "sculta_role": "socket" }
         }));
         child_node_indices.push(n_idx);
         socket_names.push(sname.clone());
@@ -1632,7 +1632,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
     })
 }
 
-/// Compile all named parts of a Forma `Scene` into one engine-ready `.glb` via non-boolean
+/// Compile all named parts of a Sculta `Scene` into one engine-ready `.glb` via non-boolean
 /// multi-material batching (or 1-draw-call baked PBR when `bake_maps_res` is set).
 pub fn compile_game_scene(scene: &Scene, opts: &CompileOptions) -> Result<CompiledGameAsset> {
     let names = scene.part_names();

@@ -6,8 +6,8 @@
 //! calibrated directly against 64-spp cosine-weighted Monte Carlo ground truth (`MAE = 0.0431`,
 //! `Pearson r = 0.914`, zero grain).
 
-use forma_core::math::Vec3;
-use forma_core::PolyMesh;
+use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
 
 pub const AO_FEATURES: usize = 16;
 
@@ -262,7 +262,7 @@ fn sort4_f32(mut v: [f32; 4]) -> [f32; 4] {
 }
 
 // Compiled-in `int8` Multi-Cone SDF-AO Calibrator (844 B) from Hullyeah / Fast-SDF-AO:
-// Trained on 606 disjoint Forma meshes (416,091 64-spp surface samples).
+// Trained on 606 disjoint Sculta meshes (416,091 64-spp surface samples).
 // Val MAE = 0.0431 · Pearson r = 0.9140.
 
 const AW1: [i8; 384] = [

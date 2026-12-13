@@ -8,8 +8,8 @@
 use crate::bvh::TriBvh;
 use crate::sdf_ao::{eval_fast_sdf_ao, SdfGrid};
 use crate::{GameError, Result};
-use forma_core::math::Vec3;
-use forma_core::PolyMesh;
+use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]

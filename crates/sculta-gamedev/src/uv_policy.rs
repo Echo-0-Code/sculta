@@ -6,7 +6,7 @@
 //! 2. **Per-Edge UV Seam Scorer** (`12 -> 24 -> 12 -> 1`, `748 B` `int8`): predicts seam-cut
 //!    probability per manifold edge (88.4% accuracy) so charts split cleanly along geometric features.
 
-use forma_core::math::Vec3;
+use sculta_core::math::Vec3;
 use std::collections::HashMap;
 
 pub const MESH_FEATURES: usize = 16;
@@ -238,7 +238,7 @@ pub fn extract_edge_seam_features(
     ]
 }
 
-// Compiled-in `int8` UV Policies from Hullyeah (trained on 400 disjoint Forma meshes, 158,403 edges):
+// Compiled-in `int8` UV Policies from Hullyeah (trained on 400 disjoint Sculta meshes, 158,403 edges):
 // Per-Mesh Controller (1,468 B): Val Top-2 capture = 97.04% of exhaustive 12-config oracle.
 // Per-Edge Seam Scorer (748 B): Val accuracy = 88.40% (F1 = 0.786).
 

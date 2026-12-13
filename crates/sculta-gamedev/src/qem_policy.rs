@@ -5,9 +5,9 @@
 //! Uses 14 live zero-allocation 1-ring geometric descriptors (dihedral, curvature spread,
 //! post-collapse normal tilt, signed tetrahedral volume drift, triangle sliver quality,
 //! area footprint) trained against a multi-stage BVH Hausdorff + volume-drift oracle
-//! (-15.4% max Hausdorff spike, -26.2% volume drift on held-out Forma LODs).
+//! (-15.4% max Hausdorff spike, -26.2% volume drift on held-out Sculta LODs).
 
-use forma_core::math::Vec3;
+use sculta_core::math::Vec3;
 
 pub const QEM_FEATURES: usize = 14;
 
@@ -219,7 +219,7 @@ pub fn extract_live_qem_features(
 }
 
 // Compiled-in `int8` QEM Feature-Preservation MLP (796 B) from Hullyeah:
-// Trained on 224 disjoint Forma meshes (52,689 multi-stage edges).
+// Trained on 224 disjoint Sculta meshes (52,689 multi-stage edges).
 // Val Pearson r = 0.9351 · Stage Spearman rho = 0.8887 (vs vanilla QEM 0.7867).
 
 const QW1: [i8; 336] = [

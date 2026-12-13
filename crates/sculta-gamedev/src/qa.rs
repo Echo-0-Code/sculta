@@ -1,4 +1,4 @@
-//! Deterministic 8-check Game-Readiness QA Gate (`forma-gamedev check`).
+//! Deterministic 8-check Game-Readiness QA Gate (`sculta-gamedev check`).
 //!
 //! Catches the real-world engine import bugs before an asset ever reaches Godot, Unity, Unreal,
 //! Three.js, or Bevy:
@@ -16,8 +16,8 @@ use crate::pack_glb::merge_parts_non_boolean;
 use crate::uvs::{measure_texel_density, project_box_uv0};
 use crate::vcache::{analyze_vertex_cache, optimize_vertex_cache};
 use crate::{GameError, Result};
-use forma_core::invariants::MeshInvariants;
-use forma_core::{PolyMesh, Scene};
+use sculta_core::invariants::MeshInvariants;
+use sculta_core::{PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -163,7 +163,7 @@ pub fn audit_game_mesh(mesh: &PolyMesh, opts: &QaOptions) -> Result<GameQaReport
             id: "tri_budget".into(),
             status: QaStatus::Fail,
             summary: format!("{tri_count} tris exceeds {} budget", opts.max_tris),
-            hint: Some("Use `forma-gamedev lods` or `forma-gamedev compile --lods 0.5,0.25` to reduce triangle count.".into()),
+            hint: Some("Use `sculta-gamedev lods` or `sculta-gamedev compile --lods 0.5,0.25` to reduce triangle count.".into()),
         }
     });
 
@@ -230,7 +230,7 @@ pub fn audit_game_mesh(mesh: &PolyMesh, opts: &QaOptions) -> Result<GameQaReport
                 "No authored UV0; world-scale box projection yields {:.0} px/m (variance {:.2}x)",
                 td.median_px_per_m, td.variance_ratio
             ),
-            hint: Some("Run `forma-gamedev compile` to bake world-scale UV0 + lightmap UV1 automatically.".into()),
+            hint: Some("Run `sculta-gamedev compile` to bake world-scale UV0 + lightmap UV1 automatically.".into()),
         }
     } else if td.variance_ratio > 2.5 || td.degenerate_uv_tris > 0 {
         QaCheck {
@@ -273,7 +273,7 @@ pub fn audit_game_mesh(mesh: &PolyMesh, opts: &QaOptions) -> Result<GameQaReport
                 "Raw ACMR {:.2} > {:.2} (Forsyth reduces to {:.2})",
                 raw_vc.acmr, opts.max_acmr_warn, opt_vc.acmr
             ),
-            hint: Some("Compile with `forma-gamedev compile` (Forsyth vertex cache optimization enabled by default).".into()),
+            hint: Some("Compile with `sculta-gamedev compile` (Forsyth vertex cache optimization enabled by default).".into()),
         }
     });
 
@@ -356,7 +356,7 @@ pub fn audit_game_mesh(mesh: &PolyMesh, opts: &QaOptions) -> Result<GameQaReport
     })
 }
 
-/// Run the 8-check Game-Readiness QA Gate across all parts of a Forma `Scene`.
+/// Run the 8-check Game-Readiness QA Gate across all parts of a Sculta `Scene`.
 pub fn audit_game_scene(scene: &Scene, opts: &QaOptions) -> Result<GameQaReport> {
     let names = scene.part_names();
     if names.is_empty() {

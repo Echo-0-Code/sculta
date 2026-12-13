@@ -2,7 +2,7 @@
 //!
 //! Inspired by Insomniac Games' **"Ultimate Trim"** (*Sunset Overdrive* / AAA UE5 environments):
 //! automatically snaps planar and beveled faces onto standardized horizontal UV trim strips using
-//! Forma's exact semantic face tags (`bevel`, `chamfer`, `fillet`, `top`, `bottom`, `side`,
+//! Sculta's exact semantic face tags (`bevel`, `chamfer`, `fillet`, `top`, `bottom`, `side`,
 //! `front`, `back`, `left`, `right`) and local longest-edge tangent alignment.
 //!
 //! - `U` tiles cleanly in world meters (`u_scale`) along each face's longest edge (so bevel strips
@@ -11,8 +11,8 @@
 //!   bleed into neighboring trim bands.
 
 use crate::{GameError, Result};
-use forma_core::math::Vec3;
-use forma_core::PolyMesh;
+use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -27,7 +27,7 @@ pub struct TrimStrip {
     /// World meters mapped to `1.0` U unit along the strip length.
     #[serde(default = "default_u_scale")]
     pub u_scale: f64,
-    /// Forma face tags that route directly to this strip (case-insensitive substring match).
+    /// Sculta face tags that route directly to this strip (case-insensitive substring match).
     #[serde(default)]
     pub tags: Vec<String>,
     /// Optional material-name substrings that prefer this strip.
@@ -57,7 +57,7 @@ const fn default_v_pad_frac() -> f64 {
 }
 
 impl TrimSheetLayout {
-    /// Built-in 6-strip Insomniac "Ultimate Trim" inspired layout tailored to Forma CAD tags.
+    /// Built-in 6-strip Insomniac "Ultimate Trim" inspired layout tailored to Sculta CAD tags.
     #[must_use]
     pub fn ultimate_preset() -> Self {
         Self {
@@ -230,7 +230,7 @@ fn select_strip(
         .map(|m| m.name.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 1. Highest priority: explicit Forma semantic face tag match (bevel, top, side, bottom, etc.)
+    // 1. Highest priority: explicit Sculta semantic face tag match (bevel, top, side, bottom, etc.)
     for tag in &f.tags {
         let t_low = tag.to_ascii_lowercase();
         for (si, strip) in layout.strips.iter().enumerate() {

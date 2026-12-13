@@ -1,12 +1,12 @@
-//! `forma-gamedev` CLI & opt-in stdio MCP server (`forma-gamedev --mcp`).
+//! `sculta-gamedev` CLI & opt-in stdio MCP server (`sculta-gamedev --mcp`).
 //!
 //! Exit codes:
 //! - `0`: success
 //! - `1`: runtime / geometry / I/O error
 //! - `2`: invalid CLI usage
-//! - `3`: QA gate failed (`forma-gamedev check`)
+//! - `3`: QA gate failed (`sculta-gamedev check`)
 
-use forma_gamedev::{
+use sculta_gamedev::{
     audit_game_mesh, audit_game_scene, batch_compile_paths, build_asset_manifest,
     compile_game_mesh, compile_game_scene, generate_colliders_capped, generate_godot_tscn,
     generate_lod_chain, load_game_path_or_inline, mcp, parse_variant_spec, split_kit_scene, AoMode,
@@ -21,13 +21,13 @@ use std::str::FromStr;
 
 fn print_help() {
     eprintln!(
-        "forma-gamedev {} — Opt-in game-asset compiler & QA gate for Forma\n\
+        "sculta-gamedev {} — Opt-in game-asset compiler & QA gate for Sculta\n\
          \n\
          USAGE:\n\
-         \x20 forma-gamedev presets [--json]\n\
-         \x20 forma-gamedev check <input> [--engine godot|unity|unreal|threejs|bevy]\n\
+         \x20 sculta-gamedev presets [--json]\n\
+         \x20 sculta-gamedev check <input> [--engine godot|unity|unreal|threejs|bevy]\n\
          \x20                       [--max-tris N] [--max-draw-calls N] [--require-grounded] [--json]\n\
-         \x20 forma-gamedev compile <input> --out <file.glb> [OPTIONS]\n\
+         \x20 sculta-gamedev compile <input> --out <file.glb> [OPTIONS]\n\
          \x20   --engine godot|unity|unreal|threejs|bevy   Target engine preset (default: godot)\n\
          \x20   --name <asset_name>                        Root name for LODs/colliders\n\
          \x20   --pivot keep|bottom_center|center|bottom_corner\n\
@@ -57,14 +57,14 @@ fn print_help() {
          \x20   --tscn <file.tscn>                         Emit Godot 4 .tscn sidecar (StaticBody3D + Marker3D)\n\
          \x20   --manifest <file.json>                     Emit cross-engine Asset Manifest JSON sidecar\n\
          \x20   --json                                     Emit machine-readable JSON report\n\
-         \x20 forma-gamedev split <kit.forma> --out-dir <dir> [--engine ...] [--weighted-normals]\n\
+         \x20 sculta-gamedev split <kit.sculta> --out-dir <dir> [--engine ...] [--weighted-normals]\n\
          \x20                       [--palette-uv] [--trim-sheet ...] [--quantize] [--tscn] [--manifest] [--jobs N] [--json]\n\
-         \x20 forma-gamedev batch <inputs...> --out-dir <dir> [--jobs N] [--engine ...] [--quantize]\n\
+         \x20 sculta-gamedev batch <inputs...> --out-dir <dir> [--jobs N] [--engine ...] [--quantize]\n\
          \x20                       [--bake-maps N] [--tscn] [--manifest] [--qa] [--json]\n\
-         \x20 forma-gamedev lods <input> [--engine ...] [--ratios 0.5,0.25] [--out <file.glb>] [--json]\n\
-         \x20 forma-gamedev collider <input> [--engine ...] [--kind decomp|hull|box|sphere|capsule]\n\
+         \x20 sculta-gamedev lods <input> [--engine ...] [--ratios 0.5,0.25] [--out <file.glb>] [--json]\n\
+         \x20 sculta-gamedev collider <input> [--engine ...] [--kind decomp|hull|box|sphere|capsule]\n\
          \x20                          [--max-hulls N] [--out <file.glb>] [--json]\n\
-         \x20 forma-gamedev --mcp                        Run stdio JSON-RPC 2.0 MCP server\n",
+         \x20 sculta-gamedev --mcp                        Run stdio JSON-RPC 2.0 MCP server\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -943,7 +943,7 @@ fn run_batch(args: &[String]) -> ExitCode {
                                 if let Some(ext) = ep.extension().and_then(|e| e.to_str()) {
                                     if matches!(
                                         ext.to_ascii_lowercase().as_str(),
-                                        "forma" | "glb" | "obj" | "stl" | "3mf"
+                                        "sculta" | "glb" | "obj" | "stl" | "3mf"
                                     ) {
                                         inputs.push(ep);
                                     }
@@ -1020,7 +1020,7 @@ fn main() -> ExitCode {
     }
     match args[0].as_str() {
         "-V" | "--version" => {
-            println!("forma-gamedev {}", env!("CARGO_PKG_VERSION"));
+            println!("sculta-gamedev {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         "--mcp" => match mcp::serve_stdio() {
@@ -1038,7 +1038,7 @@ fn main() -> ExitCode {
         "batch" => run_batch(&args[1..]),
         "split" => run_split(&args[1..]),
         other => {
-            eprintln!("error: unknown subcommand '{other}' (run `forma-gamedev --help`)");
+            eprintln!("error: unknown subcommand '{other}' (run `sculta-gamedev --help`)");
             ExitCode::from(2)
         }
     }
@@ -1059,7 +1059,7 @@ fn load_trim_sheet_arg(spec: &str) -> Result<TrimSheetLayout, String> {
 
 fn run_split(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("error: `split` requires <kit.forma>");
+        eprintln!("error: `split` requires <kit.sculta>");
         return ExitCode::from(2);
     }
     let input = &args[0];
@@ -1193,7 +1193,7 @@ fn run_split(args: &[String]) -> ExitCode {
         }
     };
     let LoadedGameInput::Scene(scene) = loaded else {
-        eprintln!("error: `split` requires a multi-part .forma scene script");
+        eprintln!("error: `split` requires a multi-part .sculta scene script");
         return ExitCode::from(1);
     };
 
