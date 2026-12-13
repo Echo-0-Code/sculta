@@ -35,3 +35,18 @@ blender -b --python tools/lrd/rig_model.py -- model.glb rig.json model_rigged.gl
 - Animations become glTF clips. Spring bones cannot be stored in glTF, so they are written to
   `model_rigged.glb.springs.json`; copy `tools/lrd/springs.gd` into the game and call
   `apply(instance, path)`.
+
+## Lessons from generating game parts in bulk (walkers)
+
+`examples/lrd/build_walkers.py` writes nine `.sculta` files from Python helpers and builds them. What it taught:
+
+- **Axes.** Sculta is Z-up, glTF and Godot are Y-up: a Sculta point `(x, y, z)` arrives in Godot as `(x, z, -y)`.
+  Game "down" is Sculta `-z`; the game Z axis is Sculta `-y`. Write a `gp(x, y, z)` helper and author in game coordinates.
+- **Rotation pivots.** `box(...) | rot(a,b,c) | move(...)` rotates about the part's own centre, then places it.
+  `box(..., at=(...)) | rot(...)` rotates about the origin, which throws the part away from where `at` put it.
+  For anything tilted, build at the origin, `rot`, then `move`.
+- **Which `rot` is which.** `rot(0,t,0)` tilts in the game XY plane; `rot(t,0,0)` tilts in the game YZ plane;
+  `rot(0,0,t)` spins about the vertical, which is almost never what a lean wanted.
+- **Check for floating parts.** Render a front and a side view of every generated part and look for pieces that touch
+  nothing. Most mistakes were a pole not reaching its sign or a barrel on the wrong rotation axis.
+- Prefer built-in `cyl(axis=)`, `cone`, `array` and `mirror` over hand-placed rotated boxes where they fit.
