@@ -50,3 +50,6 @@ blender -b --python tools/lrd/rig_model.py -- model.glb rig.json model_rigged.gl
 - **Check for floating parts.** Render a front and a side view of every generated part and look for pieces that touch
   nothing. Most mistakes were a pole not reaching its sign or a barrel on the wrong rotation axis.
 - Prefer built-in `cyl(axis=)`, `cone`, `array` and `mirror` over hand-placed rotated boxes where they fit.
+- **Floating pieces.** `eval` now warns when one part has groups of shells with real gaps between them
+  (`part 'x' has N groups of shells with gaps...`). It uses bounding boxes, so it never flags pieces that merely sit
+  close. Scattered-prop parts (spikes, banners) trigger it on purpose; for a single object it means a piece misses its mount.
