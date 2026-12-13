@@ -195,6 +195,116 @@ pub fn convex_hull(mesh: &PolyMesh, op_id: u32) -> Result<PolyMesh, String> {
     Ok(out)
 }
 
+/// Split a (possibly concave) mesh into up to `pieces` convex hulls that together cover it.
+///
+/// Greedy axis-aligned decomposition: repeatedly take the piece with the largest hull volume,
+/// try cut planes at several quantiles of its vertex coordinates on each axis (triangles that
+/// straddle the plane are clipped), and keep the cut whose two hulls have the smallest total
+/// volume. Every point of the mesh lands in exactly one piece, so the union of the hulls always
+/// contains the mesh. Returns fewer than `pieces` hulls when no piece can be usefully split.
+pub fn convex_decompose(mesh: &PolyMesh, pieces: usize, op_id: u32) -> Result<Vec<PolyMesh>, String> {
+    type Tri = [Vec3; 3];
+    if pieces == 0 {
+        return Err("collider: n must be at least 1".into());
+    }
+    let tris: Vec<Tri> = (0..mesh.faces.len())
+        .flat_map(|fi| mesh.triangulate_face(fi))
+        .filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0])
+        .map(|t| t.map(|i| mesh.verts[i]))
+        .collect();
+    if tris.is_empty() {
+        return Err("collider: empty mesh".into());
+    }
+    let hull_of = |ts: &[Tri]| -> Result<PolyMesh, String> {
+        let mut cloud = PolyMesh::new();
+        for p in ts.iter().flatten() {
+            cloud.add_vert(*p);
+        }
+        convex_hull(&cloud, op_id)
+    };
+    let coord = |p: Vec3, axis: usize| [p.x, p.y, p.z][axis];
+    // Clip one triangle to the half-space `coord <= t` (keep_low) or `coord >= t`, fan-triangulated.
+    let clip = |tri: &Tri, axis: usize, t: f64, keep_low: bool, out: &mut Vec<Tri>| {
+        let inside = |p: Vec3| if keep_low { coord(p, axis) <= t } else { coord(p, axis) >= t };
+        let mut poly: Vec<Vec3> = Vec::with_capacity(4);
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            let (ia, ib) = (inside(a), inside(b));
+            if ia {
+                poly.push(a);
+            }
+            if ia != ib {
+                let (ca, cb) = (coord(a, axis), coord(b, axis));
+                let u = (t - ca) / (cb - ca);
+                poly.push(a + (b - a) * u);
+            }
+        }
+        for k in 1..poly.len().saturating_sub(1) {
+            out.push([poly[0], poly[k], poly[k + 1]]);
+        }
+    };
+    struct Piece {
+        tris: Vec<Tri>,
+        hull: PolyMesh,
+        vol: f64,
+        splittable: bool,
+    }
+    let root = hull_of(&tris)?;
+    let vol = root.signed_volume();
+    let mut set = vec![Piece { tris, hull: root, vol, splittable: true }];
+    while set.len() < pieces {
+        let mut order: Vec<usize> = (0..set.len()).filter(|&i| set[i].splittable).collect();
+        order.sort_by(|&a, &b| set[b].vol.total_cmp(&set[a].vol));
+        let mut done = false;
+        for i in order {
+            let mut best: Option<(f64, Vec<Tri>, PolyMesh, Vec<Tri>, PolyMesh)> = None;
+            for axis in 0..3 {
+                let mut cs: Vec<f64> = set[i].tris.iter().flatten().map(|&p| coord(p, axis)).collect();
+                cs.sort_by(f64::total_cmp);
+                let (lo, hi) = (cs[0], cs[cs.len() - 1]);
+                if hi - lo < 1e-9 {
+                    continue;
+                }
+                let mut planes: Vec<f64> = (1..8).map(|q| cs[cs.len() * q / 8]).collect();
+                planes.push(0.5 * (lo + hi));
+                planes.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+                for t in planes {
+                    if t <= lo + 1e-9 || t >= hi - 1e-9 {
+                        continue;
+                    }
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    for tri in &set[i].tris {
+                        clip(tri, axis, t, true, &mut a);
+                        // Pieces lying on the cut plane belong to the low side only.
+                        let mut hi_part = Vec::new();
+                        clip(tri, axis, t, false, &mut hi_part);
+                        b.extend(hi_part.into_iter().filter(|q| q.iter().any(|&p| coord(p, axis) > t + 1e-9)));
+                    }
+                    let (Ok(ha), Ok(hb)) = (hull_of(&a), hull_of(&b)) else { continue };
+                    let total = ha.signed_volume() + hb.signed_volume();
+                    if best.as_ref().is_none_or(|x| total < x.0) {
+                        best = Some((total, a, ha, b, hb));
+                    }
+                }
+            }
+            match best {
+                Some((_, a, ha, b, hb)) => {
+                    let (va, vb) = (ha.signed_volume(), hb.signed_volume());
+                    set[i] = Piece { tris: a, hull: ha, vol: va, splittable: true };
+                    set.push(Piece { tris: b, hull: hb, vol: vb, splittable: true });
+                    done = true;
+                    break;
+                }
+                None => set[i].splittable = false,
+            }
+        }
+        if !done {
+            break;
+        }
+    }
+    Ok(set.into_iter().map(|p| p.hull).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +343,37 @@ mod tests {
         assert!((h.signed_volume() - 1.0 / 6.0).abs() < 1e-12);
         let flat = cloud(&[(0., 0., 0.), (1., 0., 0.), (0., 1., 0.), (1., 1., 0.)]);
         assert!(convex_hull(&flat, 1).is_err());
+    }
+
+    #[test]
+    fn l_shape_decomposes_tighter_than_one_hull() {
+        // L-shaped prism: 2x2 footprint minus a 1x1 corner, height 1 (volume 3).
+        let l = [(0., 0.), (2., 0.), (2., 1.), (1., 1.), (1., 2.), (0., 2.)];
+        let mut m = PolyMesh::new();
+        for z in [0.0, 1.0] {
+            for &(x, y) in &l {
+                m.add_vert(Vec3 { x, y, z });
+            }
+        }
+        let tri = |m: &mut PolyMesh, a: usize, b: usize, c: usize| {
+            m.add_face(vec![a, b, c], 1, None);
+        };
+        for (a, b, c) in [(0, 1, 2), (0, 2, 3), (0, 3, 5), (3, 4, 5)] {
+            tri(&mut m, a, b, c);
+            tri(&mut m, a + 6, b + 6, c + 6);
+        }
+        for i in 0..6 {
+            let j = (i + 1) % 6;
+            tri(&mut m, i, j, j + 6);
+            tri(&mut m, i, j + 6, i + 6);
+        }
+        let one = convex_decompose(&m, 1, 1).unwrap();
+        let two = convex_decompose(&m, 2, 1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(two.len(), 2);
+        let v1: f64 = one.iter().map(|h| h.signed_volume()).sum();
+        let v2: f64 = two.iter().map(|h| h.signed_volume()).sum();
+        assert!(v1 > 3.4 && v2 < 3.0 + 1e-6, "one {v1} two {v2}");
+        assert!(v2 >= 3.0 - 1e-9, "must still cover the L (vol 3): {v2}");
     }
 }
