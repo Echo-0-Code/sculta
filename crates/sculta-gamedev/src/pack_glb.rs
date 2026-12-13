@@ -45,6 +45,12 @@ pub struct CompileOptions {
     pub engine: GameEngine,
     pub asset_name: String,
     pub pivot: PivotMode,
+    /// Uniform scale applied to the model (and its sockets) before anything else; `1.0` keeps it.
+    #[serde(default = "default_scale")]
+    pub scale: f64,
+    /// Scale so the model is this many units tall (Z extent), overriding `scale`. Games read glTF as metres.
+    #[serde(default)]
+    pub target_height: Option<f64>,
     /// UV0 strategy: `Box` (world-scale tiling) or `Atlas` (Hullyeah adaptive non-overlapping `[0,1]^2`).
     pub uv0_mode: Uv0Mode,
     /// Meters per UV tile for world-scale box UV0 (`None` preserves existing mesh UVs if present).
@@ -98,6 +104,10 @@ pub struct CompileOptions {
     pub variants: Vec<MaterialVariant>,
 }
 
+fn default_scale() -> f64 {
+    1.0
+}
+
 impl CompileOptions {
     #[must_use]
     pub fn for_engine(engine: GameEngine, asset_name: impl Into<String>) -> Self {
@@ -106,6 +116,8 @@ impl CompileOptions {
             engine,
             asset_name: asset_name.into(),
             pivot: PivotMode::BottomCenter,
+            scale: 1.0,
+            target_height: None,
             uv0_mode: Uv0Mode::Box,
             box_uv_meters: Some(preset.default_box_uv_meters),
             generate_uv1: preset.default_lightmap_uv1,
@@ -277,6 +289,28 @@ fn compute_pivot_offset(mesh: &PolyMesh, mode: PivotMode) -> Vec3 {
         PivotMode::Center => Vec3::new(-c.x, -c.y, -c.z),
         PivotMode::BottomCorner => Vec3::new(-bb.min.x, -bb.min.y, -bb.min.z),
     }
+}
+
+/// The uniform factor to apply: `target_height` (Z extent) wins over `scale`.
+fn resolve_scale(mesh: &PolyMesh, opts: &CompileOptions) -> Result<f64> {
+    if let Some(h) = opts.target_height {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for v in &mesh.verts {
+            lo = lo.min(v.z);
+            hi = hi.max(v.z);
+        }
+        let extent = hi - lo;
+        if !(h.is_finite() && h > 0.0) || !(extent.is_finite() && extent > 1e-12) {
+            return Err(GameError::InvalidGeometry(format!(
+                "cannot scale to height {h}: model height is {extent}"
+            )));
+        }
+        return Ok(h / extent);
+    }
+    if !(opts.scale.is_finite() && opts.scale > 0.0) {
+        return Err(GameError::InvalidGeometry(format!("scale must be positive, got {}", opts.scale)));
+    }
+    Ok(opts.scale)
 }
 
 fn translate_mesh_in_place(mesh: &mut PolyMesh, delta: Vec3) {
@@ -1347,6 +1381,14 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
         working.materials.push(Material::default());
     }
 
+    // 0. Scale to game units (metres), sockets included, before the pivot is worked out.
+    let model_scale = resolve_scale(&working, opts)?;
+    if (model_scale - 1.0).abs() > 1e-12 {
+        for v in &mut working.verts {
+            *v = *v * model_scale;
+        }
+    }
+
     // 1. Apply pivot normalization uniformly to geometry and sockets
     let pivot_delta = compute_pivot_offset(&working, opts.pivot);
     translate_mesh_in_place(&mut working, pivot_delta);
@@ -1652,7 +1694,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
         if !opts.embed_sockets {
             continue;
         }
-        let p = Vec3::new(sock.position[0], sock.position[1], sock.position[2]) + pivot_delta;
+        let p = Vec3::new(sock.position[0], sock.position[1], sock.position[2]) * model_scale + pivot_delta;
         let t = sculta_to_gltf_pos(p);
         let n_idx = builder.nodes.len();
         builder.nodes.push(json!({

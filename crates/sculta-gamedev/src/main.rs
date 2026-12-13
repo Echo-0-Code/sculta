@@ -32,6 +32,7 @@ fn print_help() {
          \x20   --engine godot|unity|unreal|threejs|bevy   Target engine preset (default: godot)\n\
          \x20   --name <asset_name>                        Root name for LODs/colliders\n\
          \x20   --pivot keep|bottom_center|center|bottom_corner\n\
+         \x20   --scale <factor> | --height <units>        Uniform scale, or fit the Z height (sockets scale too)\n\
          \x20   --uv0-mode box|atlas|palette|trim_sheet    UV0 strategy (world box, Hullyeah atlas, 1-draw palette, or trim sheet)\n\
          \x20   --palette-uv                               Shortcut for --uv0-mode palette (64x64 Albedo+ORM swatch -> 1 draw call)\n\
          \x20   --trim-sheet <ultimate|layout.json>        Snap faces by CAD tags (bevel/top/side) onto horizontal trim strips\n\
@@ -243,6 +244,8 @@ fn run_compile(args: &[String]) -> ExitCode {
     let mut engine = GameEngine::Godot;
     let mut custom_name: Option<String> = None;
     let mut pivot: Option<PivotMode> = None;
+    let mut scale: Option<f64> = None;
+    let mut height: Option<f64> = None;
     let mut uv0_mode = Uv0Mode::Box;
     let mut box_uv: Option<f64> = None;
     let mut uv1_override: Option<bool> = None;
@@ -296,6 +299,27 @@ fn run_compile(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--scale" | "--height" => {
+                let flag = args[i].clone();
+                match next_arg(args, &mut i, &flag).and_then(|s| {
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .ok_or_else(|| format!("invalid {flag} '{s}' (expected a positive number)"))
+                }) {
+                    Ok(v) => {
+                        if flag == "--scale" {
+                            scale = Some(v);
+                        } else {
+                            height = Some(v);
+                        }
+                    }
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--pivot" => match next_arg(args, &mut i, "--pivot")
                 .and_then(|s| PivotMode::from_str(s).map_err(|e| e.to_string()))
             {
@@ -529,6 +553,10 @@ fn run_compile(args: &[String]) -> ExitCode {
     if let Some(p) = pivot {
         opts.pivot = p;
     }
+    if let Some(v) = scale {
+        opts.scale = v;
+    }
+    opts.target_height = height;
     opts.uv0_mode = uv0_mode;
     if let Some(b) = box_uv {
         opts.box_uv_meters = Some(b);
