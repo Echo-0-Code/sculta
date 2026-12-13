@@ -53,3 +53,5 @@ blender -b --python tools/lrd/rig_model.py -- model.glb rig.json model_rigged.gl
 - **Floating pieces.** `eval` now warns when one part has groups of shells with real gaps between them
   (`part 'x' has N groups of shells with gaps...`). It uses bounding boxes, so it never flags pieces that merely sit
   close. Scattered-prop parts (spikes, banners) trigger it on purpose; for a single object it means a piece misses its mount.
+- **Game units.** Games read glTF as metres. `sculta-gamedev compile --height 1.8` fits a model's Z height, or
+  `--scale 0.1` multiplies it; sockets scale with the model. The MCP `compile` tool takes `scale` and `height` too.

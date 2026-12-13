@@ -77,6 +77,14 @@ pub fn tools_list_json() -> Value {
             json!({ "type": "string", "enum": ["keep", "bottom_center", "center", "bottom_corner"] }),
         ),
         (
+            "scale",
+            json!({ "type": "number", "description": "Uniform scale before pivot (sockets scale too)" }),
+        ),
+        (
+            "height",
+            json!({ "type": "number", "description": "Fit the model's Z height to this many units (wins over scale)" }),
+        ),
+        (
             "uv0_mode",
             json!({ "type": "string", "enum": ["box", "atlas", "palette", "trim_sheet"] }),
         ),
@@ -253,6 +261,10 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
             if let Some(p) = args.get("pivot").and_then(Value::as_str) {
                 opts.pivot = PivotMode::from_str(p).map_err(|e| e.to_string())?;
             }
+            if let Some(v) = args.get("scale").and_then(Value::as_f64) {
+                opts.scale = v;
+            }
+            opts.target_height = args.get("height").and_then(Value::as_f64);
             if let Some(um) = args.get("uv0_mode").and_then(Value::as_str) {
                 opts.uv0_mode = Uv0Mode::from_str(um).map_err(|e| e.to_string())?;
             }
