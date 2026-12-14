@@ -118,6 +118,10 @@ pub struct Rig {
     /// Weight brushes, applied in order after the automatic weights.
     #[serde(default)]
     pub weights: Vec<Brush>,
+    /// IK joint limits per bone: `[[min x, y, z], [max x, y, z]]` Euler degrees. `reach`
+    /// clamps to them, so a limit wins over the target.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, [[f64; 3]; 2]>,
 }
 
 /// A capsule fitted to the vertices one bone owns, in model units (Z up).
@@ -180,6 +184,17 @@ fn shortest_arc(from: Vec3, to: Vec3) -> [[f64; 3]; 3] {
         let other = if from.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
         (from.cross(other).normalized(), 0.0)
     };
+    let (x, y, z, k) = (axis.x, axis.y, axis.z, 1.0 - cos);
+    [
+        [cos + x * x * k, x * y * k - z * sin, x * z * k + y * sin],
+        [y * x * k + z * sin, cos + y * y * k, y * z * k - x * sin],
+        [z * x * k - y * sin, z * y * k + x * sin, cos + z * z * k],
+    ]
+}
+
+/// Rotation of `deg` degrees about unit `axis` (right-handed).
+fn axis_angle(axis: Vec3, deg: f64) -> [[f64; 3]; 3] {
+    let (sin, cos) = deg.to_radians().sin_cos();
     let (x, y, z, k) = (axis.x, axis.y, axis.z, 1.0 - cos);
     [
         [cos + x * x * k, x * y * k - z * sin, x * z * k + y * sin],
@@ -597,6 +612,62 @@ impl Rig {
         bend: Option<[f64; 3]>,
         chain: usize,
     ) -> Result<Vec<(String, [f64; 3])>, String> {
+        self.solve_reach_twist(pose, end, target, bend, chain, 0.0)
+    }
+
+    /// [`Rig::solve_reach`], then `twist` degrees about the end bone's own axis (a forearm
+    /// turning the palm; the tip stays put), then the bones' [`Rig::limits`].
+    pub fn solve_reach_twist(
+        &self,
+        pose: &Pose,
+        end: &str,
+        target: [f64; 3],
+        bend: Option<[f64; 3]>,
+        chain: usize,
+        twist: f64,
+    ) -> Result<Vec<(String, [f64; 3])>, String> {
+        let mut solved = self.solve_limb(pose, end, target, bend, chain)?;
+        if !twist.is_finite() {
+            return Err("reach: twist must be a number of degrees".into());
+        }
+        if twist != 0.0 {
+            let bone = self.bone(end).ok_or_else(|| format!("unknown bone '{end}'"))?;
+            let axis = (Vec3::from_array(bone.tail) - Vec3::from_array(bone.head)).normalized();
+            if let Some(last) = solved.last_mut() {
+                let m = Vec3::euler_xyz_deg_matrix(last.1[0], last.1[1], last.1[2]);
+                last.1 = euler_xyz_deg(&mat_mul(&m, &axis_angle(axis, twist)));
+            }
+        }
+        for (bone, angles) in &mut solved {
+            if let Some([lo, hi]) = self.limits.get(bone.as_str()) {
+                for i in 0..3 {
+                    angles[i] = angles[i].clamp(lo[i], hi[i]);
+                }
+            }
+        }
+        Ok(solved)
+    }
+
+    /// Set `bone`'s IK limits, Euler XYZ degrees.
+    pub fn set_limit(&mut self, bone: &str, min: [f64; 3], max: [f64; 3]) -> Result<(), String> {
+        if self.bone(bone).is_none() {
+            return Err(format!("limit: unknown bone '{bone}' (define it with bone() first)"));
+        }
+        if min.iter().chain(&max).any(|v| !v.is_finite()) || (0..3).any(|i| min[i] > max[i]) {
+            return Err("limit: min and max are (x,y,z) degrees with min <= max on every axis".into());
+        }
+        self.limits.insert(bone.to_string(), [min, max]);
+        Ok(())
+    }
+
+    fn solve_limb(
+        &self,
+        pose: &Pose,
+        end: &str,
+        target: [f64; 3],
+        bend: Option<[f64; 3]>,
+        chain: usize,
+    ) -> Result<Vec<(String, [f64; 3])>, String> {
         if chain != 2 {
             return self.solve_chain(pose, end, target, bend, chain);
         }
@@ -762,9 +833,10 @@ impl Rig {
         target: [f64; 3],
         bend: Option<[f64; 3]>,
         chain: usize,
+        twist: f64,
     ) -> Result<(), String> {
         let current = if self.poses.contains_key(name) { self.pose_named(name, 0.0)? } else { Pose::new() };
-        let solved = self.solve_reach(&current, end, target, bend, chain)?;
+        let solved = self.solve_reach_twist(&current, end, target, bend, chain, twist)?;
         let pose = self.poses.entry(name.to_string()).or_default();
         for (bone, angles) in solved {
             pose.insert(bone, angles.to_vec());
@@ -774,6 +846,7 @@ impl Rig {
 
     /// `solve_reach` stored as keys of a clip at `time`. The target is met at the key; between
     /// keys the angles are interpolated, so add keys where a hand or foot must stay put.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the reach_key(clip, time, bone, target, bend=, chain=, twist=) script call")]
     pub fn reach_key(
         &mut self,
         clip: &str,
@@ -782,9 +855,10 @@ impl Rig {
         target: [f64; 3],
         bend: Option<[f64; 3]>,
         chain: usize,
+        twist: f64,
     ) -> Result<(), String> {
         let current = self.anims.get(clip).map(|c| Self::sample(c, time)).unwrap_or_default();
-        let solved = self.solve_reach(&current, end, target, bend, chain)?;
+        let solved = self.solve_reach_twist(&current, end, target, bend, chain, twist)?;
         let tracks = &mut self.anims.entry(clip.to_string()).or_default().tracks;
         for (bone, mut angles) in solved {
             let keys = tracks.entry(bone).or_default();
@@ -1051,11 +1125,30 @@ mod tests {
     fn reach_puts_the_hand_on_the_target_with_the_elbow_on_the_bend_side() {
         let mut rig = arm();
         for (target, bend) in [([1.2, 0.8, 0.0], [0.0, 0.0, 1.0]), ([-0.5, 0.0, -1.4], [0.0, 1.0, 0.0]), ([0.0, -1.99, 0.0], [1.0, 0.0, 0.0])] {
-            rig.reach_pose("p", "Elbow", target, Some(bend), 2).unwrap();
+            rig.reach_pose("p", "Elbow", target, Some(bend), 2, 0.0).unwrap();
             let bones = rig.posed_bones(&rig.pose_named("p", 0.0).unwrap()).unwrap();
             assert!(close_to(bones[1].2, target, 1e-6), "{target:?}: {:?}", bones[1].2);
             assert!(bones[1].1.dot(Vec3::from_array(bend)) > 0.0, "elbow {:?} against {bend:?}", bones[1].1);
         }
+    }
+
+    #[test]
+    fn reach_twist_keeps_the_tip_and_limits_clamp() {
+        let arm = r#"{"bones":[{"name":"Upper","head":[0,0,1],"tail":[1,0,1]},
+            {"name":"Lower","parent":"Upper","head":[1,0,1],"tail":[2,0,1]}]}"#;
+        let mut rig = Rig::from_json(arm).unwrap();
+        let target = [1.2, 0.6, 1.4];
+        rig.reach_pose("plain", "Lower", target, Some([0.0, 0.0, 1.0]), 2, 0.0).unwrap();
+        rig.reach_pose("turned", "Lower", target, Some([0.0, 0.0, 1.0]), 2, 70.0).unwrap();
+        let tip = |name: &str| rig.posed_bones(&rig.pose_named(name, 0.0).unwrap()).unwrap()[1].2;
+        assert!(close_to(tip("turned"), target, 1e-6), "twist moved the tip: {:?}", tip("turned"));
+        assert_ne!(rig.poses["plain"]["Lower"], rig.poses["turned"]["Lower"]);
+
+        rig.set_limit("Upper", [0.0; 3], [0.0; 3]).unwrap();
+        rig.reach_pose("held", "Lower", target, Some([0.0, 0.0, 1.0]), 2, 0.0).unwrap();
+        assert!(rig.poses["held"]["Upper"].iter().all(|v| v.abs() < 1e-9));
+        assert!(rig.set_limit("Nope", [0.0; 3], [1.0; 3]).is_err());
+        assert!(rig.set_limit("Upper", [10.0, 0.0, 0.0], [0.0; 3]).is_err());
     }
 
     #[test]
@@ -1067,12 +1160,12 @@ mod tests {
               "poses":{"bow":{"Spine":[30,0,0]}}}"#,
         )
         .unwrap();
-        rig.reach_pose("bow", "Lower", [1.0, -0.5, 0.5], Some([0.0, 0.0, -1.0]), 2).unwrap();
+        rig.reach_pose("bow", "Lower", [1.0, -0.5, 0.5], Some([0.0, 0.0, -1.0]), 2, 0.0).unwrap();
         let bones = rig.posed_bones(&rig.pose_named("bow", 0.0).unwrap()).unwrap();
         assert!(close_to(bones[2].2, [1.0, -0.5, 0.5], 1e-6));
-        assert!(rig.reach_pose("far", "Lower", [9.0, 0.0, 0.0], Some([0.0, 0.0, 1.0]), 2).unwrap_err().contains("reaches"));
-        assert!(rig.reach_pose("straight", "Lower", [1.0, 0.0, 1.5], None, 2).unwrap_err().contains("bend"));
-        assert!(rig.reach_pose("root", "Spine", [0.0, 0.0, 0.5], None, 2).unwrap_err().contains("two-bone"));
+        assert!(rig.reach_pose("far", "Lower", [9.0, 0.0, 0.0], Some([0.0, 0.0, 1.0]), 2, 0.0).unwrap_err().contains("reaches"));
+        assert!(rig.reach_pose("straight", "Lower", [1.0, 0.0, 1.5], None, 2, 0.0).unwrap_err().contains("bend"));
+        assert!(rig.reach_pose("root", "Spine", [0.0, 0.0, 0.5], None, 2, 0.0).unwrap_err().contains("two-bone"));
     }
 
     #[test]
