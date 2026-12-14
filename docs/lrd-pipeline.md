@@ -15,7 +15,20 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 
 - Hand-made animation beyond rotation, offset and IK keys.
 - Sculpting, Geometry Nodes, shader work and final renders.
-- Retopology and hand-placed UVs for hero assets.
+- Retopology for hero assets; free-form UV seam editing.
+
+## Placing UVs by hand
+
+```
+crate = box(1,1,1) | uv_project(rect=(0,0,0.5,0.5), faces="front") | uv_project(rect=(0.5,0,1,0.5), faces="top")
+post  = cyl(0.1, 2) | uv_project(rect=(0,0.5,1,1), faces="sides", project="cylinder")
+```
+
+`uv_project` puts the chosen faces in a rectangle of the texture, with `(0, 0)` at the bottom left.
+`project` is `planar` (default), `box` or `cylinder`; `axis` picks the side looked from (or the axis
+wrapped around); `rotate` turns by quarters, `flip` mirrors, and `fit="keep"` keeps proportions.
+Faces are not moved by later calls on other faces. `sculta render --view uv -o uv.png model.sculta`
+draws the layout, with shared texels in red.
 
 ## Baking a room's lighting
 
