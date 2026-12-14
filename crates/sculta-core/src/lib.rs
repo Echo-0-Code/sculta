@@ -32,6 +32,7 @@ pub mod primitives;
 pub mod remesh;
 pub mod render;
 pub mod rig;
+pub mod rig_export;
 pub mod scene;
 pub mod selector;
 pub(crate) mod simd;
