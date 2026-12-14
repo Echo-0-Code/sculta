@@ -163,6 +163,54 @@ impl TriBvh {
         false
     }
 
+    /// The nearest triangle hit by `orig + t * dir` with `t` in `(t_min, t_max)`:
+    /// `(t, tri_idx)`. Both sides of a triangle count.
+    #[must_use]
+    pub fn first_hit(&self, orig: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> Option<(f64, usize)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let inv = |d: f64| if d.abs() > 1e-12 { 1.0 / d } else { 1e12_f64.copysign(d) };
+        let inv_dir = Vec3::new(inv(dir.x), inv(dir.y), inv(dir.z));
+        let mut far = t_max;
+        let mut best = None;
+        let mut stack = vec![0_u32];
+        while let Some(ni) = stack.pop() {
+            let node = self.nodes[ni as usize];
+            let (a, b) = ((node.bmin - orig), (node.bmax - orig));
+            let (x0, x1) = (a.x * inv_dir.x, b.x * inv_dir.x);
+            let (y0, y1) = (a.y * inv_dir.y, b.y * inv_dir.y);
+            let (z0, z1) = (a.z * inv_dir.z, b.z * inv_dir.z);
+            let enter = x0.min(x1).max(y0.min(y1)).max(z0.min(z1));
+            let exit = x0.max(x1).min(y0.max(y1)).min(z0.max(z1));
+            if enter > exit || exit < t_min || enter > far {
+                continue;
+            }
+            if node.count == 0 {
+                stack.push(node.left);
+                stack.push(node.right);
+                continue;
+            }
+            for tri in &self.tris[node.start as usize..(node.start + node.count) as usize] {
+                let p = dir.cross(tri.e2);
+                let det = tri.e1.dot(p);
+                if det.abs() < 1e-14 {
+                    continue;
+                }
+                let s = orig - tri.v0;
+                let u = s.dot(p) / det;
+                let q = s.cross(tri.e1);
+                let v = dir.dot(q) / det;
+                let t = tri.e2.dot(q) / det;
+                if u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 && t > t_min && t < far {
+                    far = t;
+                    best = Some((t, tri.tri_idx));
+                }
+            }
+        }
+        best
+    }
+
     /// Find the closest point on the mesh to `p`.
     /// Returns `(closest_point, tri_idx, barycentric [u, v, w], dist_sq)`.
     #[must_use]
