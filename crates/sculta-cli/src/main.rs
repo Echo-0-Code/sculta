@@ -26,7 +26,7 @@ fn write_stdout_line(line: &str) -> bool {
     }
 }
 
-const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
+const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--max-statements N] [--max-macro-calls N]";
 const POSE_OPTIONS: &str = "[--rig rig.json] [--pose NAME|FILE[,..]] [--time T[,..] | --frames N] [--cols N]";
 const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso|uv]";
 
@@ -88,6 +88,8 @@ fn print_help() {
            --json                Emit machine-readable JSON observation to stdout\n\
            --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\
            --smooth DEG          Default auto-smooth angle for parts that never call smooth()/flat() (0 = flat)\n\
+           --max-statements N    Script statement limit (default: 4096, 0 = none), for generated scripts\n\
+           --max-macro-calls N   Total macro-call limit (default: 2048, 0 = none)\n\
          \n\
          EXAMPLES:\n\
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
@@ -374,6 +376,8 @@ fn main() {
     let mut pose_opts = pose::PoseOptions::default();
     let mut preset_option = false;
     let mut rigged = false;
+    let mut max_statements: Option<usize> = None;
+    let mut max_macro_calls: Option<usize> = None;
     let mut in_file: Option<String> = None;
     let mut options_ended = false;
 
@@ -606,6 +610,15 @@ fn main() {
                 export_scene = true;
                 i += 1;
             }
+            flag @ ("--max-statements" | "--max-macro-calls") => {
+                let Some(n) = args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) else {
+                    eprintln!("ERR: {flag} requires a whole number (0 = no limit)");
+                    process::exit(2);
+                };
+                let limit = if flag == "--max-statements" { &mut max_statements } else { &mut max_macro_calls };
+                *limit = Some(n);
+                i += 2;
+            }
             "--pivot" => {
                 if option_value(&args, i).is_none() {
                     eprintln!("ERR: --pivot requires value (origin|center|base)");
@@ -710,6 +723,12 @@ fn main() {
     scene.fs_import_root = fs_import_root;
     // Script statements `pivot(...)` / `smooth(...)` override these command-line defaults.
     scene.export_settings = export_settings;
+    if let Some(n) = max_statements {
+        scene.max_statements = n;
+    }
+    if let Some(n) = max_macro_calls {
+        scene.max_macro_calls = n;
+    }
     if let Some(u) = unit {
         scene.unit = u;
     }
