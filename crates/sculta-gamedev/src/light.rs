@@ -129,14 +129,19 @@ struct Map {
 }
 
 impl Map {
+    /// A colour texture: sRGB, converted to linear light.
     fn decode(data: &[u8]) -> Result<Self> {
+        Self::decode_with(data, |c| linear(c) as f32)
+    }
+
+    fn decode_with(data: &[u8], convert: impl Fn(f64) -> f32) -> Result<Self> {
         let image = image::load_from_memory(data)
             .map_err(|e| GameError::InvalidOption(format!("texture: {e}")))?
             .to_rgb8();
         Ok(Self {
             width: image.width() as usize,
             height: image.height() as usize,
-            texels: image.pixels().map(|p| p.0.map(|c| linear(f64::from(c) / 255.0) as f32)).collect(),
+            texels: image.pixels().map(|p| p.0.map(|c| convert(f64::from(c) / 255.0))).collect(),
         })
     }
 
@@ -172,6 +177,8 @@ struct Paint {
     base: Option<Map>,
     emission: [f64; 3],
     glow: Option<Map>,
+    /// Tangent-space normal map, stored as data (0..1), OpenGL convention.
+    bumps: Option<Map>,
 }
 
 struct Surface {
@@ -348,6 +355,34 @@ struct Texel {
 
 type Corners = Vec<(usize, [usize; 3])>;
 
+/// The directions in which U and V grow across a triangle. `None` when its UVs have no area.
+fn uv_axes(p: [Vec3; 3], uv: [[f64; 2]; 3]) -> Option<(Vec3, Vec3)> {
+    let (e1, e2) = (p[1] - p[0], p[2] - p[0]);
+    let (du1, dv1) = (uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]);
+    let (du2, dv2) = (uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]);
+    let det = du1 * dv2 - du2 * dv1;
+    (det.abs() > 1e-12).then(|| ((e1 * dv2 - e2 * dv1) * (1.0 / det), (e2 * du1 - e1 * du2) * (1.0 / det)))
+}
+
+/// Tilt the shading normal `n` by a normal-map sample in 0..1, using the triangle's UV axes.
+fn bump(n: Vec3, (u, v): (Vec3, Vec3), sample: [f64; 3]) -> Vec3 {
+    let [x, y, z] = sample.map(|c| c * 2.0 - 1.0);
+    let t = u - n * n.dot(u);
+    if t.len_sq() <= 0.0 {
+        return n;
+    }
+    let t = t.normalized();
+    let b = n.cross(t);
+    // Mirrored UVs turn the frame the other way round.
+    let b = if b.dot(v) < 0.0 { b * -1.0 } else { b };
+    let tilted = t * x + b * y + n * z;
+    if tilted.len_sq() > 0.0 {
+        tilted.normalized()
+    } else {
+        n
+    }
+}
+
 /// The scene's triangles ready for ray casting, and the face corners behind each one.
 fn tracer<'a>(mesh: &PolyMesh, unit: Unit, paints: &[Paint], opts: &'a LightBakeOptions) -> (Tracer<'a>, Corners) {
     let diag = mesh.aabb().size().len().max(1e-6);
@@ -414,7 +449,9 @@ fn paints(mesh: &PolyMesh, opts: &LightBakeOptions) -> Result<Vec<Paint>> {
                 Some(data) => Some(Map::decode(data)?),
                 None => m.base_color_tex.as_ref().map(|t| Map::decode(&t.data)).transpose()?,
             };
+            let bumps = opts.textures.iter().find(|s| s.material == m.name).and_then(|s| s.normal.as_deref());
             Ok(Paint {
+                bumps: bumps.map(|data| Map::decode_with(data, |c| c as f32)).transpose()?,
                 // A replacing set brings its own colour, as `compile --texture` does.
                 factor: if set.is_some() { [1.0; 3] } else { std::array::from_fn(|i| linear(f64::from(m.color[i]))) },
                 base,
@@ -526,6 +563,10 @@ fn bake_merged(
             (lo.floor().max(0.0) as usize, (hi.ceil().max(0.0) as usize).min(size - 1))
         };
         let footprint = ((p[1] - p[0]).cross(p[2] - p[0]).len() / area.abs()).sqrt();
+        let bumps = paints[(face.mat_id as usize).min(paints.len() - 1)]
+            .bumps
+            .as_ref()
+            .and_then(|map| uv_axes(p, source).map(|axes| (map, axes)));
         let (x0, x1) = span(uv.map(|c| c.0));
         let (y0, y1) = span(uv.map(|c| c.1));
         for y in y0..=y1 {
@@ -555,6 +596,10 @@ fn bake_merged(
                     let at = |a: (f64, f64), b: (f64, f64)| ((a.0 - sx) * (b.1 - sy) - (a.1 - sy) * (b.0 - sx)) / area;
                     let (u0, u1) = (at(uv[1], uv[2]), at(uv[2], uv[0]));
                     std::array::from_fn(|c| source[0][c] * u0 + source[1][c] * u1 + source[2][c] * (1.0 - u0 - u1))
+                });
+                let normal = bumps.map_or(normal, |(map, axes)| {
+                    let s = uvs.map(|uv| map.sample(uv));
+                    bump(normal, axes, std::array::from_fn(|c| (s[0][c] + s[1][c] + s[2][c] + s[3][c]) * 0.25))
                 });
                 texels.push(Texel { index, point: origin, normal, tri: ti, uvs, footprint });
             }
@@ -743,6 +788,39 @@ mod tests {
         assert_eq!(count(|[r, g, b]| g > 100 && r < 40 && b < 40), 0, "the flat colour is replaced");
         let unknown = LightBakeOptions { textures: vec![TextureSet { material: "nope".into(), ..TextureSet::default() }], ..quick() };
         assert!(bake_light_scene(&scene, &unknown).is_err());
+    }
+
+    #[test]
+    fn a_normal_map_tilts_the_light_along_u_and_v() {
+        let scene = room("floor = box(4,4,0.2) | mat(\"tiles\")");
+        let mut mesh = scene.placed_nodes().next().unwrap().world_mesh().into_owned();
+        // U grows along +X and V along +Y on the top face; the sides get no UV area.
+        for face in &mut mesh.faces {
+            face.uvs = face.verts.iter().map(|&v| [(mesh.verts[v].x / 4.0 + 0.5) as f32, (mesh.verts[v].y / 4.0 + 0.5) as f32]).collect();
+        }
+        let mean = |rgb: [u8; 3], azimuth: f64| {
+            let mut png = Vec::new();
+            image::RgbImage::from_pixel(4, 4, image::Rgb(rgb))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let opts = LightBakeOptions {
+                textures: vec![TextureSet { material: "tiles".into(), normal: Some(png), ..TextureSet::default() }],
+                sun_elevation: 30.0,
+                sun_azimuth: azimuth,
+                sky_strength: 0.0,
+                denoise: false,
+                ..quick()
+            };
+            let out = bake_light(&mesh, &[], scene.unit, &opts).unwrap();
+            let pixels = image::load_from_memory(&out.png).unwrap().to_rgb8();
+            pixels.pixels().map(|p| f64::from(p.0[0])).sum::<f64>() / f64::from(pixels.width() * pixels.height())
+        };
+        let flat = [128, 128, 255];
+        // Azimuth 90 puts the sun towards +X, 180 towards +Y.
+        for (towards, away, azimuth) in [([210, 128, 228], [46, 128, 228], 90.0), ([128, 210, 228], [128, 46, 228], 180.0)] {
+            let (lit, level, shaded) = (mean(towards, azimuth), mean(flat, azimuth), mean(away, azimuth));
+            assert!(lit > level + 1.0 && level > shaded + 1.0, "{azimuth}: {lit} {level} {shaded}");
+        }
     }
 
     #[test]
