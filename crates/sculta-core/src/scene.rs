@@ -232,6 +232,8 @@ pub struct Scene {
     fs_import_roots: Option<Box<[std::path::PathBuf]>>,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
+    /// Total macro calls one script may make; 0 means no limit.
+    pub max_macro_calls: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
@@ -282,6 +284,7 @@ impl Scene {
             fs_import_roots: None,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
+            max_macro_calls: 2_048,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
@@ -1016,6 +1019,7 @@ impl Scene {
         out.fs_import_root = self.fs_import_root.clone();
         out.fs_import_roots = self.fs_import_roots.clone();
         out.max_statements = self.max_statements;
+        out.max_macro_calls = self.max_macro_calls;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
         out.eval_warnings = self.eval_warnings.clone();

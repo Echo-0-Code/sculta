@@ -427,7 +427,6 @@ const MAX_JOIN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMP_ITERS: usize = 512;
 const MAX_TOTAL_COMP_STEPS: usize = 8192;
 const MAX_MACRO_DEPTH: usize = 16;
-const MAX_MACRO_CALLS: usize = 2048;
 
 /// Count-like arguments must be whole non-negative integers.
 fn whole_count_named(v: f64, param: &str, ctx: &str) -> Result<usize, String> {
@@ -2076,9 +2075,10 @@ impl<'a> Parser<'a> {
             ));
         }
         self.macro_calls += 1;
-        if self.macro_calls > MAX_MACRO_CALLS {
+        let max_calls = self.scene.max_macro_calls;
+        if max_calls > 0 && self.macro_calls > max_calls {
             return Err(format!(
-                "{ctx}: total macro calls exceed limit ({MAX_MACRO_CALLS})"
+                "{ctx}: total macro calls exceed limit ({max_calls})"
             ));
         }
         if pos.len() > mdef.params.len() {
