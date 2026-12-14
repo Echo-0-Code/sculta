@@ -1,5 +1,7 @@
 //! `retopo`: a budget is met, the shape is kept and a closed part stays closed.
 
+#![allow(clippy::unwrap_used, reason = "test helpers outside #[test] functions unwrap too")]
+
 use sculta_core::{MeshInvariants, Scene};
 use sculta_lang::{eval_script_typed, Dialect};
 use std::collections::BTreeMap;

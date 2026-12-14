@@ -1,4 +1,6 @@
 //! `marker()` exports a named empty node in scene GLBs (Godot `Node3D`).
+#![allow(clippy::unwrap_used, reason = "test helpers outside #[test] functions unwrap too")]
+
 use sculta_core::Scene;
 use sculta_lang::{eval_script, Dialect};
 
@@ -33,6 +35,6 @@ fn marker_rotation_is_converted_and_name_clash_is_rejected() {
     let q = ns.iter().find(|n| n["name"] == "m").unwrap()["rotation"].as_array().unwrap().clone();
     // 90 deg about Z-up is 90 deg about glTF +Y: (0, sin45, 0, cos45)
     let v: Vec<f64> = q.iter().map(|x| x.as_f64().unwrap()).collect();
-    assert!(v[0].abs() < 1e-6 && (v[1].abs() - 0.70710678).abs() < 1e-5 && v[2].abs() < 1e-6, "{v:?}");
+    assert!(v[0].abs() < 1e-6 && (v[1].abs() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-5 && v[2].abs() < 1e-6, "{v:?}");
     assert!(eval_script(&mut s, Dialect::Pipe, "marker(\"body\")").is_err());
 }
