@@ -44,10 +44,10 @@ pub fn convex_hull(mesh: &PolyMesh, op_id: u32) -> Result<PolyMesh, String> {
     let eps = 1e-9 * diag;
 
     // Initial tetrahedron from extreme points.
-    let i0 = (0..pts.len()).min_by(|&a, &b| pts[a].x.total_cmp(&pts[b].x)).unwrap();
+    let i0 = (0..pts.len()).min_by(|&a, &b| pts[a].x.total_cmp(&pts[b].x)).unwrap_or(0);
     let i1 = (0..pts.len())
         .max_by(|&a, &b| (pts[a] - pts[i0]).len_sq().total_cmp(&(pts[b] - pts[i0]).len_sq()))
-        .unwrap();
+        .unwrap_or(0);
     if (pts[i1] - pts[i0]).len() <= eps {
         return Err("hull: degenerate input (all points coincide)".into());
     }
@@ -58,7 +58,7 @@ pub fn convex_hull(mesh: &PolyMesh, op_id: u32) -> Result<PolyMesh, String> {
     };
     let i2 = (0..pts.len())
         .max_by(|&a, &b| line_dist(pts[a]).total_cmp(&line_dist(pts[b])))
-        .unwrap();
+        .unwrap_or(0);
     if line_dist(pts[i2]) <= eps {
         return Err("hull: degenerate input (all points collinear)".into());
     }
@@ -67,7 +67,7 @@ pub fn convex_hull(mesh: &PolyMesh, op_id: u32) -> Result<PolyMesh, String> {
     let plane_dist = |p: Vec3| (p - pts[i0]).dot(pn).abs();
     let i3 = (0..pts.len())
         .max_by(|&a, &b| plane_dist(pts[a]).total_cmp(&plane_dist(pts[b])))
-        .unwrap();
+        .unwrap_or(0);
     if plane_dist(pts[i3]) <= eps {
         return Err("hull: degenerate input (all points coplanar; a hull needs volume)".into());
     }
@@ -161,7 +161,7 @@ pub fn convex_hull(mesh: &PolyMesh, op_id: u32) -> Result<PolyMesh, String> {
         }
         let mut poly: Vec<usize> = Vec::new();
         if simple && !next.is_empty() {
-            let start = *next.keys().min().unwrap();
+            let start = next.keys().copied().min().unwrap_or_default();
             let mut cur = start;
             loop {
                 poly.push(cur);
@@ -249,6 +249,8 @@ pub fn convex_decompose(mesh: &PolyMesh, pieces: usize, op_id: u32) -> Result<Ve
         vol: f64,
         splittable: bool,
     }
+    /// Total volume of a candidate cut, then each side's triangles and hull.
+    type Split = (f64, Vec<Tri>, PolyMesh, Vec<Tri>, PolyMesh);
     let root = hull_of(&tris)?;
     let vol = root.signed_volume();
     let mut set = vec![Piece { tris, hull: root, vol, splittable: true }];
@@ -257,7 +259,7 @@ pub fn convex_decompose(mesh: &PolyMesh, pieces: usize, op_id: u32) -> Result<Ve
         order.sort_by(|&a, &b| set[b].vol.total_cmp(&set[a].vol));
         let mut done = false;
         for i in order {
-            let mut best: Option<(f64, Vec<Tri>, PolyMesh, Vec<Tri>, PolyMesh)> = None;
+            let mut best: Option<Split> = None;
             for axis in 0..3 {
                 let mut cs: Vec<f64> = set[i].tris.iter().flatten().map(|&p| coord(p, axis)).collect();
                 cs.sort_by(f64::total_cmp);

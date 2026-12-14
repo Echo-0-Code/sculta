@@ -1,5 +1,7 @@
 //! Chosen UV seams, and IK over more than two bones.
 
+#![allow(clippy::unwrap_used, reason = "test helpers outside #[test] functions unwrap too")]
+
 use sculta_core::math::Vec3;
 use sculta_core::Scene;
 use sculta_lang::{eval_script_typed, Dialect};
@@ -26,8 +28,8 @@ fn charts(script: &str) -> usize {
         i
     }
     let mut seen = std::collections::BTreeMap::new();
-    for f in 0..mesh.faces.len() {
-        let n = mesh.faces[f].verts.len();
+    for (f, face) in mesh.faces.iter().enumerate() {
+        let n = face.verts.len();
         for k in 0..n {
             let (a, b) = (key(f, k), key(f, (k + 1) % n));
             if let Some(&g) = seen.get(&(a.min(b), a.max(b))) {
@@ -69,7 +71,7 @@ fn a_five_bone_tail_lands_its_tip_on_the_target() {
         for m in turns.iter().rev() {
             bone = apply(m, bone);
         }
-        tip = tip + bone;
+        tip += bone;
     }
     assert!((tip - Vec3::new(0.3, 0.1, 0.4)).len() < 1e-4, "{tip:?}");
 }

@@ -427,7 +427,7 @@ fn paints(mesh: &PolyMesh, opts: &LightBakeOptions) -> Result<Vec<Paint>> {
 
 /// Edge-aware blur of the traced light: texels mix only with near ones on the same surface that
 /// are about as bright, so shadow edges and creases survive.
-fn denoise(size: usize, texels: &[Texel], light: &mut Vec<[f64; 3]>) {
+fn denoise(size: usize, texels: &[Texel], light: &mut [[f64; 3]]) {
     let mut at = vec![usize::MAX; size * size];
     for (i, t) in texels.iter().enumerate() {
         at[t.index] = i;
@@ -435,7 +435,7 @@ fn denoise(size: usize, texels: &[Texel], light: &mut Vec<[f64; 3]>) {
     let luma = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     const KERNEL: [f64; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
     for step in [1isize, 2, 4] {
-        let previous = light.clone();
+        let previous = light.to_vec();
         for (i, t) in texels.iter().enumerate() {
             let (x, y) = ((t.index % size) as isize, (t.index / size) as isize);
             let mine = luma(previous[i]);
@@ -671,7 +671,7 @@ fn dilate(size: usize, filled: &mut [bool], rgb: &mut [u8], passes: usize) {
                         }
                     }
                 }
-                if count > 0 {
+                if let Some(count) = std::num::NonZeroU32::new(count) {
                     for c in 0..3 {
                         rgb[index * 3 + c] = (sum[c] / count) as u8;
                     }

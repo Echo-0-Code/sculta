@@ -1,5 +1,7 @@
 //! `uv_project`: chosen faces land in the chosen rectangle.
 
+#![allow(clippy::unwrap_used, reason = "test helpers outside #[test] functions unwrap too")]
+
 use sculta_core::Scene;
 use sculta_lang::{eval_script_typed, Dialect};
 
