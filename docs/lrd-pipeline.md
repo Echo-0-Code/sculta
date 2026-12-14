@@ -36,6 +36,63 @@ blender -b --python tools/lrd/rig_model.py -- model.glb rig.json model_rigged.gl
   `model_rigged.glb.springs.json`; copy `tools/lrd/springs.gd` into the game and call
   `apply(instance, path)`.
 
+## Posing and previewing a rig without Blender
+
+Sculta can pose a rigged model and draw it, so gestures and door or ramp animations are checked before Godot or Blender.
+Posing is a preview only: `sculta eval --scene --out model.glb` still writes the rest pose, with or without a rig.
+
+The rig is written in the `.sculta` script (or as JSON, below), in the same Z-up numbers as the model:
+
+```
+bone("Hips",  "",      (0, 0, 0.95), (0, 0, 1.05))     # name, parent ("" = root), head, tail. Parents come first.
+bone("Spine", "Hips",  (0, 0, 1.05), (0, 0, 1.50))
+bind("pelvis", "Hips")                                  # a part follows one bone rigidly
+bind("torso", ["Hips", "Spine"])                        # or bends along several (nearest two bones, smooth)
+pose("bow", "Spine", (35, 0, 0))                        # named pose: bone, (rx, ry, rz) degrees
+key("wave", 0.5, "ElbowR", (0, 55, 0))                  # clip key: clip, time in seconds, bone, rotation
+```
+
+A rotation turns the bone about its `head` on the model's own axes (Euler XYZ, the same as `rot()`), and a child follows
+its parent. A six-number tuple `(rx, ry, rz, ox, oy, oz)` also offsets the bone. Clip keys are interpolated linearly and
+held before the first and after the last key. Parts with no `bind` stay where they are.
+
+```sh
+sculta render --pose rest  --view front -o rest.png  examples/rig/humanoid.sculta
+sculta render --pose cheer --view front -o cheer.png examples/rig/humanoid.sculta
+sculta render --pose bow   --view right -o bow.png   examples/rig/humanoid.sculta
+sculta render --pose wave --frames 4 --view front --size 1024 -o wave_sheet.png examples/rig/humanoid.sculta
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--pose NAME\|FILE[,..]` | `rest`, a pose or clip from the rig, or a pose file `{"Bone": [rx, ry, rz]}`. Draws all parts. |
+| `--time T[,..]` | Seconds to sample a clip at (default 0). |
+| `--frames N` | N evenly spaced samples, first key to last key. |
+| `--cols N` | Contact sheet columns (default up to 4). |
+| `--rig rig.json` | Use a JSON rig instead of the script's. |
+| `--view`, `--camera` | As for any render. A sheet is one view (default `front`), laid out on one shared scale so a figure does not change size between cells. `--camera` is for a single pose. |
+
+`eval --render out.png --pose ...` does the same after evaluating the script. The legend of a sheet (`1=wave@0.000s ...`)
+is printed to stdout. The MCP `eval` and `export` tools take `pose` (comma list) and `frames` with a `.png` path.
+`sculta spec --topic rig` prints the reference.
+
+The JSON rig is the format `tools/lrd/rig_model.py` reads (`bones`, `bind`, `anims`; `springs` is ignored) plus an optional
+`poses` map, so one file can drive both the preview and the Blender export.
+
+Worked example, `examples/rig/humanoid.sculta` (hips, spine, two arms with elbows):
+
+| rest | cheer | bow (right view) |
+| --- | --- | --- |
+| ![rest](assets/rig/rest.png) | ![cheer](assets/rig/cheer.png) | ![bow](assets/rig/bow.png) |
+
+The `wave` clip at 0, 0.5, 1.0 and 1.5 s as one contact sheet:
+
+![wave](assets/rig/wave_sheet.png)
+
+Limits: bones turn about their head with Euler keys (interpolated per angle, not as quaternions, so keep single keys under
+about 180 degrees); weighting is by distance to the two nearest bones of a part's `bind` list; rig statements are not
+undone by `rollback`.
+
 ## Lessons from generating game parts in bulk (walkers)
 
 `examples/lrd/build_walkers.py` writes nine `.sculta` files from Python helpers and builds them. What it taught:
