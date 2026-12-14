@@ -657,6 +657,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "between" => 2,
         "tangents" => 4,
         "decal_anchor" | "anchor" => 6,
+        "collider" => 2,
         _ => return None,
     })
 }
@@ -786,6 +787,7 @@ const CALL_NAMES: &[&str] = &[
     "tangents",
     "decal_anchor",
     "anchor",
+    "collider",
     "sqrt",
     "sin",
     "cos",
@@ -990,6 +992,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "decal_anchor" | "anchor" => &[
             "part", "name", "size", "at", "origin", "normal", "up", "mode",
         ],
+        "collider" => &["part", "mesh", "n", "pieces", "name"],
         _ => return None,
     })
 }
@@ -2885,6 +2888,48 @@ impl<'a> Parser<'a> {
                 self.scene
                     .add_part_decal_anchor(part_opt, anchor)
                     .map_err(|e| self.map_scene_err(&ctx, e))?;
+                return Ok(Val::Bool(true));
+            }
+            "collider" => {
+                let src = kw
+                    .get("part")
+                    .or_else(|| kw.get("mesh"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: collider(part, n=4) needs a part name or mesh"))?
+                    .clone();
+                let (mesh, default_name) = match &src {
+                    Val::Str(pname) => (
+                        self.scene
+                            .get_part(pname)
+                            .map(|m| (**m).clone())
+                            .map_err(|e| self.map_scene_err(&ctx, e))?,
+                        Some(pname.clone()),
+                    ),
+                    other => ((*self.mesh_or_union(other.clone(), &ctx)?).clone(), None),
+                };
+                let base = match kw.get("name").or_else(|| pos.get(1)) {
+                    Some(v) => v.as_str(&ctx)?.to_string(),
+                    None => default_name.ok_or_else(|| {
+                        format!("{ctx}: collider(mesh, name=\"prop\") needs name= when given a mesh")
+                    })?,
+                };
+                let n = kw
+                    .get("n")
+                    .or_else(|| kw.get("pieces"))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(4.0);
+                if !n.is_finite() || !(1.0..=64.0).contains(&n) {
+                    return Err(format!("{ctx}: n must be between 1 and 64 (got {n})"));
+                }
+                let op_id = self.scene.next_op();
+                let hulls = sculta_core::hull::convex_decompose(&mesh, n as usize, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                for (i, h) in hulls.into_iter().enumerate() {
+                    self.scene
+                        .set_part(format!("{base}_{i}_convcolonly"), h)
+                        .map_err(|e| self.map_scene_err(&ctx, e))?;
+                }
                 return Ok(Val::Bool(true));
             }
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), bevel(nut, top_rim, 0.1)

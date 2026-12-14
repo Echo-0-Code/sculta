@@ -197,6 +197,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "vcolor" | "bake_color" => Some("vcolor(color=(r,g,b), low=, high=, axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)"),
         "decimate" | "lod" => Some("decimate(ratio=0.5, faces=)"),
         "hull" => Some("hull()"),
+        "collider" => Some("collider(part_or_mesh, n=4, name=)"),
         "remesh" => Some("remesh(voxel_size=0.0)"),
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
         "load_scene" => Some("load_scene(\"path.glb\", yup=, frames=)"),
@@ -233,6 +234,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `tangents(mode=\"mikk\"|\"radial\", origin=, axis=)` — emit glTF `TANGENT` (`VEC4`); `\"radial\"` infers revolution axis for spun-metal anisotropy\n\
              - `vcolor(color=, low=, high=, axis=z, sun=, shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)` — bake per-corner vertex colors (gradients, directional/toon ramps, base/underside AO) exported as glTF 2.0 `COLOR_0`\n\
              - `decimate(ratio=0.5, faces=)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0\n\
+             - `collider(\"part\", n=4)` — convex decomposition of a concave part into up to n `part_i_convcolonly` hull parts (Godot imports each as a convex collision shape); axis-aligned cuts, hulls always cover the part\n\
              - `hull()` — convex hull of a part (collision proxy). Godot imports `name_convcolonly` as a ConvexPolygonShape3D, `name_col` as a trimesh body: `crate_convcolonly = crate | hull()` with `--scene`"
         ),
         "remesh" => Ok(
