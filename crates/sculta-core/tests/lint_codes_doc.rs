@@ -23,16 +23,19 @@ fn emitted_codes() -> Vec<&'static str> {
     codes
 }
 
-fn documented_codes() -> Vec<&'static str> {
-    let section = CLI_DOC
+fn documented_codes() -> Vec<String> {
+    // A Windows checkout may turn the doc's line endings into CRLF.
+    let doc = CLI_DOC.replace("\r\n", "\n");
+    let section = doc
         .split("\n## Lint codes\n")
         .nth(1)
         .expect("a `## Lint codes` section in docs/reference/cli.md");
     let section = section.split("\n## ").next().unwrap_or(section);
-    let mut codes: Vec<&str> = section
+    let mut codes: Vec<String> = section
         .lines()
         .filter_map(|line| line.strip_prefix("| `"))
         .filter_map(|rest| rest.split('`').next())
+        .map(str::to_string)
         .collect();
     codes.sort_unstable();
     codes
@@ -42,5 +45,5 @@ fn documented_codes() -> Vec<&'static str> {
 fn lint_codes_are_documented() {
     let emitted = emitted_codes();
     assert!(emitted.len() >= 13, "{emitted:?}");
-    assert_eq!(documented_codes(), emitted);
+    assert_eq!(documented_codes(), emitted.iter().map(|c| c.to_string()).collect::<Vec<_>>());
 }
