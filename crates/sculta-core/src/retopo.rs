@@ -292,7 +292,7 @@ impl Work {
             let before = v.map(|i| self.pos[i]);
             let after = v.map(|i| self.pos[if i == a { b } else { i }]);
             let (n0, n1) = (normal(before[0], before[1], before[2]), normal(after[0], after[1], after[2]));
-            if n1.len() < 1e-12 || n0.normalized().dot(n1.normalized()) < 0.3 {
+            if n1.len() < 1e-12 || n0.normalized().dot(n1.normalized()) < 0.6 {
                 return false;
             }
             if after.iter().zip(after.iter().cycle().skip(1)).any(|(p, q)| (*p - *q).len() > longest) {
@@ -365,7 +365,7 @@ impl Work {
 
     /// Even out the spacing along the surface, then put every vertex back on the source.
     fn relax(&mut self, source: &Surface, creases: &[(Vec3, Vec3)]) {
-        let mut moved = self.pos.clone();
+        // One at a time, so each move is checked against where its neighbours now are.
         for v in 0..self.pos.len() {
             if self.around[v].is_empty() {
                 continue;
@@ -375,7 +375,7 @@ impl Work {
             if lines.len() == 2 {
                 let mid = (self.pos[lines[0]] + self.pos[lines[1]]) * 0.5;
                 let target = p + (mid - p) * 0.5;
-                moved[v] = creases
+                let snapped = creases
                     .iter()
                     .map(|&(a, b)| {
                         let ab = b - a;
@@ -383,6 +383,7 @@ impl Work {
                     })
                     .min_by(|x, y| (*x - target).len_sq().total_cmp(&(*y - target).len_sq()))
                     .unwrap_or(p);
+                self.try_move(v, snapped);
             } else if lines.is_empty() {
                 let ring = self.neighbours(v);
                 let centre = ring.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, &u| a + self.pos[u]) * (1.0 / ring.len() as f64);
@@ -392,10 +393,24 @@ impl Work {
                     .normalized();
                 let step = centre - p;
                 let along = step - n * n.dot(step);
-                moved[v] = source.closest(p + along).0;
+                self.try_move(v, source.closest(p + along).0);
             }
         }
-        self.pos = moved;
+    }
+
+    /// Move `v`, unless that folds or flattens one of its triangles. Snapping to the closest point
+    /// can otherwise jump across a narrow groove onto the next ridge.
+    fn try_move(&mut self, v: usize, to: Vec3) {
+        let ok = self.around[v].iter().all(|&t| {
+            let ids = self.tri(t).v;
+            let before = ids.map(|i| self.pos[i]);
+            let after = ids.map(|i| if i == v { to } else { self.pos[i] });
+            let (a, b) = (normal(before[0], before[1], before[2]), normal(after[0], after[1], after[2]));
+            b.len() > 1e-12 && a.normalized().dot(b.normalized()) > 0.8
+        });
+        if ok {
+            self.pos[v] = to;
+        }
     }
 
     fn by_length(&self, longest_first: bool) -> Vec<Edge> {

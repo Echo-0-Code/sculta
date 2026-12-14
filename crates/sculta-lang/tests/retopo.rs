@@ -63,3 +63,18 @@ fn quads_and_bad_options() {
     let mut fresh = Scene::new();
     assert!(eval_script_typed(&mut fresh, Dialect::Pipe, "a = box(1,1,1) | retopo(faces=2)").is_err());
 }
+
+#[test]
+fn deep_narrow_ribs_do_not_fold_over() {
+    // A fluted column: snapping a relaxed vertex must not jump into the next groove.
+    let ring: Vec<String> = (0..84)
+        .map(|i| {
+            let th = i as f64 * std::f64::consts::TAU / 84.0;
+            let r = 0.29 * (1.0 + 0.075 * (th * 14.0).cos());
+            format!("({:.4},{:.4})", r * th.cos(), r * th.sin())
+        })
+        .collect();
+    let ring = ring.join(",");
+    let (_, warnings) = run(&format!("a = loft([(0, [{ring}]), (0.8, [{ring}]), (1.6, [{ring}])], 84) | retopo(faces=1500)"));
+    assert!(!warnings.iter().any(|w| w.contains("self-intersect")), "{warnings:?}");
+}
