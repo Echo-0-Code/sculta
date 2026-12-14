@@ -687,6 +687,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "flat" => 0,
         "pivot" => 1,
         "smooth" | "unwrap" | "uv" => 2,
+        "retopo" => 1,
         "uv_project" => 2,
         "tangents" => 3,
         "decal_anchor" | "anchor" => 6,
@@ -862,6 +863,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "unwrap",
     "uv",
     "uv_project",
+    "retopo",
     "tangents",
     "decal_anchor",
     "anchor",
@@ -1064,6 +1066,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "multiply",
         ],
         "remesh" => &["voxel_size", "size"],
+        "retopo" => &["faces", "iterations", "crease", "quads"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name", "pivot"],
         _ => return None,
@@ -3073,7 +3076,7 @@ impl<'a> Parser<'a> {
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "hull" | "smooth" | "flat" | "solidify" | "deform"
-            | "unwrap" | "uv" | "uv_project" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
+            | "unwrap" | "uv" | "uv_project" | "retopo" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
             | "bake_color" | "remesh" | "bisect" | "pivot" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
@@ -4470,6 +4473,31 @@ impl<'a> Parser<'a> {
                     stats.inverted_tris
                 ));
                 Ok(mesh)
+            }
+            "retopo" => {
+                let mut opts = sculta_core::retopo::RetopoOptions::default();
+                if let Some(v) = kw.get("faces").or_else(|| pos.first()) {
+                    opts.faces = whole_count(v.as_num(&ctx)?, &ctx)?;
+                }
+                if let Some(v) = kw.get("iterations") {
+                    opts.iterations = whole_count(v.as_num(&ctx)?, &ctx)?;
+                }
+                if let Some(v) = kw.get("crease") {
+                    opts.crease_deg = v.as_num(&ctx)?;
+                }
+                if let Some(v) = kw.get("quads") {
+                    opts.quads = v.as_bool(&ctx)?;
+                }
+                let (out, report) = sculta_core::retopo::retopo(&mesh, &opts).map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene.push_note(format!(
+                    "retopo: {} -> {} triangles ({} quads), deviation max={:.4} mean={:.5}; UVs and vertex colours are not kept",
+                    report.source_triangles,
+                    report.triangles,
+                    report.quads,
+                    report.max_deviation,
+                    report.mean_deviation
+                ));
+                Ok(out)
             }
             "uv_project" => {
                 use sculta_core::uv_place::{place_uvs, Placement, Projection};
