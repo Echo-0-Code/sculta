@@ -231,6 +231,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `smooth(angle=35, weighted=true)` / `flat()` — auto-smooth & area/angle-weighted normals in GLB\n\
              - Bare `smooth(50)` or bare `flat()` (no part) changes the default for every part that never calls `smooth()`/`flat()`\n\
              - `uv_project(rect=(u0,v0,u1,v1), faces=\"top\", project=\"planar\"|\"box\"|\"cylinder\", axis=\"z\", rotate=90, flip=\"u\", fit=\"keep\")` — put chosen faces in a chosen part of the texture ((0,0) bottom left); chain one per face group. Check with `--view uv`.\n\
+             - `unwrap(seams=[(x,y,z,nx,ny,nz)], islands=[\"top\"])` — cut charts only where you say\n\
              - `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2 (auto-emits MikkTSpace glTF `TANGENT`)\n\
              - `tangents(mode=\"mikk\"|\"radial\", origin=, axis=)` — emit glTF `TANGENT` (`VEC4`); `\"radial\"` infers revolution axis for spun-metal anisotropy\n\
              - `vcolor(color=, low=, high=, axis=z, sun=, shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)` — bake per-corner vertex colors (gradients, directional/toon ramps, base/underside AO) exported as glTF 2.0 `COLOR_0`\n\
@@ -264,7 +265,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `bind(\"part\", \"Bone\")` rigid, or `bind(\"part\", [\"A\",\"B\"])` smooth skin to the two nearest bones. Unbound parts stay fixed.\n\
              - `pose(\"name\", \"Bone\", (rx,ry,rz), ...)` — degrees, Euler XYZ like `rot()`, about the bone head on the model's own axes; a child follows its parent. A 6-tuple adds an (ox,oy,oz) offset.\n\
              - `key(\"clip\", t, \"Bone\", (rx,ry,rz), ...)` — one key per call; keys are linearly interpolated and held outside the first/last key.\n\
-             - `reach(\"pose\", \"ElbowR\", (x,y,z), bend=(x,y,z))` / `reach_key(\"clip\", t, ...)` — two-bone IK: turns the bone and its parent so its tail lands on the target (model coordinates); `bend` is where the elbow/knee points. Pose ancestors first; an unreachable target is an error.\n\
+             - `reach(\"pose\", \"ElbowR\", (x,y,z), bend=(x,y,z))` / `reach_key(\"clip\", t, ...)` — IK: turns the bone and its parent (or `chain=N` bones) so its tail lands on the target (model coordinates); `bend` is where the elbow/knee points. Pose ancestors first; an unreachable target is an error.\n\
              - `bind(part, bones, falloff=4, influences=2)` — higher falloff keeps vertices to one bone; up to 4 influences.\n\
              - `weight(\"part\", \"Bone\", (x,y,z), radius, strength=1, hardness=0)` — sphere brush moving weight to a bone. Check with `--pose weights` (colour per bone).\n\
              - `spring(\"Root\", \"End\", stiffness=, drag=, gravity=, end_length=)` marks a spring-bone chain for the game.\n\

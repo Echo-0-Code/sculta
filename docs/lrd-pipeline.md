@@ -40,7 +40,11 @@ post  = cyl(0.1, 2) | uv_project(rect=(0,0.5,1,1), faces="sides", project="cylin
 `uv_project` puts the chosen faces in a rectangle of the texture, with `(0, 0)` at the bottom left.
 `project` is `planar` (default), `box` or `cylinder`; `axis` picks the side looked from (or the axis
 wrapped around); `rotate` turns by quarters, `flip` mirrors, and `fit="keep"` keeps proportions.
-Faces are not moved by later calls on other faces. `sculta render --view uv -o uv.png model.sculta`
+Faces are not moved by later calls on other faces.
+
+For an automatic unwrap with your own seams, `unwrap(seams=[(x,y,z, nx,ny,nz), ...])` cuts along planes,
+and `unwrap(islands=["top", "sides"])` gives each selection its own chart. Add `angle=` to also cut hard
+edges. A chart that cannot flatten without folding is still split. `sculta render --view uv -o uv.png model.sculta`
 draws the layout, with shared texels in red.
 
 ## Baking a room's lighting
@@ -125,7 +129,8 @@ reach_key("walk", 0.0, "ShinL", (0.12, -0.30, 0.08), bend=(0, -1, 0))  # clip ke
 
 `reach` turns the named bone and its parent so the named bone's `tail` lands on the target, in model
 coordinates. `bend` says where the elbow or knee points; a limb already bent at rest can leave it out.
-Pose the bones above the limb first. A target out of range is an error. A clip meets the target at its
+Pose the bones above the limb first. `chain=5` solves that many bones at once (tails,
+tentacles, spines), with `bend` setting which way the middle arches. A target out of range is an error. A clip meets the target at its
 keys and interpolates angles between them, so add keys where a foot must stay planted.
 
 A rotation turns the bone about its `head` on the model's own axes (Euler XYZ, the same as `rot()`), and a child follows
