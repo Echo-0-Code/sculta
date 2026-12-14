@@ -677,6 +677,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "mirror" => 2,
         "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
         "decimate" | "lod" | "remesh" | "group" => 1,
+        "hull" => 0,
         "flat" => 0,
         "pivot" => 1,
         "smooth" | "unwrap" | "uv" => 2,
@@ -840,6 +841,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "radial",
     "decimate",
     "lod",
+    "hull",
     "smooth",
     "flat",
     "solidify",
@@ -1026,6 +1028,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
         "decimate" | "lod" => &["ratio", "faces", "target_faces"],
+        "hull" => &[],
         "smooth" => &["angle", "weighted"],
         "pivot" => &["mode", "at"],
         "solidify" => &["t", "thickness", "offset", "open_top"],
@@ -1109,6 +1112,7 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "color"
             | "decimate"
             | "lod"
+            | "hull"
             | "smooth"
             | "flat"
             | "solidify"
@@ -2888,7 +2892,7 @@ impl<'a> Parser<'a> {
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
-            | "color" | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
+            | "color" | "decimate" | "lod" | "hull" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
             | "bake_color" | "remesh" | "bisect" | "pivot" => {
                 if pos.is_empty() {
@@ -4115,6 +4119,8 @@ impl<'a> Parser<'a> {
                 )
                 .map_err(|e| format!("{ctx}: {e}"))
             }
+            "hull" => sculta_core::hull::convex_hull(&mesh, op_id)
+                .map_err(|e| format!("{ctx}: {e}")),
             "decimate" | "lod" => {
                 let ratio = kw
                     .get("ratio")
