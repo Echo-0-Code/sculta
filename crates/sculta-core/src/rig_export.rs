@@ -54,7 +54,7 @@ impl Scene {
         write(path, &out.bytes)?;
         let mut springs = path.as_os_str().to_owned();
         springs.push(".springs.json");
-        let text = serde_json::to_string_pretty(&rig.springs)
+        let text = serde_json::to_string_pretty(&springs_with_end_length(rig, self.unit.meters_per_unit()))
             .map_err(|e| SceneError::OpFailed(e.to_string()))?;
         write(Path::new(&springs), text.as_bytes())?;
         let mut notes = vec![format!(
@@ -69,6 +69,20 @@ impl Scene {
         }
         Ok(notes)
     }
+}
+
+/// The rig's springs, with a missing `end_length` taken from the end bone, in metres. Without it
+/// the last joint would swing on a stub instead of the length that was modelled.
+fn springs_with_end_length(rig: &Rig, k: f64) -> Vec<Value> {
+    let mut springs = rig.springs.clone();
+    for spring in &mut springs {
+        let end = spring.get("end").and_then(Value::as_str).and_then(|name| rig.bone(name));
+        if let (Some(bone), Some(map)) = (end, spring.as_object_mut()) {
+            let length = (Vec3::from_array(bone.tail) - Vec3::from_array(bone.head)).len() * k;
+            map.entry("end_length").or_insert_with(|| length.into());
+        }
+    }
+    springs
 }
 
 fn rigged(scene: &Scene, rig: &Rig) -> Result<RiggedGlb, String> {
