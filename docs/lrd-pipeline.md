@@ -6,7 +6,7 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 | --- | --- |
 | Model, UVs, LODs, colliders, sockets | `sculta`, `sculta-gamedev compile` |
 | Tiling PBR materials | `tools/lrd/material_maps.py` (MaterialCraft), then `--texture <material>=<folder>` |
-| Baked lighting and AO atlas per room | `blender -b --python tools/lrd/bake_room.py -- in.glb out.glb` |
+| Baked lighting and AO atlas per room | `sculta-gamedev bake-light` |
 | Skinned models with animation clips | `sculta eval --rigged` |
 | Procedural animal skeletons and spring bones | `lrd_animal_actions` (`animal_skeleton.gd`) |
 | Humanoid skeleton and spring bones | `lrd_npc_actions` (`humanoid_skeleton.gd`) |
@@ -16,6 +16,21 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 - Weight painting, IK and hand-made animation beyond rotation and offset keys.
 - Sculpting, Geometry Nodes, shader work and final renders.
 - Retopology and hand-placed UVs for hero assets.
+
+## Baking a room's lighting
+
+```sh
+cargo build --release -p sculta-gamedev
+sculta-gamedev bake-light room.sculta --out room_baked.glb --light 0,0,2.4,40,1,0.85,0.6 --png atlas.png
+```
+
+The result is one mesh with one unlit material, so Godot draws it with no lights. It traces a sun, a sky,
+point lights, emissive materials, one bounce and ambient occlusion. Units follow the old Blender bake:
+sun strength 3 and sky `0.6,0.7,0.85,0.7` by default, `--light x,y,z,power[,r,g,b]` in model coordinates.
+`--size` (1024), `--samples` (64), `--ao` (0.5) and `--ao-distance` (1) trade quality for time.
+Parts ending in `_col`, `-col` or `colonly` are kept as they are and not baked (`.sculta` input only).
+Textures on materials are not sampled: the bake uses each material's colour. A `.glb` input is merged
+into one mesh first, so prefer the `.sculta`.
 
 ## Rigging a Sculta model
 

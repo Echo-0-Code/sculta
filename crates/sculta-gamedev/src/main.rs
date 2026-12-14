@@ -64,6 +64,8 @@ fn print_help() {
          \x20                       [--palette-uv] [--trim-sheet ...] [--quantize] [--tscn] [--manifest] [--jobs N] [--json]\n\
          \x20 sculta-gamedev batch <inputs...> --out-dir <dir> [--jobs N] [--engine ...] [--quantize]\n\
          \x20                       [--bake-maps N] [--tscn] [--manifest] [--qa] [--json]\n\
+         \x20 sculta-gamedev bake-light <room.sculta|glb> --out <file.glb> [--size N] [--samples N] [--ao S]\n\
+         \x20                          [--sun az,el,strength] [--sky r,g,b,strength] [--light x,y,z,power]...\n\
          \x20 sculta-gamedev lods <input> [--engine ...] [--ratios 0.5,0.25] [--out <file.glb>] [--json]\n\
          \x20 sculta-gamedev collider <input> [--engine ...] [--kind decomp|hull|box|sphere|capsule]\n\
          \x20                          [--max-hulls N] [--out <file.glb>] [--json]\n\
@@ -679,6 +681,100 @@ fn run_compile(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+const BAKE_LIGHT_USAGE: &str = "usage: sculta-gamedev bake-light <room.sculta|glb> --out <file.glb>
+  [--size 1024] [--samples 64] [--ao 0.5] [--ao-distance 1]
+  [--sun azimuth,elevation,strength] [--sun-color r,g,b] [--sky r,g,b,strength]
+  [--light x,y,z,power[,r,g,b]]... [--png atlas.png]";
+
+fn numbers(text: &str, flag: &str) -> Result<Vec<f64>, String> {
+    text.split(',')
+        .map(|v| v.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| format!("{flag} needs comma separated numbers, got '{text}'"))
+}
+
+fn bake_light_command(args: &[String]) -> Result<(), String> {
+    let input = args.first().ok_or(BAKE_LIGHT_USAGE)?;
+    let mut opts = sculta_gamedev::light::LightBakeOptions::default();
+    let (mut out, mut png) = (None, None);
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let value = args.get(i + 1).ok_or_else(|| format!("{flag} needs a value"))?;
+        i += 2;
+        let one = || numbers(value, flag).and_then(|v| v.first().copied().filter(|_| v.len() == 1).ok_or_else(|| format!("{flag} needs one number")));
+        match flag {
+            "--out" | "-o" => out = Some(value.clone()),
+            "--png" => png = Some(value.clone()),
+            "--size" => opts.size = one()? as u32,
+            "--samples" => opts.samples = one()? as u32,
+            "--ao" => opts.ao = one()?,
+            "--ao-distance" => opts.ao_distance = one()?,
+            "--sun" => {
+                let [az, el, strength] = numbers(value, flag)?[..] else {
+                    return Err("--sun needs azimuth,elevation,strength".into());
+                };
+                (opts.sun_azimuth, opts.sun_elevation, opts.sun_strength) = (az, el, strength);
+            }
+            "--sun-color" => {
+                let [r, g, b] = numbers(value, flag)?[..] else {
+                    return Err("--sun-color needs r,g,b".into());
+                };
+                opts.sun_color = [r, g, b];
+            }
+            "--sky" => {
+                let [r, g, b, strength] = numbers(value, flag)?[..] else {
+                    return Err("--sky needs r,g,b,strength".into());
+                };
+                (opts.sky_color, opts.sky_strength) = ([r, g, b], strength);
+            }
+            "--light" => {
+                let v = numbers(value, flag)?;
+                let color = match v.len() {
+                    4 => [1.0; 3],
+                    7 => [v[4], v[5], v[6]],
+                    _ => return Err("--light needs x,y,z,power[,r,g,b]".into()),
+                };
+                opts.lights.push(sculta_gamedev::light::PointLight { position: [v[0], v[1], v[2]], color, power: v[3] });
+            }
+            other => return Err(format!("unknown option '{other}'\n{BAKE_LIGHT_USAGE}")),
+        }
+    }
+    let out = out.ok_or("bake-light needs --out <file.glb>")?;
+    let started = std::time::Instant::now();
+    let baked = match sculta_gamedev::load_game_path(std::path::Path::new(input)).map_err(|e| e.to_string())? {
+        sculta_gamedev::LoadedGameInput::Scene(scene) => sculta_gamedev::light::bake_light_scene(&scene, &opts),
+        sculta_gamedev::LoadedGameInput::Mesh(mesh) => {
+            sculta_gamedev::light::bake_light(&mesh, &[], sculta_core::Unit::Meter, &opts)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    std::fs::write(&out, &baked.glb).map_err(|e| format!("write {out}: {e}"))?;
+    if let Some(png) = png {
+        std::fs::write(&png, &baked.png).map_err(|e| format!("write {png}: {e}"))?;
+    }
+    println!(
+        "BAKED {out}: {size}px atlas, {} texels, {} triangles, {} charts, {} colliders [{:.1}s]",
+        baked.texels,
+        baked.triangles,
+        baked.charts,
+        baked.colliders.len(),
+        started.elapsed().as_secs_f64(),
+        size = baked.size,
+    );
+    Ok(())
+}
+
+fn run_bake_light(args: &[String]) -> ExitCode {
+    match bake_light_command(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn run_lods(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!("error: `lods` requires <input>");
@@ -1090,6 +1186,7 @@ fn main() -> ExitCode {
         "compile" => run_compile(&args[1..]),
         "lods" => run_lods(&args[1..]),
         "collider" => run_collider(&args[1..]),
+        "bake-light" => run_bake_light(&args[1..]),
         "batch" => run_batch(&args[1..]),
         "split" => run_split(&args[1..]),
         other => {
