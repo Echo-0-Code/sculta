@@ -63,3 +63,48 @@ fn quads_and_bad_options() {
     let mut fresh = Scene::new();
     assert!(eval_script_typed(&mut fresh, Dialect::Pipe, "a = box(1,1,1) | retopo(faces=2)").is_err());
 }
+
+#[test]
+fn deep_narrow_ribs_do_not_fold_over() {
+    // A fluted column: snapping a relaxed vertex must not jump into the next groove.
+    let ring: Vec<String> = (0..84)
+        .map(|i| {
+            let th = i as f64 * std::f64::consts::TAU / 84.0;
+            let r = 0.29 * (1.0 + 0.075 * (th * 14.0).cos());
+            format!("({:.4},{:.4})", r * th.cos(), r * th.sin())
+        })
+        .collect();
+    let ring = ring.join(",");
+    let (_, warnings) = run(&format!("a = loft([(0, [{ring}]), (0.8, [{ring}]), (1.6, [{ring}])], 84) | retopo(faces=1500)"));
+    assert!(!warnings.iter().any(|w| w.contains("self-intersect")), "{warnings:?}");
+}
+
+#[test]
+fn uvs_are_carried_over_and_stay_inside_their_rect() {
+    let (scene, _) = run("a = box(1, 1, 1) | uv_project((0.5, 0.5, 1, 1), project=\"box\") | retopo(faces=200)");
+    let mesh = scene.get_part("a").unwrap();
+    assert!(mesh.faces.iter().all(|f| f.uvs.len() == f.verts.len()));
+    for uv in mesh.faces.iter().flat_map(|f| &f.uvs) {
+        assert!(uv.iter().all(|&c| (0.49..=1.01).contains(&c)), "{uv:?}");
+    }
+}
+
+#[test]
+fn a_requested_loop_is_an_unbroken_ring_of_edges() {
+    let (scene, _) = run("a = cyl(0.2, 2, segs=24) | retopo(faces=600, loops=[(0, 0, 0.3, 0, 0, 1)])");
+    assert_closed(&scene, "a");
+    let mesh = scene.get_part("a").unwrap();
+    let on = |v: usize| (mesh.verts[v].z - 0.3).abs() < 1e-9;
+    let mut ring: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut counted = std::collections::BTreeSet::new();
+    for face in &mesh.faces {
+        for i in 0..face.verts.len() {
+            let (a, b) = (face.verts[i], face.verts[(i + 1) % face.verts.len()]);
+            if on(a) && on(b) && counted.insert((a.min(b), a.max(b))) {
+                *ring.entry(a).or_default() += 1;
+                *ring.entry(b).or_default() += 1;
+            }
+        }
+    }
+    assert!(ring.len() >= 8 && ring.values().all(|&n| n == 2), "{ring:?}");
+}

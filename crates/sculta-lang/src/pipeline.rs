@@ -408,14 +408,19 @@ fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
             items.len()
         ));
     }
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| match v {
-            Val::Mesh(m) => Ok(Arc::unwrap_or_clone(m)),
-            _ => Err(format!("{ctx}: expected mesh or list of meshes (item {i} is not a mesh)")),
-        })
-        .collect()
+    let mut out = Vec::with_capacity(items.len());
+    for (i, v) in items.into_iter().enumerate() {
+        match v {
+            Val::Mesh(m) => out.push(Arc::unwrap_or_clone(m)),
+            // Lists inside lists (nested comprehensions) flatten.
+            Val::List(inner) if !inner.is_empty() => out.extend(mesh_list(inner, ctx)?),
+            _ => return Err(format!("{ctx}: expected mesh or list of meshes (item {i} is not a mesh)")),
+        }
+        if out.len() > MAX_BATCH_POINTS {
+            return Err(format!("{ctx}: list of meshes exceeds limit ({MAX_BATCH_POINTS})"));
+        }
+    }
+    Ok(out)
 }
 // Keep repeated string joins bounded across loops and macro calls in one evaluation.
 const MAX_JOIN_BYTES: usize = 16 * 1024 * 1024;
@@ -979,8 +984,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "weight" => &["part", "bone", "center", "radius", "strength", "hardness"],
         "spring" => &["root", "end", "stiffness", "drag", "gravity", "end_length"],
         "pose" | "key" => &[],
-        "reach" => &["pose", "bone", "target", "bend"],
-        "reach_key" => &["clip", "time", "bone", "target", "bend"],
+        "reach" => &["pose", "bone", "target", "bend", "chain"],
+        "reach_key" => &["clip", "time", "bone", "target", "bend", "chain"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
@@ -990,7 +995,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "torus" => &["R", "major", "r", "minor", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
-        "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
+        "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "overlap", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "rot", "rotate", "at", "center", "z0"],
@@ -1057,7 +1062,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "deform" => &[
             "mode", "axis", "path", "corners", "angle", "factor", "subdivs",
         ],
-        "unwrap" | "uv" => &["angle", "margin"],
+        "unwrap" | "uv" => &["angle", "margin", "seams", "islands"],
         "uv_project" => &["rect", "faces", "project", "axis", "rotate", "flip", "fit"],
         "tangents" => &["mode", "origin", "at", "axis"],
         "decal_anchor" | "anchor" => &["name", "size", "at", "origin", "normal", "up", "mode"],
@@ -1066,7 +1071,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "multiply",
         ],
         "remesh" => &["voxel_size", "size"],
-        "retopo" => &["faces", "iterations", "crease", "quads"],
+        "retopo" => &["faces", "iterations", "crease", "quads", "loops"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name", "pivot"],
         _ => return None,
@@ -1893,6 +1898,32 @@ impl<'a> Parser<'a> {
         if body_start == for_pos {
             return Err(format!("{ctx}: missing expression before 'for'"));
         }
+        self.parse_comp_clause(body_start, for_pos, for_pos, line)
+    }
+
+    /// The position just past the `]` that closes the comprehension being parsed.
+    fn comp_end(&self, ctx: &str) -> Result<usize, String> {
+        let mut depth = 0usize;
+        for (k, (tok, _)) in self.toks.iter().enumerate().skip(self.pos) {
+            match tok {
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RBracket if depth == 0 => return Ok(k + 1),
+                Tok::RParen | Tok::RBracket => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        Err(format!("{ctx}: missing ']'"))
+    }
+
+    /// One `for targets in items` clause at `for_pos`; the body is `body_start..body_end`.
+    fn parse_comp_clause(
+        &mut self,
+        body_start: usize,
+        body_end: usize,
+        for_pos: usize,
+        line: usize,
+    ) -> Result<Val, String> {
+        let ctx = format!("line {line}: list comprehension");
         self.pos = for_pos + 1; // past 'for'
         let (var_names, unpack) = self.parse_comp_targets(&ctx)?;
         match self.bump() {
@@ -1910,14 +1941,19 @@ impl<'a> Parser<'a> {
         {
             self.bump(); // "range"
             let (r_pos, r_kw) = self.parse_call_args()?;
-            self.expect(&Tok::RBracket)?;
             pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, &ctx)?
         } else {
             let iter_val = self.parse_pipe()?;
-            self.expect(&Tok::RBracket)?;
             pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, &ctx)?
         };
-        let after_bracket = self.pos;
+        let next_for = matches!(self.peek(), Tok::Ident(s) if s == "for").then_some(self.pos);
+        let after_bracket = match next_for {
+            Some(_) => self.comp_end(&ctx)?,
+            None => {
+                self.expect(&Tok::RBracket)?;
+                self.pos
+            }
+        };
 
         let prev_vars: Vec<(String, Option<Val>)> = var_names
             .iter()
@@ -1941,9 +1977,20 @@ impl<'a> Parser<'a> {
                         self.vars.insert(name.clone(), v);
                     }
                 }
+                if let Some(inner) = next_for {
+                    // A later clause sees this one's variables; its results join one flat list.
+                    let Val::List(values) = self.parse_comp_clause(body_start, body_end, inner, line)? else {
+                        unreachable!("a clause returns a list");
+                    };
+                    out.extend(values);
+                    if out.len() > MAX_COMP_ITERS {
+                        return Err(format!("{ctx}: more than {MAX_COMP_ITERS} results"));
+                    }
+                    continue;
+                }
                 self.pos = body_start;
                 let item_val = self.parse_pipe()?;
-                if self.pos != for_pos {
+                if self.pos != body_end {
                     return Err(format!(
                         "line {}: unexpected {} before 'for' in list comprehension",
                         self.line(),
@@ -2679,11 +2726,12 @@ impl<'a> Parser<'a> {
                     Some(v) => Some(v.as_vec3(&ctx)?.to_array()),
                     None => None,
                 };
+                let chain = kw.get("chain").map(|v| whole_count(v.as_num(&ctx)?, &ctx)).transpose()?.unwrap_or(2);
                 let solved = if is_key {
                     let time = arg(1, "time")?.as_num(&ctx)?;
-                    self.scene.rig.reach_key(&label, time, &bone, target, bend)
+                    self.scene.rig.reach_key(&label, time, &bone, target, bend, chain)
                 } else {
-                    self.scene.rig.reach_pose(&label, &bone, target, bend)
+                    self.scene.rig.reach_pose(&label, &bone, target, bend, chain)
                 };
                 solved.map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
@@ -3250,7 +3298,8 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(false);
-                sculta_core::primitives::make_tube(&pts, r, segs, closed, op_id)
+                let overlap = kw.get("overlap").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                sculta_core::primitives::make_tube_overlapping(&pts, r, segs, closed, overlap, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "extrude2d" => {
@@ -4463,8 +4512,51 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(0.01) as f32;
-                let stats = sculta_core::uv::unwrap_lscm(&mut mesh, angle, margin)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let stats = if kw.contains_key("seams") || kw.contains_key("islands") {
+                    // Which side of each seam plane, and which island, a face belongs to.
+                    let mut groups = vec![0u64; mesh.faces.len()];
+                    if let Some(v) = kw.get("seams") {
+                        let shape = || format!("{ctx}: seams is a list of up to 32 planes (x, y, z, nx, ny, nz)");
+                        let Val::List(items) = v else { return Err(shape()) };
+                        if items.len() > 32 {
+                            return Err(shape());
+                        }
+                        for (bit, item) in items.iter().enumerate() {
+                            let Val::List(numbers) = item else { return Err(shape()) };
+                            let n: Vec<f64> = numbers.iter().map(|x| x.as_num(&ctx)).collect::<Result<_, _>>()?;
+                            let [x, y, z, nx, ny, nz] = n[..] else { return Err(shape()) };
+                            let (point, across) = (Vec3::new(x, y, z), Vec3::new(nx, ny, nz));
+                            for (fi, group) in groups.iter_mut().enumerate() {
+                                if (mesh.face_centroid(fi) - point).dot(across) > 0.0 {
+                                    *group |= 1 << bit;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(v) = kw.get("islands") {
+                        let Val::List(items) = v else {
+                            return Err(format!("{ctx}: islands is a list of face selectors"));
+                        };
+                        // The first selector that takes a face wins.
+                        for (i, item) in items.iter().enumerate().rev() {
+                            let selector = item.as_str(&ctx)?;
+                            let faces = FaceSelector::parse_simple(selector)
+                                .map_err(|e| format!("{ctx}: {e}"))?
+                                .select(&mesh);
+                            if faces.is_empty() {
+                                return Err(format!("{ctx}: island '{selector}' selects nothing"));
+                            }
+                            for f in faces {
+                                groups[f] = (groups[f] & 0xFFFF_FFFF) | ((i as u64 + 1) << 32);
+                            }
+                        }
+                    }
+                    let cut = kw.contains_key("angle") || !pos.is_empty();
+                    sculta_core::uv::unwrap_seams(&mut mesh, &groups, cut.then_some(angle), margin)
+                } else {
+                    sculta_core::uv::unwrap_lscm(&mut mesh, angle, margin)
+                }
+                .map_err(|e| format!("{ctx}: {e}"))?;
                 self.scene.push_note(format!(
                     "uv: charts={} util={:.1}% stretch={:.3} inv={}",
                     stats.charts,
@@ -4488,9 +4580,19 @@ impl<'a> Parser<'a> {
                 if let Some(v) = kw.get("quads") {
                     opts.quads = v.as_bool(&ctx)?;
                 }
+                if let Some(v) = kw.get("loops") {
+                    let shape = || format!("{ctx}: loops is a list of (x, y, z, nx, ny, nz): a point on the loop and the direction through it");
+                    let Val::List(items) = v else { return Err(shape()) };
+                    for item in items {
+                        let Val::List(numbers) = item else { return Err(shape()) };
+                        let n: Vec<f64> = numbers.iter().map(|x| x.as_num(&ctx)).collect::<Result<_, _>>()?;
+                        let [x, y, z, nx, ny, nz] = n[..] else { return Err(shape()) };
+                        opts.loops.push((Vec3::new(x, y, z), Vec3::new(nx, ny, nz)));
+                    }
+                }
                 let (out, report) = sculta_core::retopo::retopo(&mesh, &opts).map_err(|e| format!("{ctx}: {e}"))?;
                 self.scene.push_note(format!(
-                    "retopo: {} -> {} triangles ({} quads), deviation max={:.4} mean={:.5}; UVs and vertex colours are not kept",
+                    "retopo: {} -> {} triangles ({} quads), deviation max={:.4} mean={:.5}",
                     report.source_triangles,
                     report.triangles,
                     report.quads,

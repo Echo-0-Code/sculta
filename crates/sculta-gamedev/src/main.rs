@@ -684,7 +684,8 @@ fn run_compile(args: &[String]) -> ExitCode {
 const BAKE_LIGHT_USAGE: &str = "usage: sculta-gamedev bake-light <room.sculta|glb> --out <file.glb>
   [--size 1024] [--samples 64] [--ao 0.5] [--ao-distance 1]
   [--sun azimuth,elevation,strength] [--sun-color r,g,b] [--sky r,g,b,strength]
-  [--light x,y,z,power[,r,g,b]]... [--png atlas.png]";
+  [--light x,y,z,power[,r,g,b]]... [--png atlas.png]
+  [--texture material=folder]... [--box-uv metres] [--no-denoise]";
 
 fn numbers(text: &str, flag: &str) -> Result<Vec<f64>, String> {
     text.split(',')
@@ -700,12 +701,19 @@ fn bake_light_command(args: &[String]) -> Result<(), String> {
     let mut i = 1;
     while i < args.len() {
         let flag = args[i].as_str();
+        if flag == "--no-denoise" {
+            opts.denoise = false;
+            i += 1;
+            continue;
+        }
         let value = args.get(i + 1).ok_or_else(|| format!("{flag} needs a value"))?;
         i += 2;
         let one = || numbers(value, flag).and_then(|v| v.first().copied().filter(|_| v.len() == 1).ok_or_else(|| format!("{flag} needs one number")));
         match flag {
             "--out" | "-o" => out = Some(value.clone()),
             "--png" => png = Some(value.clone()),
+            "--texture" => opts.textures.push(TextureSet::parse_spec(value)?),
+            "--box-uv" => opts.box_uv_meters = one()?,
             "--size" => opts.size = one()? as u32,
             "--samples" => opts.samples = one()? as u32,
             "--ao" => opts.ao = one()?,

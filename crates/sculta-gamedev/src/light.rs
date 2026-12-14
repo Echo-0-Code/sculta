@@ -7,7 +7,8 @@
 
 use crate::bake::encode_rgb_png;
 use crate::bvh::TriBvh;
-use crate::uvs::unwrap_hullyeah_atlas;
+use crate::textures::TextureSet;
+use crate::uvs::{project_box_uv0, unwrap_hullyeah_atlas};
 use crate::{GameError, Result};
 use sculta_core::export_opts::{patch_glb_json, write_glb_nodes, GlbNode};
 use sculta_core::math::Vec3;
@@ -44,6 +45,12 @@ pub struct LightBakeOptions {
     pub sky_color: [f64; 3],
     pub sky_strength: f64,
     pub lights: Vec<PointLight>,
+    /// PBR sets that replace materials by name; the bake samples their base colour.
+    pub textures: Vec<TextureSet>,
+    /// World size of one repeat for textured faces that have no UVs of their own.
+    pub box_uv_meters: f64,
+    /// Smooth the traced light (not the textures) to remove sampling noise.
+    pub denoise: bool,
 }
 
 impl Default for LightBakeOptions {
@@ -61,6 +68,9 @@ impl Default for LightBakeOptions {
             sky_color: [0.6, 0.7, 0.85],
             sky_strength: 0.7,
             lights: Vec::new(),
+            textures: Vec::new(),
+            box_uv_meters: 1.0,
+            denoise: true,
         }
     }
 }
@@ -95,6 +105,7 @@ pub fn bake_light_scene(scene: &Scene, opts: &LightBakeOptions) -> Result<LightB
             visible.push(mesh);
         }
     }
+    let normals = visible.iter().flat_map(PolyMesh::compute_corner_normals).collect();
     let mut parts = visible.into_iter();
     let mut merged = parts
         .next()
@@ -102,7 +113,7 @@ pub fn bake_light_scene(scene: &Scene, opts: &LightBakeOptions) -> Result<LightB
     for part in parts {
         merged.append_mesh(&part);
     }
-    bake_light(&merged, &colliders, scene.unit, opts)
+    bake_merged(&merged, normals, &colliders, scene.unit, opts)
 }
 
 /// Radius of a point light in metres.
@@ -110,9 +121,62 @@ const LIGHT_RADIUS: f64 = 0.08;
 const SUN_RAYS: u32 = 16;
 const SUN_TURNS: u32 = 16;
 
+/// A decoded texture in linear light, sampled with repeat.
+struct Map {
+    width: usize,
+    height: usize,
+    texels: Vec<[f32; 3]>,
+}
+
+impl Map {
+    fn decode(data: &[u8]) -> Result<Self> {
+        let image = image::load_from_memory(data)
+            .map_err(|e| GameError::InvalidOption(format!("texture: {e}")))?
+            .to_rgb8();
+        Ok(Self {
+            width: image.width() as usize,
+            height: image.height() as usize,
+            texels: image.pixels().map(|p| p.0.map(|c| linear(f64::from(c) / 255.0) as f32)).collect(),
+        })
+    }
+
+    fn average(&self) -> [f64; 3] {
+        let mut sum = [0.0; 3];
+        for t in &self.texels {
+            for c in 0..3 {
+                sum[c] += f64::from(t[c]);
+            }
+        }
+        sum.map(|s| s / self.texels.len().max(1) as f64)
+    }
+
+    /// Bilinear, at a mesh UV (V up).
+    fn sample(&self, uv: [f64; 2]) -> [f64; 3] {
+        let x = uv[0] * self.width as f64 - 0.5;
+        let y = (1.0 - uv[1]) * self.height as f64 - 0.5;
+        let (fx, fy) = (x - x.floor(), y - y.floor());
+        let wrap = |v: f64, n: usize| (v.floor() as i64).rem_euclid(n as i64) as usize;
+        let (x0, y0) = (wrap(x, self.width), wrap(y, self.height));
+        let (x1, y1) = ((x0 + 1) % self.width, (y0 + 1) % self.height);
+        std::array::from_fn(|c| {
+            let at = |x: usize, y: usize| f64::from(self.texels[y * self.width + x][c]);
+            (at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx) * (1.0 - fy) + (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy
+        })
+    }
+}
+
+/// What a material shows before lighting.
+#[derive(Default)]
+struct Paint {
+    factor: [f64; 3],
+    base: Option<Map>,
+    emission: [f64; 3],
+    glow: Option<Map>,
+}
+
 struct Surface {
     normal: Vec3,
-    /// Linear.
+    /// Linear, averaged over the texture: what bounce light sees.
     albedo: [f64; 3],
     emission: [f64; 3],
     double_sided: bool,
@@ -220,21 +284,27 @@ impl Tracer<'_> {
         out
     }
 
-    /// Outgoing linear colour of a surface point.
-    fn shade(&self, p: Vec3, n: Vec3, surface: &Surface, seed: u32) -> [f64; 3] {
+    /// Light arriving at a surface point per unit albedo, occlusion included. `n` shades, `face`
+    /// is the geometric normal.
+    fn light(&self, p: Vec3, n: Vec3, face: Vec3, seed: u32) -> [f64; 3] {
         let turn = f64::from(seed.wrapping_mul(2_654_435_761) >> 8) / f64::from(1u32 << 24) * 2.0 * PI;
         let (t, b) = basis(n);
-        let origin = p + n * self.bias;
+        let origin = p + face * self.bias;
         let set = 1 + (seed.wrapping_mul(2_246_822_519) >> 16) as usize % SUN_TURNS as usize * SUN_RAYS as usize;
         let soft = self.sun_dirs.get(set..set + SUN_RAYS as usize).unwrap_or(&self.sun_dirs);
-        let mut gathered = self.direct(p, n, soft, turn);
+        let mut gathered = self.direct(origin - n * self.bias, n, soft, turn);
         let samples = self.opts.samples.max(1);
         let mut bounce = [0.0; 3];
         let mut blocked = 0.0;
         for i in 0..samples {
             // Cosine-weighted: the average of incoming radiance is the diffuse response.
             let (x, y) = disk(i, samples, turn);
-            let dir = t * x + b * y + n * (1.0 - x * x - y * y).max(0.0).sqrt();
+            let mut dir = t * x + b * y + n * (1.0 - x * x - y * y).max(0.0).sqrt();
+            // A smoothed normal can tip a ray under the triangle; mirror it back out.
+            let under = dir.dot(face);
+            if under < 0.0 {
+                dir = dir - face * (2.0 * under);
+            }
             match self.bvh.first_hit(origin, dir, 0.0, self.far) {
                 None => {
                     for c in 0..3 {
@@ -259,8 +329,7 @@ impl Tracer<'_> {
         }
         let open = 1.0 - self.opts.ao.clamp(0.0, 1.0) * blocked / f64::from(samples);
         for c in 0..3 {
-            gathered[c] += bounce[c] / f64::from(samples);
-            gathered[c] = surface.albedo[c] * gathered[c] * open + surface.emission[c];
+            gathered[c] = (gathered[c] + bounce[c] / f64::from(samples)) * open;
         }
         gathered
     }
@@ -271,26 +340,30 @@ struct Texel {
     point: Vec3,
     normal: Vec3,
     tri: usize,
+    /// Source UVs at four points inside the texel, for the material's textures.
+    uvs: [[f64; 2]; 4],
+    /// World size the texel covers.
+    footprint: f64,
 }
 
 type Corners = Vec<(usize, [usize; 3])>;
 
 /// The scene's triangles ready for ray casting, and the face corners behind each one.
-fn tracer<'a>(mesh: &PolyMesh, unit: Unit, opts: &'a LightBakeOptions) -> (Tracer<'a>, Corners) {
+fn tracer<'a>(mesh: &PolyMesh, unit: Unit, paints: &[Paint], opts: &'a LightBakeOptions) -> (Tracer<'a>, Corners) {
     let diag = mesh.aabb().size().len().max(1e-6);
     let mut surfaces = Vec::new();
     let mut corners: Vec<(usize, [usize; 3])> = Vec::new();
     for (fi, face) in mesh.faces.iter().enumerate() {
         let material = mesh.materials.get(face.mat_id as usize).cloned().unwrap_or_default();
+        let paint = &paints[(face.mat_id as usize).min(paints.len() - 1)];
+        let average = paint.base.as_ref().map_or([1.0; 3], Map::average);
+        let glow = paint.glow.as_ref().map_or([1.0; 3], Map::average);
         for tri in mesh.triangulate_face_corners(fi) {
             let [a, b, c] = tri.map(|k| mesh.verts[face.verts[k]]);
-            let emission = std::array::from_fn(|i| {
-                linear(f64::from(material.emissive[i])) * f64::from(material.emissive_strength)
-            });
             surfaces.push(Surface {
                 normal: (b - a).cross(c - a).normalized(),
-                albedo: std::array::from_fn(|i| linear(f64::from(material.color[i]))),
-                emission,
+                albedo: std::array::from_fn(|i| paint.factor[i] * average[i]),
+                emission: std::array::from_fn(|i| paint.emission[i] * glow[i]),
                 double_sided: material.double_sided,
             });
             corners.push((fi, tri));
@@ -326,9 +399,89 @@ fn tracer<'a>(mesh: &PolyMesh, unit: Unit, opts: &'a LightBakeOptions) -> (Trace
     (tracer, corners)
 }
 
+/// One `Paint` per material (at least one), with `--texture` sets taking the place of their material.
+fn paints(mesh: &PolyMesh, opts: &LightBakeOptions) -> Result<Vec<Paint>> {
+    let fallback = [Material::default()];
+    let materials: &[Material] = if mesh.materials.is_empty() { &fallback } else { &mesh.materials };
+    if let Some(set) = opts.textures.iter().find(|s| materials.iter().all(|m| m.name != s.material)) {
+        return Err(GameError::InvalidOption(format!("--texture: no material named '{}'", set.material)));
+    }
+    materials
+        .iter()
+        .map(|m| {
+            let set = opts.textures.iter().find(|s| s.material == m.name).and_then(|s| s.base_color.as_deref());
+            let base = match set {
+                Some(data) => Some(Map::decode(data)?),
+                None => m.base_color_tex.as_ref().map(|t| Map::decode(&t.data)).transpose()?,
+            };
+            Ok(Paint {
+                // A replacing set brings its own colour, as `compile --texture` does.
+                factor: if set.is_some() { [1.0; 3] } else { std::array::from_fn(|i| linear(f64::from(m.color[i]))) },
+                base,
+                emission: std::array::from_fn(|i| linear(f64::from(m.emissive[i])) * f64::from(m.emissive_strength)),
+                glow: m.emissive_tex.as_ref().map(|t| Map::decode(&t.data)).transpose()?,
+            })
+        })
+        .collect()
+}
+
+/// Edge-aware blur of the traced light: texels mix only with near ones on the same surface that
+/// are about as bright, so shadow edges and creases survive.
+fn denoise(size: usize, texels: &[Texel], light: &mut Vec<[f64; 3]>) {
+    let mut at = vec![usize::MAX; size * size];
+    for (i, t) in texels.iter().enumerate() {
+        at[t.index] = i;
+    }
+    let luma = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    const KERNEL: [f64; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+    for step in [1isize, 2, 4] {
+        let previous = light.clone();
+        for (i, t) in texels.iter().enumerate() {
+            let (x, y) = ((t.index % size) as isize, (t.index / size) as isize);
+            let mine = luma(previous[i]);
+            let reach = (t.footprint * step as f64 * 2.0).max(1e-9);
+            let (mut sum, mut total) = ([0.0; 3], 0.0);
+            for (ky, wy) in KERNEL.iter().enumerate() {
+                for (kx, wx) in KERNEL.iter().enumerate() {
+                    let nx = x + (kx as isize - 2) * step;
+                    let ny = y + (ky as isize - 2) * step;
+                    if nx < 0 || ny < 0 || nx >= size as isize || ny >= size as isize {
+                        continue;
+                    }
+                    let j = at[ny as usize * size + nx as usize];
+                    if j == usize::MAX {
+                        continue;
+                    }
+                    let apart = (texels[j].point - t.point).len() / reach;
+                    let facing = texels[j].normal.dot(t.normal).max(0.0).powi(32);
+                    let shade = (luma(previous[j]) - mine).abs() / (0.15 * mine + 0.02);
+                    let w = wx * wy * facing * (-apart * apart * 0.5 - shade).exp();
+                    for c in 0..3 {
+                        sum[c] += previous[j][c] * w;
+                    }
+                    total += w;
+                }
+            }
+            if total > 0.0 {
+                light[i] = sum.map(|s| s / total);
+            }
+        }
+    }
+}
+
 /// Bake one mesh. `colliders` are written beside it unchanged.
 pub fn bake_light(
     mesh: &PolyMesh,
+    colliders: &[(String, PolyMesh)],
+    unit: Unit,
+    opts: &LightBakeOptions,
+) -> Result<LightBake> {
+    bake_merged(mesh, mesh.compute_corner_normals(), colliders, unit, opts)
+}
+
+fn bake_merged(
+    mesh: &PolyMesh,
+    normals: Vec<Vec<Vec3>>,
     colliders: &[(String, PolyMesh)],
     unit: Unit,
     opts: &LightBakeOptions,
@@ -344,7 +497,9 @@ pub fn bake_light(
     }
     let size = opts.size as usize;
     let (uvs, report) = unwrap_hullyeah_atlas(mesh, 66.0, opts.size, 4.0);
-    let (tracer, corners) = tracer(mesh, unit, opts);
+    let paints = paints(mesh, opts)?;
+    let (tracer, corners) = tracer(mesh, unit, &paints, opts);
+    let box_uvs = project_box_uv0(mesh, opts.box_uv_meters / unit.meters_per_unit());
 
     // Which surface point each texel stands for.
     let mut texels = Vec::new();
@@ -355,6 +510,12 @@ pub fn bake_light(
             (f64::from(u) * size as f64, (1.0 - f64::from(v)) * size as f64)
         });
         let p = tri.map(|k| mesh.verts[mesh.faces[fi].verts[k]]);
+        let vn = tri.map(|k| normals[fi][k]);
+        let face = &mesh.faces[fi];
+        let source = tri.map(|k| {
+            let uv = if face.uvs.len() == face.verts.len() { face.uvs[k] } else { box_uvs[fi][k] };
+            [f64::from(uv[0]), f64::from(uv[1])]
+        });
         let area = (uv[1].0 - uv[0].0) * (uv[2].1 - uv[0].1) - (uv[1].1 - uv[0].1) * (uv[2].0 - uv[0].0);
         if area.abs() < 1e-9 {
             continue;
@@ -364,6 +525,7 @@ pub fn bake_light(
             let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             (lo.floor().max(0.0) as usize, (hi.ceil().max(0.0) as usize).min(size - 1))
         };
+        let footprint = ((p[1] - p[0]).cross(p[2] - p[0]).len() / area.abs()).sqrt();
         let (x0, x1) = span(uv.map(|c| c.0));
         let (y0, y1) = span(uv.map(|c| c.1));
         for y in y0..=y1 {
@@ -377,12 +539,24 @@ pub fn bake_light(
                     continue;
                 }
                 filled[index] = true;
-                texels.push(Texel {
-                    index,
-                    point: p[0] * w0 + p[1] * w1 + p[2] * w2,
-                    normal: tracer.surfaces[ti].normal,
-                    tri: ti,
+                let inside = |w: [f64; 3]| {
+                    let sum = w.iter().map(|v| v.max(0.0)).sum::<f64>().max(1e-12);
+                    w.map(|v| v.max(0.0) / sum)
+                };
+                let [w0, w1, w2] = inside([w0, w1, w2]);
+                let point = p[0] * w0 + p[1] * w1 + p[2] * w2;
+                let normal = (vn[0] * w0 + vn[1] * w1 + vn[2] * w2).normalized();
+                // Lift the ray origin onto the curve the smooth normals describe, or facets
+                // shadow themselves where the light grazes them.
+                let lift = |i: usize| point - vn[i] * (point - p[i]).dot(vn[i]).min(0.0);
+                let origin = lift(0) * w0 + lift(1) * w1 + lift(2) * w2;
+                let uvs = std::array::from_fn(|i| {
+                    let (sx, sy) = (cx + [-0.25, 0.25, -0.25, 0.25][i], cy + [-0.25, -0.25, 0.25, 0.25][i]);
+                    let at = |a: (f64, f64), b: (f64, f64)| ((a.0 - sx) * (b.1 - sy) - (a.1 - sy) * (b.0 - sx)) / area;
+                    let (u0, u1) = (at(uv[1], uv[2]), at(uv[2], uv[0]));
+                    std::array::from_fn(|c| source[0][c] * u0 + source[1][c] * u1 + source[2][c] * (1.0 - u0 - u1))
                 });
+                texels.push(Texel { index, point: origin, normal, tri: ti, uvs, footprint });
             }
         }
     }
@@ -395,15 +569,28 @@ pub fn bake_light(
             let tracer = &tracer;
             s.spawn(move || {
                 for (t, o) in work.iter().zip(out) {
-                    *o = tracer.shade(t.point, t.normal, &tracer.surfaces[t.tri], t.index as u32);
+                    *o = tracer.light(t.point, t.normal, tracer.surfaces[t.tri].normal, t.index as u32);
                 }
             });
         }
     });
 
+    if opts.denoise {
+        denoise(size, &texels, &mut colors);
+    }
     let mut rgb = vec![0u8; size * size * 3];
-    for (t, c) in texels.iter().zip(&colors) {
-        rgb[t.index * 3..t.index * 3 + 3].copy_from_slice(&c.map(srgb));
+    for (t, light) in texels.iter().zip(&colors) {
+        let face = &mesh.faces[corners[t.tri].0];
+        let paint = &paints[(face.mat_id as usize).min(paints.len() - 1)];
+        let mean = |map: &Option<Map>| {
+            map.as_ref().map_or([1.0; 3], |m| {
+                let s = t.uvs.map(|uv| m.sample(uv));
+                std::array::from_fn(|c| (s[0][c] + s[1][c] + s[2][c] + s[3][c]) * 0.25)
+            })
+        };
+        let (base, glow) = (mean(&paint.base), mean(&paint.glow));
+        let color: [f64; 3] = std::array::from_fn(|c| paint.factor[c] * base[c] * light[c] + paint.emission[c] * glow[c]);
+        rgb[t.index * 3..t.index * 3 + 3].copy_from_slice(&color.map(srgb));
     }
     dilate(size, &mut filled, &mut rgb, 8);
     let png = encode_rgb_png(opts.size, opts.size, &rgb);
@@ -531,10 +718,31 @@ mod tests {
         for part in parts {
             mesh.append_mesh(&part);
         }
-        let (tracer, _) = tracer(&mesh, scene.unit, opts);
+        let paints = paints(&mesh, opts).unwrap();
+        let (tracer, _) = tracer(&mesh, scene.unit, &paints, opts);
         let up = Vec3::new(0.0, 0.0, 1.0);
-        let surface = Surface { normal: up, albedo: [0.5; 3], emission: [0.0; 3], double_sided: false };
-        tracer.shade(Vec3::new(0.0, 0.0, 0.1), up, &surface, 7)[0]
+        0.5 * tracer.light(Vec3::new(0.0, 0.0, 0.1), up, up, 7)[0]
+    }
+
+    #[test]
+    fn a_texture_set_is_sampled_into_the_atlas() {
+        // Red left half, blue right half.
+        let mut png = Vec::new();
+        image::RgbImage::from_fn(8, 8, |x, _| image::Rgb(if x < 4 { [255, 0, 0] } else { [0, 0, 255] }))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let scene = room("floor = box(4,4,0.2) | mat(\"tiles\", color=(0, 1, 0))");
+        let textured = LightBakeOptions {
+            textures: vec![TextureSet { material: "tiles".into(), base_color: Some(png), ..TextureSet::default() }],
+            ..quick()
+        };
+        let pixels = image::load_from_memory(&bake_light_scene(&scene, &textured).unwrap().png).unwrap().to_rgb8();
+        let count = |f: fn([u8; 3]) -> bool| pixels.pixels().filter(|p| f(p.0)).count();
+        assert!(count(|[r, g, b]| r > 100 && g < 40 && b < 40) > 100);
+        assert!(count(|[r, g, b]| b > 100 && g < 40 && r < 40) > 100);
+        assert_eq!(count(|[r, g, b]| g > 100 && r < 40 && b < 40), 0, "the flat colour is replaced");
+        let unknown = LightBakeOptions { textures: vec![TextureSet { material: "nope".into(), ..TextureSet::default() }], ..quick() };
+        assert!(bake_light_scene(&scene, &unknown).is_err());
     }
 
     #[test]
