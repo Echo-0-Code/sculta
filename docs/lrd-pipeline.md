@@ -13,7 +13,7 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 
 ## Still done in Blender
 
-- Weight painting, IK and hand-made animation beyond rotation and offset keys.
+- Weight painting and hand-made animation beyond rotation, offset and IK keys.
 - Sculpting, Geometry Nodes, shader work and final renders.
 - Retopology and hand-placed UVs for hero assets.
 
@@ -74,6 +74,18 @@ bind("torso", ["Hips", "Spine"])                        # or bends along several
 pose("bow", "Spine", (35, 0, 0))                        # named pose: bone, (rx, ry, rz) degrees
 key("wave", 0.5, "ElbowR", (0, 55, 0))                  # clip key: clip, time in seconds, bone, rotation
 ```
+
+Instead of guessing angles, place the end of a limb and let Sculta solve it:
+
+```
+reach("touch", "ElbowR", (-0.05, -0.35, 1.30), bend=(-1, 0, -1))       # named pose
+reach_key("walk", 0.0, "ShinL", (0.12, -0.30, 0.08), bend=(0, -1, 0))  # clip key
+```
+
+`reach` turns the named bone and its parent so the named bone's `tail` lands on the target, in model
+coordinates. `bend` says where the elbow or knee points; a limb already bent at rest can leave it out.
+Pose the bones above the limb first. A target out of range is an error. A clip meets the target at its
+keys and interpolates angles between them, so add keys where a foot must stay planted.
 
 A rotation turns the bone about its `head` on the model's own axes (Euler XYZ, the same as `rot()`), and a child follows
 its parent. A six-number tuple `(rx, ry, rz, ox, oy, oz)` also offsets the bone. Clip keys are interpolated linearly and
