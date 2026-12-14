@@ -54,7 +54,9 @@ point lights, emissive materials, one bounce and ambient occlusion. Units follow
 sun strength 3 and sky `0.6,0.7,0.85,0.7` by default, `--light x,y,z,power[,r,g,b]` in model coordinates.
 `--size` (1024), `--samples` (64), `--ao` (0.5) and `--ao-distance` (1) trade quality for time.
 Parts ending in `_col`, `-col` or `colonly` are kept as they are and not baked (`.sculta` input only).
-Textures on materials are not sampled: the bake uses each material's colour. A `.glb` input is merged
+The bake samples base-colour and emissive textures: those in a `.glb` input, or `--texture <material>=<folder>`
+(faces without UVs are box-projected, one repeat per `--box-uv` metres, default 1). The traced light is
+denoised, textures are not (`--no-denoise` turns it off). Normal and roughness maps are not used. A `.glb` input is merged
 into one mesh first, so prefer the `.sculta`.
 
 ## Rigging a Sculta model
