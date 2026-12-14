@@ -174,24 +174,29 @@ mod tests {
 
     #[test]
     fn mcp_root_args_reject_unknown_flags() {
+        // A folder that exists on every OS (`/tmp` is not one on Windows).
+        let tmp = std::env::temp_dir();
+        let tmp = tmp.to_str().unwrap();
+        let eq = format!("--root={tmp}");
+        let root = std::path::Path::new(tmp).ancestors().last().unwrap().to_str().unwrap().to_string();
         assert!(parse_mcp_root_args::<&str>(&[], None).unwrap().is_empty());
         assert_eq!(
-            parse_mcp_root_args(&["--root", "/tmp"], None)
+            parse_mcp_root_args(&["--root", tmp], None)
                 .unwrap()
                 .len(),
             1
         );
         assert_eq!(
-            parse_mcp_root_args(&["--root=/tmp", "--root", "/"], None)
+            parse_mcp_root_args(&[eq.as_str(), "--root", root.as_str()], None)
                 .unwrap()
                 .len(),
             2
         );
-        assert!(parse_mcp_root_args(&["--roots", "/tmp"], None).is_err());
+        assert!(parse_mcp_root_args(&["--roots", tmp], None).is_err());
         assert!(parse_mcp_root_args(&["--root"], None).is_err());
         assert!(parse_mcp_root_args(&["--root="], None).is_err());
         assert_eq!(
-            parse_mcp_root_args::<&str>(&[], Some("/tmp".into()))
+            parse_mcp_root_args::<&str>(&[], Some(tmp.into()))
                 .unwrap()
                 .len(),
             1
