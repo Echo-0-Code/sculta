@@ -442,7 +442,7 @@ fn mcp_server_handles_all_five_tools() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
 
     let presets_resp = mcp::handle_request(&json!({
         "jsonrpc": "2.0",

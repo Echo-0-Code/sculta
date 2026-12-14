@@ -200,7 +200,21 @@ pub fn tools_list_json() -> Value {
             "required": ["input"]
         }
     });
-    Value::Array(vec![presets, check, compile, lods, collider])
+    let rigged = json!({
+        "name": "gamedev_rigged",
+        "description": "Rigged character for Godot: skinned .glb with clips, <out>.springs.json, per-bone capsule <out>.hitboxes.json, and optionally a CharacterBody3D .tscn (body capsule + hitbox Area3Ds + spring bones at _ready). Use instead of gamedev_compile when the script has bone(...); compile drops the skeleton.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": { "type": "string", "description": ".sculta path or inline script" },
+                "out": { "type": "string" },
+                "tscn": { "type": "string" },
+                "name": { "type": "string" }
+            },
+            "required": ["input", "out"]
+        }
+    });
+    Value::Array(vec![presets, check, compile, lods, collider, rigged])
 }
 
 fn parse_engine(args: &Value) -> crate::Result<GameEngine> {
@@ -501,6 +515,21 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
                 "out": out_written,
                 "lods": summaries
             }))
+        }
+        "gamedev_rigged" => {
+            let input = args.get("input").and_then(Value::as_str).ok_or("missing required 'input'")?;
+            let out = args.get("out").and_then(Value::as_str).ok_or("missing required 'out'")?;
+            let (loaded, stem) = load_game_path_or_inline(input).map_err(|e| e.to_string())?;
+            let LoadedGameInput::Scene(scene) = loaded else {
+                return Err("gamedev_rigged needs a .sculta script with bone(...)".into());
+            };
+            let name = args.get("name").and_then(Value::as_str).unwrap_or(&stem);
+            crate::rigged::compile_rigged(
+                &scene,
+                name,
+                std::path::Path::new(out),
+                args.get("tscn").and_then(Value::as_str).map(std::path::Path::new),
+            )
         }
         "gamedev_collider" => {
             let input = args

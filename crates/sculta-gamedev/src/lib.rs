@@ -15,6 +15,7 @@ pub mod normals;
 pub mod pack_glb;
 pub mod qa;
 pub mod qem_policy;
+pub mod rigged;
 pub mod sdf_ao;
 pub mod sidecar;
 pub mod textures;

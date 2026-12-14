@@ -236,6 +236,52 @@ fn run_check(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_rigged(args: &[String]) -> ExitCode {
+    let mut input = None;
+    let mut out = None;
+    let mut tscn = None;
+    let mut name = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" | "-o" => out = it.next().cloned(),
+            "--tscn" => tscn = it.next().cloned(),
+            "--name" => name = it.next().cloned(),
+            "--json" => {}
+            s if input.is_none() && !s.starts_with("--") => input = Some(s.to_string()),
+            other => {
+                eprintln!("error: unknown rigged option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (Some(input), Some(out)) = (input, out) else {
+        eprintln!("error: `rigged <script.sculta> --out <file.glb> [--tscn <file.tscn>] [--name N]`");
+        return ExitCode::from(2);
+    };
+    let result = sculta_gamedev::load_game_path_or_inline(&input)
+        .map_err(|e| e.to_string())
+        .and_then(|(loaded, stem)| match loaded {
+            sculta_gamedev::LoadedGameInput::Scene(scene) => sculta_gamedev::rigged::compile_rigged(
+                &scene,
+                name.as_deref().unwrap_or(&stem),
+                std::path::Path::new(&out),
+                tscn.as_deref().map(std::path::Path::new),
+            ),
+            _ => Err("rigged needs a .sculta script with bone(...) and bind(...)".into()),
+        });
+    match result {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn run_compile(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!("error: `compile` requires <input>");
@@ -550,6 +596,14 @@ fn run_compile(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let LoadedGameInput::Scene(scene) = &loaded {
+        if !scene.rig.is_empty() {
+            eprintln!(
+                "warning: this script has a rig; compile writes a static mesh without skeleton or clips. \
+                 Use `sculta-gamedev rigged {input} --out x.glb --tscn x.tscn` for a skinned character."
+            );
+        }
+    }
     let asset_name = custom_name.unwrap_or(inferred_name);
     let mut opts = CompileOptions::for_engine(engine, asset_name);
     if let Some(p) = pivot {
@@ -1194,6 +1248,7 @@ fn main() -> ExitCode {
         "compile" => run_compile(&args[1..]),
         "lods" => run_lods(&args[1..]),
         "collider" => run_collider(&args[1..]),
+        "rigged" => run_rigged(&args[1..]),
         "bake-light" => run_bake_light(&args[1..]),
         "batch" => run_batch(&args[1..]),
         "split" => run_split(&args[1..]),
