@@ -751,7 +751,7 @@ impl Rig {
 
     /// `solve_reach` stored as keys of a clip at `time`. The target is met at the key; between
     /// keys the angles are interpolated, so add keys where a hand or foot must stay put.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "mirrors the reach_key(clip, time, bone, target, bend=, chain=, twist=) script call")]
     pub fn reach_key(
         &mut self,
         clip: &str,
