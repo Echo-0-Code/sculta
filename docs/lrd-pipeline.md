@@ -13,7 +13,7 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 
 ## Still done in Blender
 
-- Weight painting and hand-made animation beyond rotation, offset and IK keys.
+- Hand-made animation beyond rotation, offset and IK keys.
 - Sculpting, Geometry Nodes, shader work and final renders.
 - Retopology and hand-placed UVs for hero assets.
 
@@ -58,6 +58,19 @@ every key time. MCP: `export` with `rigged: true`.
 - Without `--rigged` the export is the unskinned rest pose, byte for byte the same whether or not there is a rig.
 
 `tools/lrd/rig_model.py` (Blender headless) still reads the same JSON if a model has to go through Blender.
+
+### Weights
+
+```
+bind("torso", ["Hips", "Spine", "Chest"], falloff=8, influences=3)
+weight("torso", "Spine", (0, 0, 1.2), 0.15, strength=0.8, hardness=0.5)
+```
+
+By default each vertex shares the two nearest bones of its bind, weighted by `1 / distance^4`. `falloff`
+changes the exponent and `influences` the bone count (1 to 4). `weight` is a sphere brush in model
+coordinates: inside `radius` it moves weight to the bone, in full up to `hardness * radius` and fading
+after. Parts must be bound first. `sculta render --pose weights -o w.png model.sculta` colours each bone's
+share; the legend is printed. In JSON these are `skin` (per part) and `weights` (list of brushes).
 
 ## Posing and previewing a rig without Blender
 
@@ -125,7 +138,7 @@ The `wave` clip at 0, 0.5, 1.0 and 1.5 s as one contact sheet:
 ![wave](assets/rig/wave_sheet.png)
 
 Limits: bones turn about their head with Euler keys (interpolated per angle, not as quaternions, so keep single keys under
-about 180 degrees); weighting is by distance to the two nearest bones of a part's `bind` list; rig statements are not
+about 180 degrees); weighting is by distance to bones of a part's `bind` list, adjusted by `weight` brushes; rig statements are not
 undone by `rollback`.
 
 ## Lessons from generating game parts in bulk (walkers)
