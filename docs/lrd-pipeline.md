@@ -7,39 +7,47 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 | Model, UVs, LODs, colliders, sockets | `sculta`, `sculta-gamedev compile` |
 | Tiling PBR materials | `tools/lrd/material_maps.py` (MaterialCraft), then `--texture <material>=<folder>` |
 | Baked lighting and AO atlas per room | `blender -b --python tools/lrd/bake_room.py -- in.glb out.glb` |
+| Skinned models with animation clips | `sculta eval --rigged` |
 | Procedural animal skeletons and spring bones | `lrd_animal_actions` (`animal_skeleton.gd`) |
 | Humanoid skeleton and spring bones | `lrd_npc_actions` (`humanoid_skeleton.gd`) |
 
 ## Still done in Blender
 
-- Rigging and skinning of characters modelled in Sculta, and hand-made animation.
+- Weight painting, IK and hand-made animation beyond rotation and offset keys.
 - Sculpting, Geometry Nodes, shader work and final renders.
 - Retopology and hand-placed UVs for hero assets.
 
 ## Rigging a Sculta model
 
-Sculta has no skeletons, so rigging is a Blender headless step over its `.glb` (Blender 5.0):
+Sculta writes the skinned model itself; Blender is not needed:
 
 ```sh
-sculta eval --scene --out model.glb model.sculta          # one named node per part
-blender -b --python tools/lrd/rig_model.py -- model.glb rig.json model_rigged.glb
+sculta eval --rigged --out model.glb model.sculta                  # rig written in the script
+sculta eval --rigged --rig rig.json --out model.glb model.sculta   # or given as JSON
 ```
 
-- Author each movable thing as its own part (`forearm_l`, not one welded body). Every part must appear
-  in `bind`; the script stops and lists any that do not.
-- `rig.json` uses the same Z-up numbers as the `.sculta` file. See the docstring of
-  `tools/lrd/rig_model.py` for the format.
+The `.glb` holds a `Skeleton` of the rig's bones, one skinned mesh per bound part (same part names,
+materials and textures as the ordinary export), and one glTF animation per clip, sampled at 30 fps plus
+every key time. MCP: `export` with `rigged: true`.
+
+- Author each movable thing as its own part (`forearm_l`, not one welded body).
 - A part bound to one bone is rigid. A part bound to a list of bones bends along them (tails, aerials,
-  torsos).
+  torsos). A part with no `bind` is written as a static mesh and listed in a note.
+- Joints sit at each bone's `head` with no rest rotation, on the model's axes, so the engine moves exactly
+  like the posed preview. Bone tails only steer weighting.
 - For humanoids use the `SkeletonProfileHumanoid` bone names so Godot can retarget clips onto them.
-- Animations become glTF clips. Spring bones cannot be stored in glTF, so they are written to
-  `model_rigged.glb.springs.json`; copy `tools/lrd/springs.gd` into the game and call
-  `apply(instance, path)`.
+- Spring bones cannot be stored in glTF. Declare them with
+  `spring("tail_1", "tail_3", stiffness=1.2, drag=0.3)` (or `springs` in the JSON); they are written to
+  `model.glb.springs.json`. Copy `tools/lrd/springs.gd` into the game and call `apply(instance, path)`.
+- Named `pose(...)`s are for previews only; make a clip with `key(...)` for anything the game should play.
+- Without `--rigged` the export is the unskinned rest pose, byte for byte the same whether or not there is a rig.
+
+`tools/lrd/rig_model.py` (Blender headless) still reads the same JSON if a model has to go through Blender.
 
 ## Posing and previewing a rig without Blender
 
 Sculta can pose a rigged model and draw it, so gestures and door or ramp animations are checked before Godot or Blender.
-Posing is a preview only: `sculta eval --scene --out model.glb` still writes the rest pose, with or without a rig.
+Posing is a preview only: it writes PNGs and changes no export.
 
 The rig is written in the `.sculta` script (or as JSON, below), in the same Z-up numbers as the model:
 
@@ -76,7 +84,7 @@ sculta render --pose wave --frames 4 --view front --size 1024 -o wave_sheet.png 
 is printed to stdout. The MCP `eval` and `export` tools take `pose` (comma list) and `frames` with a `.png` path.
 `sculta spec --topic rig` prints the reference.
 
-The JSON rig is the format `tools/lrd/rig_model.py` reads (`bones`, `bind`, `anims`; `springs` is ignored) plus an optional
+The JSON rig is the format `tools/lrd/rig_model.py` reads (`bones`, `bind`, `anims`, `springs`) plus an optional
 `poses` map, so one file can drive both the preview and the Blender export.
 
 Worked example, `examples/rig/humanoid.sculta` (hips, spine, two arms with elbows):
