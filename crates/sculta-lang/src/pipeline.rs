@@ -639,6 +639,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "pose" | "key" => return None,
         "reach" => 4,
         "reach_key" => 5,
+        "limit" => 3,
         "undo" => 0,
         "box" => 3,
         "cyl" | "cylinder" | "prism" => 4,
@@ -796,6 +797,7 @@ const CALL_NAMES: &[&str] = &[
     "key",
     "reach",
     "reach_key",
+    "limit",
     "inst",
     "instance",
     "between",
@@ -983,8 +985,9 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "weight" => &["part", "bone", "center", "radius", "strength", "hardness"],
         "spring" => &["root", "end", "stiffness", "drag", "gravity", "end_length"],
         "pose" | "key" => &[],
-        "reach" => &["pose", "bone", "target", "bend", "chain"],
-        "reach_key" => &["clip", "time", "bone", "target", "bend", "chain"],
+        "reach" => &["pose", "bone", "target", "bend", "chain", "twist"],
+        "reach_key" => &["clip", "time", "bone", "target", "bend", "chain", "twist"],
+        "limit" => &["bone", "min", "max"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
@@ -2705,6 +2708,17 @@ impl<'a> Parser<'a> {
                 self.scene.rig.add_spring(ends[0], ends[1], &settings);
                 return Ok(Val::Bool(true));
             }
+            // limit("ElbowR", min=(x,y,z), max=(x,y,z)) bounds what reach may turn a bone by.
+            "limit" => {
+                let arg = |i: usize, key: &str| {
+                    pos.get(i).or_else(|| kw.get(key)).ok_or(format!("{ctx}: limit(bone, min=(x,y,z), max=(x,y,z)) is missing '{key}'"))
+                };
+                let bone = arg(0, "bone")?.as_str(&ctx)?.to_string();
+                let min = arg(1, "min")?.as_vec3(&ctx)?.to_array();
+                let max = arg(2, "max")?.as_vec3(&ctx)?.to_array();
+                self.scene.rig.set_limit(&bone, min, max).map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Bool(true));
+            }
             // reach("pose", "ElbowR", (x,y,z), bend=(..)) and reach_key("clip", t, ...) solve a limb.
             "reach" | "reach_key" => {
                 let is_key = name == "reach_key";
@@ -2727,11 +2741,12 @@ impl<'a> Parser<'a> {
                     None => None,
                 };
                 let chain = kw.get("chain").map(|v| whole_count(v.as_num(&ctx)?, &ctx)).transpose()?.unwrap_or(2);
+                let twist = kw.get("twist").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let solved = if is_key {
                     let time = arg(1, "time")?.as_num(&ctx)?;
-                    self.scene.rig.reach_key(&label, time, &bone, target, bend, chain)
+                    self.scene.rig.reach_key(&label, time, &bone, target, bend, chain, twist)
                 } else {
-                    self.scene.rig.reach_pose(&label, &bone, target, bend, chain)
+                    self.scene.rig.reach_pose(&label, &bone, target, bend, chain, twist)
                 };
                 solved.map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
