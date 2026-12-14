@@ -107,3 +107,25 @@ fn rigged_export_refuses_a_missing_rig_and_bad_names() {
     let mut bad = Scene::new();
     assert!(eval_script_typed(&mut bad, Dialect::Pipe, "spring(\"x\", \"y\")").is_err());
 }
+
+#[test]
+fn springs_file_takes_end_length_from_the_end_bone() {
+    let mut scene = Scene::new();
+    let script = "unit('cm')\n\
+                  tail = box(10, 90, 10, at=(0, 45, 0))\n\
+                  bone('A', '', (0, 0, 0), (0, 60, 0))\n\
+                  bone('B', 'A', (0, 60, 0), (0, 90, 0))\n\
+                  bind('tail', ['A', 'B'])\n\
+                  spring('A', 'B')\n\
+                  spring('A', 'A', end_length=0.02)\n";
+    eval_script_typed(&mut scene, Dialect::Pipe, script).expect("script evaluates");
+    let path = std::env::temp_dir().join(format!("sculta-springs-{}.glb", std::process::id()));
+    scene.export_rigged_glb_path(&scene.rig, &path).expect("rigged export");
+    let side = path.with_extension("glb.springs.json");
+    let springs: Value = serde_json::from_slice(&std::fs::read(&side).expect("springs file")).expect("json");
+    let length = |i: usize| springs[i]["end_length"].as_f64().expect("end_length");
+    assert!((length(0) - 0.3).abs() < 1e-9, "{springs}");
+    assert!((length(1) - 0.02).abs() < 1e-9, "{springs}");
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(side);
+}
