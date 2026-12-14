@@ -1071,7 +1071,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "multiply",
         ],
         "remesh" => &["voxel_size", "size"],
-        "retopo" => &["faces", "iterations", "crease", "quads"],
+        "retopo" => &["faces", "iterations", "crease", "quads", "loops"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name", "pivot"],
         _ => return None,
@@ -4536,9 +4536,19 @@ impl<'a> Parser<'a> {
                 if let Some(v) = kw.get("quads") {
                     opts.quads = v.as_bool(&ctx)?;
                 }
+                if let Some(v) = kw.get("loops") {
+                    let shape = || format!("{ctx}: loops is a list of (x, y, z, nx, ny, nz): a point on the loop and the direction through it");
+                    let Val::List(items) = v else { return Err(shape()) };
+                    for item in items {
+                        let Val::List(numbers) = item else { return Err(shape()) };
+                        let n: Vec<f64> = numbers.iter().map(|x| x.as_num(&ctx)).collect::<Result<_, _>>()?;
+                        let [x, y, z, nx, ny, nz] = n[..] else { return Err(shape()) };
+                        opts.loops.push((Vec3::new(x, y, z), Vec3::new(nx, ny, nz)));
+                    }
+                }
                 let (out, report) = sculta_core::retopo::retopo(&mesh, &opts).map_err(|e| format!("{ctx}: {e}"))?;
                 self.scene.push_note(format!(
-                    "retopo: {} -> {} triangles ({} quads), deviation max={:.4} mean={:.5}; UVs and vertex colours are not kept",
+                    "retopo: {} -> {} triangles ({} quads), deviation max={:.4} mean={:.5}",
                     report.source_triangles,
                     report.triangles,
                     report.quads,

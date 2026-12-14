@@ -15,7 +15,7 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 
 - Hand-made animation beyond rotation, offset and IK keys.
 - Sculpting, Geometry Nodes, shader work and final renders.
-- Artist edge-loop placement for hero deformation; free-form UV seam editing.
+- Hand-drawn edge flow for facial animation and similar.
 
 ## Retopology
 
@@ -24,10 +24,11 @@ hero = load("sculpt.glb") | retopo(faces=4000, quads=true)
 ```
 
 `retopo` rebuilds a part with evenly shaped triangles on the original surface, at or under `faces`
-triangles (a quad counts as two). Edges folded more than `crease` degrees (40), open borders and material
-borders are kept, and the evaluation reports the largest and mean distance from the source. UVs and vertex
-colours are dropped, so `unwrap()` or `uv_project()` afterwards. It does not place edge loops for
-animation, and very thin features need a budget high enough to resolve them.
+triangles (a quad counts as two). Edges folded more than `crease` degrees (40), open borders, material
+borders and UV seams are kept, UVs and vertex colours are carried over, and the evaluation reports the
+largest and mean distance from the source. `loops=[(x,y,z, nx,ny,nz), ...]` runs an edge loop through a
+point across a direction, for a joint that has to bend. Very thin features need a budget high enough to
+resolve them.
 
 ## Placing UVs by hand
 

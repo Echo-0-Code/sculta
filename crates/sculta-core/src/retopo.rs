@@ -2,14 +2,15 @@
 //! on the original surface. The pipeline is Botsch and Kobbelt's isotropic remeshing: split long
 //! edges, collapse short ones, flip toward valence six, relax along the surface and snap back.
 //!
-//! Sharp edges, open borders and material borders are features: they stay lines of the new mesh and
-//! their corners do not move. UVs and vertex colours are not carried over.
+//! Sharp edges, open borders, material borders, UV seams and requested loops are features: they stay
+//! lines of the new mesh and their corners do not move. UVs and vertex colours are carried over from
+//! the source when every source face has them.
 
 use crate::math::Vec3;
 use crate::mesh::{PolyMesh, Tag};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RetopoOptions {
     /// Target triangle count. A quad counts as two.
     pub faces: usize,
@@ -18,11 +19,13 @@ pub struct RetopoOptions {
     pub crease_deg: f64,
     /// Merge triangle pairs into quads where the shape allows.
     pub quads: bool,
+    /// Planes `(point, normal)` to run an edge loop along, for joints that have to bend.
+    pub loops: Vec<(Vec3, Vec3)>,
 }
 
 impl Default for RetopoOptions {
     fn default() -> Self {
-        Self { faces: 2000, iterations: 6, crease_deg: 40.0, quads: false }
+        Self { faces: 2000, iterations: 6, crease_deg: 40.0, quads: false, loops: Vec::new() }
     }
 }
 
@@ -78,6 +81,8 @@ fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 /// A bounding-volume tree over triangles for closest-point queries.
 struct Surface {
     tris: Vec<[Vec3; 3]>,
+    /// Index of each triangle as given, since building the tree reorders them.
+    ids: Vec<usize>,
     nodes: Vec<Node>,
 }
 
@@ -90,17 +95,19 @@ struct Node {
 }
 
 impl Surface {
-    fn new(mut tris: Vec<[Vec3; 3]>) -> Self {
+    fn new(tris: Vec<[Vec3; 3]>) -> Self {
         let mut nodes = Vec::new();
-        let n = tris.len();
-        Self::build(&mut tris, &mut nodes, 0, n);
-        Self { tris, nodes }
+        let mut tagged: Vec<(usize, [Vec3; 3])> = tris.into_iter().enumerate().collect();
+        let n = tagged.len();
+        Self::build(&mut tagged, &mut nodes, 0, n);
+        let (ids, tris) = tagged.into_iter().unzip();
+        Self { tris, ids, nodes }
     }
 
-    fn build(tris: &mut [[Vec3; 3]], nodes: &mut Vec<Node>, start: usize, end: usize) -> usize {
+    fn build(tris: &mut [(usize, [Vec3; 3])], nodes: &mut Vec<Node>, start: usize, end: usize) -> usize {
         let mut min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for p in tris[start..end].iter().flatten() {
+        for p in tris[start..end].iter().flat_map(|t| &t.1) {
             min = min.min(*p);
             max = max.max(*p);
         }
@@ -108,8 +115,8 @@ impl Surface {
         nodes.push(Node { min, max, span: (start, end), leaf: true });
         if end - start > 4 {
             let size = max - min;
-            let key = |t: &[Vec3; 3]| {
-                let c = t[0] + t[1] + t[2];
+            let key = |t: &(usize, [Vec3; 3])| {
+                let c = t.1[0] + t.1[1] + t.1[2];
                 if size.x >= size.y && size.x >= size.z {
                     c.x
                 } else if size.y >= size.z {
@@ -129,8 +136,14 @@ impl Surface {
     }
 
     fn closest(&self, p: Vec3) -> (Vec3, f64) {
+        let (point, distance, _) = self.closest_where(p, |_| true);
+        (point, distance)
+    }
+
+    /// Closest point, distance and triangle index among the triangles `wanted` accepts.
+    fn closest_where(&self, p: Vec3, wanted: impl Fn(usize) -> bool) -> (Vec3, f64, usize) {
         let away = |n: &Node| (n.min - p).max(p - n.max).max(Vec3::new(0.0, 0.0, 0.0)).len_sq();
-        let mut best = (p, f64::INFINITY);
+        let mut best = (p, f64::INFINITY, 0);
         let mut stack = vec![0usize];
         while let Some(i) = stack.pop() {
             let node = &self.nodes[i];
@@ -138,11 +151,14 @@ impl Surface {
                 continue;
             }
             if node.leaf {
-                for t in &self.tris[node.span.0..node.span.1] {
+                for (t, &id) in self.tris[node.span.0..node.span.1].iter().zip(&self.ids[node.span.0..node.span.1]) {
+                    if !wanted(id) {
+                        continue;
+                    }
                     let q = closest_on_triangle(p, t[0], t[1], t[2]);
                     let d = (q - p).len_sq();
                     if d < best.1 {
-                        best = (q, d);
+                        best = (q, d, id);
                     }
                 }
             } else {
@@ -155,7 +171,7 @@ impl Surface {
                 }
             }
         }
-        (best.0, best.1.sqrt())
+        (best.0, best.1.sqrt(), best.2)
     }
 }
 
@@ -235,13 +251,41 @@ impl Work {
         tri
     }
 
+    /// Cut the surface along a plane and keep the cut as a feature line.
+    fn cut(&mut self, point: Vec3, normal: Vec3, snap: f64) {
+        let side = |p: Vec3| (p - point).dot(normal);
+        for v in 0..self.pos.len() {
+            let d = side(self.pos[v]);
+            if d.abs() < snap {
+                self.pos[v] = self.pos[v] - normal * d;
+            }
+        }
+        let on = snap * 1e-6;
+        for (a, b) in self.edges() {
+            let (da, db) = (side(self.pos[a]), side(self.pos[b]));
+            if da.abs() > on && db.abs() > on && (da > 0.0) != (db > 0.0) {
+                let at = self.pos[a] + (self.pos[b] - self.pos[a]) * (da / (da - db));
+                self.split_at((a, b), at);
+            }
+        }
+        for (a, b) in self.edges() {
+            if side(self.pos[a]).abs() <= on && side(self.pos[b]).abs() <= on {
+                self.features.insert((a, b));
+            }
+        }
+    }
+
     fn split(&mut self, (a, b): Edge) {
+        self.split_at((a, b), (self.pos[a] + self.pos[b]) * 0.5);
+    }
+
+    fn split_at(&mut self, (a, b): Edge, at: Vec3) {
         let shared = self.sharing(a, b);
         if shared.is_empty() {
             return;
         }
         let m = self.pos.len();
-        self.pos.push((self.pos[a] + self.pos[b]) * 0.5);
+        self.pos.push(at);
         self.around.push(Vec::new());
         for t in shared {
             let tri = self.remove(t);
@@ -434,6 +478,101 @@ fn quad_skew(q: [Vec3; 4]) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// UVs and colours of the source, sampled for a rebuilt face from one UV island, so a face never
+/// straddles a seam.
+struct Attributes {
+    uvs: Vec<[[f32; 2]; 3]>,
+    colors: Vec<[[f32; 4]; 3]>,
+    island: Vec<usize>,
+}
+
+impl Attributes {
+    fn new(mesh: &PolyMesh, tris: &[[usize; 3]], corners: &[(usize, [usize; 3])]) -> Self {
+        let has_uv = mesh.faces.iter().all(|f| f.uvs.len() == f.verts.len());
+        let has_color = mesh.faces.iter().all(|f| f.colors.len() == f.verts.len());
+        let uvs: Vec<[[f32; 2]; 3]> =
+            if has_uv { corners.iter().map(|&(f, c)| c.map(|k| mesh.faces[f].uvs[k])).collect() } else { Vec::new() };
+        let colors = if has_color {
+            corners.iter().map(|&(f, c)| c.map(|k| mesh.faces[f].colors[k])).collect()
+        } else {
+            Vec::new()
+        };
+        // Union triangles across edges whose UVs agree.
+        let mut parent: Vec<usize> = (0..tris.len()).collect();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        let mut seen: BTreeMap<Edge, usize> = BTreeMap::new();
+        for (t, v) in tris.iter().enumerate() {
+            for i in 0..3 {
+                let key = edge(v[i], v[(i + 1) % 3]);
+                if let Some(&other) = seen.get(&key) {
+                    if uvs.is_empty() || !Self::seam(&uvs, tris, t, other, key) {
+                        let (a, b) = (root(&mut parent, t), root(&mut parent, other));
+                        parent[a] = b;
+                    }
+                } else {
+                    seen.insert(key, t);
+                }
+            }
+        }
+        let island = (0..tris.len()).map(|t| root(&mut parent, t)).collect();
+        Self { uvs, colors, island }
+    }
+
+    fn seam(uvs: &[[[f32; 2]; 3]], tris: &[[usize; 3]], s: usize, t: usize, (a, b): Edge) -> bool {
+        [a, b].iter().any(|&v| {
+            let at = |tri: usize| tris[tri].iter().position(|&x| x == v).map(|k| uvs[tri][k]);
+            match (at(s), at(t)) {
+                (Some(p), Some(q)) => (p[0] - q[0]).abs() > 1e-5 || (p[1] - q[1]).abs() > 1e-5,
+                _ => false,
+            }
+        })
+    }
+
+    fn apply(&self, out: &mut PolyMesh, surface: &Surface, source: &[[Vec3; 3]]) {
+        if self.uvs.is_empty() && self.colors.is_empty() {
+            return;
+        }
+        for fi in 0..out.faces.len() {
+            let points: Vec<Vec3> = out.faces[fi].verts.iter().map(|&v| out.verts[v]).collect();
+            let middle = points.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, &p| a + p) * (1.0 / points.len() as f64);
+            let home = self.island[surface.closest_where(middle, |_| true).2];
+            let picks: Vec<(usize, [f32; 3])> = points
+                .iter()
+                .map(|&p| {
+                    // Pulled a little inward so a corner on a seam picks this side of it.
+                    let (q, _, t) = surface.closest_where(p + (middle - p) * 1e-3, |t| self.island[t] == home);
+                    let q = q + (p - (p + (middle - p) * 1e-3));
+                    let [a, b, c] = source[t];
+                    let n = normal(a, b, c);
+                    let area = n.len_sq().max(1e-30);
+                    let w0 = normal(q, b, c).dot(n) / area;
+                    let w1 = normal(a, q, c).dot(n) / area;
+                    (t, [w0 as f32, w1 as f32, (1.0 - w0 - w1) as f32])
+                })
+                .collect();
+            let face = &mut out.faces[fi];
+            if !self.uvs.is_empty() {
+                face.uvs = picks
+                    .iter()
+                    .map(|&(t, w)| std::array::from_fn(|i| (0..3).map(|k| self.uvs[t][k][i] * w[k]).sum()))
+                    .collect();
+            }
+            if !self.colors.is_empty() {
+                face.colors = picks
+                    .iter()
+                    .map(|&(t, w)| std::array::from_fn(|i| (0..3).map(|k| self.colors[t][k][i] * w[k]).sum::<f32>().clamp(0.0, 1.0)))
+                    .collect();
+            }
+        }
+    }
+}
+
 /// Rebuild `mesh` to about `opts.faces` triangles.
 pub fn retopo(mesh: &PolyMesh, opts: &RetopoOptions) -> Result<(PolyMesh, RetopoReport), String> {
     if !(8..=200_000).contains(&opts.faces) {
@@ -449,10 +588,12 @@ pub fn retopo(mesh: &PolyMesh, opts: &RetopoOptions) -> Result<(PolyMesh, Retopo
         features: BTreeSet::new(),
         live: 0,
     };
+    let mut corner_of: Vec<(usize, [usize; 3])> = Vec::new();
     for (fi, face) in mesh.faces.iter().enumerate() {
         for corners in mesh.triangulate_face_corners(fi) {
             let v = corners.map(|k| face.verts[k]);
             if v[0] != v[1] && v[1] != v[2] && v[2] != v[0] {
+                corner_of.push((fi, corners));
                 work.add(Tri { v, mat: face.mat_id, tags: face.tags.clone(), op_id: face.op_id });
             }
         }
@@ -464,6 +605,8 @@ pub fn retopo(mesh: &PolyMesh, opts: &RetopoOptions) -> Result<(PolyMesh, Retopo
     let source: Vec<[Vec3; 3]> = work.tris.iter().flatten().map(|t| t.v.map(|i| work.pos[i])).collect();
     let area: f64 = source.iter().map(|t| normal(t[0], t[1], t[2]).len() * 0.5).sum();
 
+    let source_ids: Vec<[usize; 3]> = work.tris.iter().flatten().map(|t| t.v).collect();
+    let attributes = Attributes::new(mesh, &source_ids, &corner_of);
     let sharp = opts.crease_deg.to_radians().cos();
     for (a, b) in work.edges() {
         let shared = work.sharing(a, b);
@@ -471,6 +614,7 @@ pub fn retopo(mesh: &PolyMesh, opts: &RetopoOptions) -> Result<(PolyMesh, Retopo
             [s, t] => {
                 work.tri(s).mat != work.tri(t).mat
                     || work.face_normal(s).dot(work.face_normal(t)) < sharp
+                    || (!attributes.uvs.is_empty() && Attributes::seam(&attributes.uvs, &source_ids, s, t, (a, b)))
             }
             _ => true,
         };
@@ -478,11 +622,16 @@ pub fn retopo(mesh: &PolyMesh, opts: &RetopoOptions) -> Result<(PolyMesh, Retopo
             work.features.insert((a, b));
         }
     }
-    let creases: Vec<(Vec3, Vec3)> = work.features.iter().map(|&(a, b)| (work.pos[a], work.pos[b])).collect();
     let surface = Surface::new(source.clone());
-
     // Edge length of equilateral triangles that would cover the area with the budget.
     let target = (4.0 * area / (3.0_f64.sqrt() * opts.faces as f64)).sqrt();
+    for &(point, along) in &opts.loops {
+        if along.len_sq() < 1e-18 {
+            return Err("retopo: a loop needs a direction".into());
+        }
+        work.cut(point, along.normalized(), target * 0.15);
+    }
+    let creases: Vec<(Vec3, Vec3)> = work.features.iter().map(|&(a, b)| (work.pos[a], work.pos[b])).collect();
     let (short, long) = (target * 0.8, target * 4.0 / 3.0);
     for _ in 0..opts.iterations {
         for _pass in 0..16 {
@@ -596,6 +745,7 @@ pub fn retopo(mesh: &PolyMesh, opts: &RetopoOptions) -> Result<(PolyMesh, Retopo
         let face = out.add_face_with_tags(mapped, tri.op_id, None, &tri.tags);
         out.faces[face].mat_id = tri.mat;
     }
+    attributes.apply(&mut out, &surface, &source);
     let report = RetopoReport {
         triangles: work.live,
         quads: partner.len(),
