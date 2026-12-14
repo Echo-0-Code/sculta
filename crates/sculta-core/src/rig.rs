@@ -120,6 +120,18 @@ pub struct Rig {
     pub weights: Vec<Brush>,
 }
 
+/// A capsule fitted to the vertices one bone owns, in model units (Z up).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hitbox {
+    pub bone: String,
+    pub centre: Vec3,
+    /// Unit vector head to tail.
+    pub axis: Vec3,
+    pub radius: f64,
+    /// Total height, caps included (Godot `CapsuleShape3D.height`).
+    pub height: f64,
+}
+
 /// `p' = r * p + t`
 #[derive(Clone, Copy)]
 struct Affine {
@@ -416,6 +428,89 @@ impl Rig {
             .collect::<Vec<_>>()
             .join(" ");
         Ok((out.ok_or("scene has no parts")?, format!("weights: {legend}")))
+    }
+
+    /// One capsule per bone around the vertices that bone mostly owns (weight >= 0.5), in model
+    /// units: `(bone, centre, axis unit vector, radius, total height incl. caps)`. Bones that own
+    /// no vertices get none. Feeds Godot hitboxes (`<model>.glb.hitboxes.json`).
+    pub fn hitboxes(&self, scene: &Scene) -> Result<Vec<Hitbox>, String> {
+        self.validate()?;
+        let mut owned: Vec<Vec<Vec3>> = vec![Vec::new(); self.bones.len()];
+        for node in scene.placed_nodes() {
+            if !self.bind.contains_key(node.name) {
+                continue;
+            }
+            let mesh = node.world_mesh();
+            for &v in &mesh.verts {
+                let w = self.skin_weights(node.name, v);
+                if let Some(&(i, wt)) = w.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                    if wt >= 0.5 {
+                        owned[i].push(v);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (bone, pts) in self.bones.iter().zip(&owned) {
+            if pts.len() < 4 {
+                continue;
+            }
+            let head = Vec3::from_array(bone.head);
+            let tail = Vec3::from_array(bone.tail);
+            let len = (tail - head).len();
+            if len <= 1e-12 {
+                continue;
+            }
+            let axis = (tail - head) * (1.0 / len);
+            // Vertices well behind the head are the parent's flesh that smooth weights leaked
+            // onto (a torso corner owned by the upper arm); leave them out of the fit.
+            let ahead: Vec<Vec3> =
+                pts.iter().copied().filter(|&p| (p - head).dot(axis) >= -0.25 * len).collect();
+            let pts: &[Vec3] = if ahead.len() >= 4 { &ahead } else { pts };
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &p in pts {
+                let t = (p - head).dot(axis);
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+            // Radius from the perpendicular distances; the 95th percentile ignores stray
+            // vertices a neighbour's weight bled onto.
+            // Joints blend into neighbours, so measure the radius on the inner 70% of the
+            // bone's own segment when that still has enough vertices.
+            let (a, b) = (lo.max(0.0), hi.min(len));
+            let (a, b) = (a + 0.15 * (b - a), b - 0.15 * (b - a));
+            let inner: Vec<Vec3> =
+                pts.iter().copied().filter(|&p| (a..=b).contains(&(p - head).dot(axis))).collect();
+            // A coarse mesh may have only end rings: fall back to the bone's own segment,
+            // just past the head, before taking every owned vertex.
+            let segment: Vec<Vec3> = pts
+                .iter()
+                .copied()
+                .filter(|&p| ((0.05 * len)..=len).contains(&(p - head).dot(axis)))
+                .collect();
+            let sample = if inner.len() >= 8 {
+                &inner
+            } else if segment.len() >= 4 {
+                &segment
+            } else {
+                pts
+            };
+            let mut perp: Vec<f64> = sample
+                .iter()
+                .map(|&p| {
+                    let d = p - head;
+                    (d - axis * d.dot(axis)).len()
+                })
+                .collect();
+            perp.sort_by(f64::total_cmp);
+            let radius = perp[((perp.len() - 1) as f64 * 0.95).round() as usize].max(1e-6);
+            // Pull the caps in so the rounded ends sit on the extremes, not past them.
+            let span = (hi - lo).max(0.0);
+            let height = span.max(2.0 * radius);
+            let centre = head + axis * ((lo + hi) * 0.5);
+            out.push(Hitbox { bone: bone.name.clone(), centre, axis, radius, height });
+        }
+        Ok(out)
     }
 
     /// Add a spring-bone chain; `settings` are `(name, value)` pairs such as `("drag", 0.3)`.

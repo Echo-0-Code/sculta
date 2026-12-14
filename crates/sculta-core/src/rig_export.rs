@@ -57,6 +57,12 @@ impl Scene {
         let text = serde_json::to_string_pretty(&springs_with_end_length(rig, self.unit.meters_per_unit()))
             .map_err(|e| SceneError::OpFailed(e.to_string()))?;
         write(Path::new(&springs), text.as_bytes())?;
+        let mut hit_path = path.as_os_str().to_owned();
+        hit_path.push(".hitboxes.json");
+        let hits = hitboxes_json(self, rig, self.unit.meters_per_unit()).map_err(SceneError::OpFailed)?;
+        let hit_count = hits["bones"].as_array().map_or(0, Vec::len);
+        let text = serde_json::to_string_pretty(&hits).map_err(|e| SceneError::OpFailed(e.to_string()))?;
+        write(Path::new(&hit_path), text.as_bytes())?;
         let mut notes = vec![format!(
             "rigged {}: {} bones, {} clips, {} spring chains",
             path.display(),
@@ -64,6 +70,7 @@ impl Scene {
             out.clips,
             rig.springs.len()
         )];
+        notes.push(format!("{hit_count} bone hitboxes + body capsule in {}", Path::new(&hit_path).display()));
         if !out.unbound.is_empty() {
             notes.push(format!("parts with no bind() are static, not skinned: {}", out.unbound.join(", ")));
         }
@@ -130,6 +137,54 @@ fn rigged(scene: &Scene, rig: &Rig) -> Result<RiggedGlb, String> {
         bones: rig.bones.len(),
         clips,
     })
+}
+
+/// Hitbox capsules in Godot terms (Y-up metres): per bone, the offset from the bone head and
+/// the capsule axis; plus one upright `body` capsule around every bound vertex, for a
+/// `CharacterBody3D`. Bones carry no rest rotation, so bone space is the model axes.
+pub fn hitboxes_json(scene: &Scene, rig: &Rig, k: f64) -> Result<Value, String> {
+    let hits = rig.hitboxes(scene)?;
+    let bones: Vec<Value> = hits
+        .iter()
+        .map(|h| {
+            let head = rig.bone(&h.bone).map(|b| Vec3::from_array(b.head)).unwrap_or(h.centre);
+            let off = (h.centre - head).to_array().map(|v| v * k);
+            json!({
+                "bone": h.bone,
+                "offset": yup(off),
+                "axis": yup(h.axis.to_array()),
+                "radius": h.radius * k,
+                "height": h.height * k,
+            })
+        })
+        .collect();
+    let mut pts: Vec<Vec3> = Vec::new();
+    for node in scene.placed_nodes() {
+        if rig.bind.contains_key(node.name) {
+            pts.extend(node.world_mesh().verts.iter().copied());
+        }
+    }
+    let body = if pts.is_empty() {
+        Value::Null
+    } else {
+        let (mut lo, mut hi) = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+        for p in &pts {
+            lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let (cx, cy) = ((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5);
+        // Arms out wide should not make the body fat: 80th percentile of horizontal reach.
+        let mut r: Vec<f64> = pts.iter().map(|p| ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt()).collect();
+        r.sort_by(f64::total_cmp);
+        let radius = r[((r.len() - 1) as f64 * 0.8).round() as usize].max(1e-6);
+        let height = (hi.z - lo.z).max(2.0 * radius);
+        json!({
+            "centre": yup([cx * k, cy * k, (lo.z + hi.z) * 0.5 * k]),
+            "radius": radius * k,
+            "height": height * k,
+        })
+    };
+    Ok(json!({ "bones": bones, "body": body }))
 }
 
 /// Model (Z-up) to glTF (Y-up) axes.
