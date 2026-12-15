@@ -67,3 +67,13 @@ fn mip_chain_samples_texels_and_averages() {
     let avg = m.sample([0.25, 0.5], 1.0);
     assert!((avg[0] - 0.5).abs() < 1e-3 && (avg[2] - 0.5).abs() < 1e-3, "{avg:?}");
 }
+
+#[test]
+fn agx_maps_black_to_black_and_compresses_highlights() {
+    let black = sculta_cine::post::agx([0.0; 3], false);
+    assert!(black.iter().all(|&c| c < 0.01), "{black:?}");
+    let hot = sculta_cine::post::agx([50.0; 3], false);
+    assert!(hot.iter().all(|&c| c <= 1.05 && c > 0.8), "{hot:?}");
+    let mid = sculta_cine::post::agx([0.18; 3], false);
+    assert!(mid[0] > 0.05 && mid[0] < 0.5, "{mid:?}");
+}
