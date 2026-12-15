@@ -40,6 +40,13 @@ pub struct Shot {
     pub lights: Vec<Light>,
     #[serde(default)]
     pub shadows: Shadows,
+    /// Sub-frame samples per frame: each is jittered by a sub-pixel offset (anti-aliasing)
+    /// and, with `shutter`, placed at a different time (motion blur). 1 = off.
+    #[serde(default = "one_sample")]
+    pub samples: usize,
+    /// Shutter in frames (Blender's motion blur Shutter); 0 = no motion blur.
+    #[serde(default)]
+    pub shutter: f32,
     /// Bloom, exposure and view transform.
     #[serde(default)]
     pub post: Post,
@@ -177,6 +184,10 @@ fn shadow_distance() -> f32 {
     120.0
 }
 
+fn one_sample() -> usize {
+    1
+}
+
 fn default_fps() -> f32 {
     30.0
 }
@@ -272,6 +283,40 @@ pub struct MatOverride {
     pub roughness: Option<f32>,
     #[serde(default)]
     pub metallic: Option<f32>,
+    #[serde(default)]
+    pub alpha: Option<f32>,
+    /// Linear emissive colour.
+    #[serde(default)]
+    pub emissive: Option<V3>,
+    #[serde(default)]
+    pub emissive_strength: Option<f32>,
+    /// Alpha that ramps along one axis of each part's bounds (draws blended).
+    #[serde(default)]
+    pub fade: Option<Fade>,
+}
+
+/// `alpha` goes from `from[1]` at `from[0]` to `to[1]` at `to[0]`, where positions
+/// are 0..1 across the part's bounds on `axis` (`x`, `y` or `z`), held outside.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fade {
+    pub axis: String,
+    pub from: [f32; 2],
+    pub to: [f32; 2],
+}
+
+impl Fade {
+    pub fn at(&self, p: V3, part: &crate::Part) -> f32 {
+        let a = match self.axis.as_str() {
+            "y" => 1,
+            "z" => 2,
+            _ => 0,
+        };
+        let u = (p[a] - part.lo[a]) / (part.hi[a] - part.lo[a]).max(1e-6);
+        let span = self.to[0] - self.from[0];
+        let s = if span.abs() < 1e-6 { 1.0 } else { ((u - self.from[0]) / span).clamp(0.0, 1.0) };
+        self.from[1] + (self.to[1] - self.from[1]) * s
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -400,6 +445,9 @@ impl Shot {
         }
         if !["standard", "agx"].contains(&self.post.view.as_str()) || !["none", "punchy"].contains(&self.post.look.as_str()) {
             return Err("post.view is standard or agx; post.look is none or punchy".into());
+        }
+        if !(1..=256).contains(&self.samples) || !(0.0..=1.0).contains(&self.shutter) {
+            return Err("samples must be in 1..=256 and shutter in 0..=1".into());
         }
         if !(16..=8192).contains(&self.shadows.size) {
             return Err("shadows.size must be in 16..=8192".into());

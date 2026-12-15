@@ -89,3 +89,17 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 Shading runs in linear HDR. `bloom` adds glow around values above `threshold` from a blurred half-resolution
 pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's default view transform, optional
 `punchy` look); `exposure` is in stops. Emissive materials (`emissive_strength` above 1) bloom.
+
+## Anti-aliasing, motion blur and translucency (step 5)
+
+```json
+"samples": 8, "shutter": 0.35,
+"materials": {"plume": {"emissive": [3.0, 1.65, 0.66],
+                        "fade": {"axis": "x", "from": [1.0, 0.85], "to": [0.3, 0.0]}}}
+```
+
+| Field | Meaning |
+|---|---|
+| `samples` | Sub-frames per frame, each shifted by a Halton sub-pixel offset (anti-aliasing) and averaged in HDR before bloom and tone mapping. |
+| `shutter` | Spreads the samples over this many frames around each frame (Blender's motion blur Shutter). Shadow maps are built once per frame. |
+| `materials.NAME.alpha` / `fade` | Translucent materials (`alpha < 1`, or a `fade` ramp of alpha along one axis of each part's bounds, 0..1) draw after the opaque scene, sorted back to front and blended over it, both faces. `emissive` (linear) and `emissive_strength` override the glow. |
