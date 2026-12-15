@@ -53,3 +53,17 @@ fn frame_patterns_expand() {
     assert_eq!(frame_path("f_####.png", 12).to_string_lossy(), "f_0012.png");
     assert_eq!(frame_path("still.png", 3).to_string_lossy(), "still.png");
 }
+
+#[test]
+fn mip_chain_samples_texels_and_averages() {
+    use sculta_cine::{sky::Image, tex::Mipped};
+    // 2x2: left column red, right column blue (rows top-down).
+    let px = vec![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let m = Mipped::new(Image { w: 2, h: 2, px });
+    let left = m.sample([0.25, 0.5], 0.0);
+    let right = m.sample([0.75, 0.5], 0.0);
+    assert!(left[0] > 0.99 && left[2] < 0.01, "{left:?}");
+    assert!(right[2] > 0.99 && right[0] < 0.01, "{right:?}");
+    let avg = m.sample([0.25, 0.5], 1.0);
+    assert!((avg[0] - 0.5).abs() < 1e-3 && (avg[2] - 0.5).abs() < 1e-3, "{avg:?}");
+}
