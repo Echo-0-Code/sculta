@@ -40,6 +40,9 @@ pub struct Shot {
     pub lights: Vec<Light>,
     #[serde(default)]
     pub shadows: Shadows,
+    /// Bloom, exposure and view transform.
+    #[serde(default)]
+    pub post: Post,
     /// Material overrides by name (applied to every model).
     #[serde(default)]
     pub materials: BTreeMap<String, MatOverride>,
@@ -395,6 +398,9 @@ impl Shot {
                 }
             }
         }
+        if !["standard", "agx"].contains(&self.post.view.as_str()) || !["none", "punchy"].contains(&self.post.look.as_str()) {
+            return Err("post.view is standard or agx; post.look is none or punchy".into());
+        }
         if !(16..=8192).contains(&self.shadows.size) {
             return Err("shadows.size must be in 16..=8192".into());
         }
@@ -449,4 +455,55 @@ pub fn compose(a: &Xform, b: &Xform) -> Xform {
         }
     }
     Xform { rot, scale: a.scale * b.scale, t: a.point(b.t) }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Post {
+    /// `standard` (clip to sRGB) or `agx` (Blender's default filmic view).
+    #[serde(default = "view_standard")]
+    pub view: String,
+    /// `none` or `punchy` (AgX - Punchy).
+    #[serde(default = "look_none")]
+    pub look: String,
+    /// Stops of exposure.
+    #[serde(default)]
+    pub exposure: f32,
+    #[serde(default)]
+    pub bloom: Option<Bloom>,
+}
+
+impl Default for Post {
+    fn default() -> Self {
+        Post { view: view_standard(), look: look_none(), exposure: 0.0, bloom: None }
+    }
+}
+
+fn view_standard() -> String {
+    "standard".into()
+}
+fn look_none() -> String {
+    "none".into()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bloom {
+    #[serde(default = "bloom_strength")]
+    pub strength: f32,
+    /// Scene-linear brightness where glow starts.
+    #[serde(default = "one")]
+    pub threshold: f32,
+    /// Pyramid depth: more levels spread the glow wider.
+    #[serde(default = "bloom_levels")]
+    pub levels: usize,
+    #[serde(default = "white")]
+    pub tint: V3,
+}
+
+fn bloom_strength() -> f32 {
+    0.6
+}
+fn bloom_levels() -> usize {
+    6
 }

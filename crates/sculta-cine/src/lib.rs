@@ -7,6 +7,7 @@
 
 pub mod light;
 pub mod math;
+pub mod post;
 pub mod shot;
 pub mod sky;
 pub mod tex;
@@ -311,6 +312,7 @@ struct Target {
     hdr: Vec<V3>,
     rgb: Vec<u8>,
     shadow_bufs: Vec<Vec<f32>>,
+    bloom: Vec<Vec<V3>>,
 }
 
 impl Target {
@@ -325,6 +327,7 @@ impl Target {
             hdr: vec![[0.0; 3]; w * h],
             rgb: vec![0; w * h * 3],
             shadow_bufs: Vec::new(),
+            bloom: Vec::new(),
         }
     }
 }
@@ -546,9 +549,12 @@ impl<'a> Renderer<'a> {
 
     /// HDR to 8-bit sRGB.
     fn resolve(&self, t: &mut Target) {
+        let post = &self.shot.post;
+        post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom);
         for (o, c) in t.rgb.chunks_exact_mut(3).zip(&t.hdr) {
+            let d = post::to_display(*c, post);
             for k in 0..3 {
-                o[k] = (linear_to_srgb(c[k]) * 255.0 + 0.5) as u8;
+                o[k] = (linear_to_srgb(d[k]) * 255.0 + 0.5) as u8;
             }
         }
     }

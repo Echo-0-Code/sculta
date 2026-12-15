@@ -79,3 +79,13 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 | `models[].textures` | PBR maps for the model's materials: `dir/pattern` with `{mat}` and `{channel}` (default `mesh_{mat}_{channel}.png`, TextureCraft's export names). `baseColor` (sRGB), `roughness`, `metallic` and `normal` (tangent space, +Y up) are read; `ambientOcclusion` too with `"ao": true`. Sampled through the faces' UVs (`unwrap()`), with mip maps picked by distance. |
 | `materials.NAME` | Overrides `color`, `roughness`, `metallic` for every material of that name. |
 | `materials.NAME.procedural` | Two-tone fractal-noise `colors` and a noise `bump`, over the part's bounds scaled to 0..1 (`"space": "object"`, like Blender's Generated coordinates) or per metre (`"world"`). `displace` subdivides the part twice and pushes it out by noise up to that many metres, with smooth normals. |
+
+## Bloom and view transform (step 4)
+
+```json
+"post": {"view": "agx", "look": "punchy", "exposure": 0, "bloom": {"strength": 0.6, "threshold": 1.0}}
+```
+
+Shading runs in linear HDR. `bloom` adds glow around values above `threshold` from a blurred half-resolution
+pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's default view transform, optional
+`punchy` look); `exposure` is in stops. Emissive materials (`emissive_strength` above 1) bloom.
