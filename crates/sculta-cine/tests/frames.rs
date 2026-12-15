@@ -17,7 +17,8 @@ const SHOT: &str = r#"{
   "width": 64, "height": 48, "frames": [1, 10],
   "models": [],
   "groups": {"mover": {"loc": [[1, [0, 0, 0]], [10, [0, 0, 100]]]}},
-  "cameras": [{"start": 1, "lens": 50, "eye": [10, 0, 0], "target": [0, 0, 0]}]
+  "cameras": [{"start": 1, "lens": 50, "eye": [10, 0, 0], "target": [0, 0, 0]}],
+  "lights": [{"type": "sun", "dir": [-1, 0.2, -0.3], "energy": 3}]
 }"#;
 
 #[test]

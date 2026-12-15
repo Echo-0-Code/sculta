@@ -56,7 +56,7 @@ pub fn frame_lights(shot: &Shot, scene: &Scene, view: &View, xf: &[Xform], f: f3
 }
 
 /// Give the shadow buffers back for reuse next frame.
-pub fn recycle(lights: Vec<FrameLight>, bufs: &mut Vec<Vec<f32>>) {
+pub fn recycle(lights: Vec<FrameLight>, bufs: &mut [Vec<f32>]) {
     let mut i = 0;
     for l in lights {
         if let Some(s) = l.shadow {
@@ -68,7 +68,7 @@ pub fn recycle(lights: Vec<FrameLight>, bufs: &mut Vec<Vec<f32>>) {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
+#[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
 fn build_shadow(scene: &Scene, view: &View, xf: &[Xform], along: V3, tan: [f32; 2], size: usize, distance: f32, mut depth: Vec<f32>) -> ShadowMap {
     let helper = if along[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
     let right = norm(cross(helper, along));
