@@ -64,3 +64,18 @@ interpolate linearly and hold outside their range; any vector may be a constant 
 | `shadows` | Map resolution per sun, and how far from the camera shadows reach. |
 
 Surfaces use Lambert diffuse plus GGX specular from each material's colour, metallic and roughness.
+
+## Textures and procedural surfaces (step 3)
+
+```json
+"models": [{"glb": "ship.glb", "group": "ship",
+            "textures": {"dir": "tex", "skip": ["thruster", "navlight", "glass"]}}],
+"materials": {"rock": {"procedural": {"scale": 3, "detail_scale": 14, "bump": 0.8, "displace": 0.35,
+                                      "colors": [[0.05, 0.045, 0.04], [0.28, 0.23, 0.19]]}}}
+```
+
+| Field | Meaning |
+|---|---|
+| `models[].textures` | PBR maps for the model's materials: `dir/pattern` with `{mat}` and `{channel}` (default `mesh_{mat}_{channel}.png`, TextureCraft's export names). `baseColor` (sRGB), `roughness`, `metallic` and `normal` (tangent space, +Y up) are read; `ambientOcclusion` too with `"ao": true`. Sampled through the faces' UVs (`unwrap()`), with mip maps picked by distance. |
+| `materials.NAME` | Overrides `color`, `roughness`, `metallic` for every material of that name. |
+| `materials.NAME.procedural` | Two-tone fractal-noise `colors` and a noise `bump`, over the part's bounds scaled to 0..1 (`"space": "object"`, like Blender's Generated coordinates) or per metre (`"world"`). `displace` subdivides the part twice and pushes it out by noise up to that many metres, with smooth normals. |

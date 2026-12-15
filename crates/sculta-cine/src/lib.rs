@@ -9,6 +9,7 @@ pub mod light;
 pub mod math;
 pub mod shot;
 pub mod sky;
+pub mod tex;
 
 use math::{add, cross, dot, norm, scale, sub, Xform, V3};
 use sculta_core::mesh::PolyMesh;
@@ -27,6 +28,8 @@ pub struct Mat {
     pub roughness: f32,
     pub emissive: V3,
     pub double_sided: bool,
+    pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
+    pub procedural: Option<shot::Procedural>,
 }
 
 /// A part ready to draw: unwelded corners (3 per triangle) in model space.
@@ -36,6 +39,11 @@ pub struct Part {
     pub pos: Vec<V3>,
     pub nrm: Vec<V3>,
     pub uv: Vec<[f32; 2]>,
+    /// Per triangle: unit tangent along +U, with the bitangent's handedness in the sign of `tan_w`.
+    pub tan: Vec<V3>,
+    pub tan_w: Vec<f32>,
+    /// Per triangle: UV units per metre (for picking a mip level).
+    pub uv_density: Vec<f32>,
     /// Material index per triangle, into `Scene::mats`.
     pub tri_mat: Vec<u32>,
     pub center: V3,
@@ -87,6 +95,8 @@ impl Scene {
                 roughness: m.roughness,
                 emissive: m.emissive.map(|c| srgb_to_linear(c) * em),
                 double_sided: m.double_sided,
+                maps: None,
+                procedural: None,
             });
         }
         if mesh.materials.is_empty() {
@@ -98,6 +108,8 @@ impl Scene {
                 roughness: 0.6,
                 emissive: [0.0; 3],
                 double_sided: false,
+                maps: None,
+                procedural: None,
             });
         }
         let nmat = mesh.materials.len().max(1) as u32;
@@ -108,6 +120,9 @@ impl Scene {
             pos: Vec::new(),
             nrm: Vec::new(),
             uv: Vec::new(),
+            tan: Vec::new(),
+            tan_w: Vec::new(),
+            uv_density: Vec::new(),
             tri_mat: Vec::new(),
             center: [0.0; 3],
             radius: 0.0,
@@ -126,6 +141,11 @@ impl Scene {
                     part.uv.push(if has_uv { f.uvs[ci] } else { [0.0; 2] });
                 }
                 part.tri_mat.push(mat_base + (f.mat_id as u32).min(nmat - 1));
+                let k = part.pos.len() - 3;
+                let (t, w, d) = tri_tangent(&part.pos[k..k + 3], &part.uv[k..k + 3], fnrm);
+                part.tan.push(t);
+                part.tan_w.push(w);
+                part.uv_density.push(d);
             }
         }
         if part.pos.is_empty() {
@@ -150,6 +170,27 @@ impl Default for Scene {
     }
 }
 
+/// Tangent along +U, bitangent handedness and UV density of one triangle.
+fn tri_tangent(p: &[V3], uv: &[[f32; 2]], n: V3) -> (V3, f32, f32) {
+    let (e1, e2) = (sub(p[1], p[0]), sub(p[2], p[0]));
+    let (du1, dv1) = (uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]);
+    let (du2, dv2) = (uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]);
+    let det = du1 * dv2 - du2 * dv1;
+    let area = math::len(cross(e1, e2));
+    let density = if area > 1e-12 { (det.abs() / area).sqrt() } else { 0.0 };
+    if det.abs() < 1e-12 {
+        let helper = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        return (norm(cross(helper, n)), 1.0, density);
+    }
+    let r = 1.0 / det;
+    let t = scale(sub(scale(e1, dv2), scale(e2, dv1)), r);
+    let b = scale(sub(scale(e2, du1), scale(e1, du2)), r);
+    // Gram-Schmidt against the face normal.
+    let t = norm(sub(t, scale(n, dot(n, t))));
+    let w = if dot(cross(n, t), b) < 0.0 { -1.0 } else { 1.0 };
+    (t, w, density)
+}
+
 fn seg_dist(p: V3, a: V3, b: V3) -> f32 {
     let ab = sub(b, a);
     let t = (dot(sub(p, a), ab) / dot(ab, ab).max(1e-12)).clamp(0.0, 1.0);
@@ -168,8 +209,43 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         let path = root.join(&m.glb);
         let parts = sculta_core::import::read_glb_parts_file(&path, None)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let first_mat = scene.mats.len();
         for (name, mesh) in parts {
             scene.add_mesh(&name, m.group.clone(), &mesh);
+        }
+        if let Some(t) = &m.textures {
+            let dir = root.join(&t.dir);
+            let mut cache: std::collections::BTreeMap<String, Option<std::sync::Arc<tex::PbrMaps>>> = Default::default();
+            for mat in &mut scene.mats[first_mat..] {
+                if t.skip.contains(&mat.name) {
+                    continue;
+                }
+                if !cache.contains_key(&mat.name) {
+                    let maps = tex::PbrMaps::load(&dir, &t.pattern, &mat.name, t.ao)?.map(std::sync::Arc::new);
+                    cache.insert(mat.name.clone(), maps);
+                }
+                mat.maps = cache[&mat.name].clone();
+            }
+        }
+    }
+    for mat in &mut scene.mats {
+        if let Some(o) = shot.materials.get(&mat.name) {
+            if let Some(c) = o.color {
+                mat.base = c.map(srgb_to_linear);
+            }
+            if let Some(r) = o.roughness {
+                mat.roughness = r;
+            }
+            if let Some(v) = o.metallic {
+                mat.metallic = v;
+            }
+            mat.procedural = o.procedural.clone();
+        }
+    }
+    for part in &mut scene.parts {
+        let Some(pr) = part.tri_mat.first().and_then(|&m| scene.mats[m as usize].procedural.as_ref()) else { continue };
+        if pr.displace > 0.0 {
+            displace(part, pr);
         }
     }
     scene.parts.retain(|p| {
@@ -403,7 +479,46 @@ impl<'a> Renderer<'a> {
                     n = scale(n, -1.0);
                 }
                 let m = &self.scene.mats[part.tri_mat[ti] as usize];
-                let surf = light::Surface { base: m.base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
+                let mut surf = light::Surface { base: m.base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
+                if let Some(maps) = &m.maps {
+                    let uv0 = part.uv[k];
+                    let (u1, u2) = (part.uv[k + 1], part.uv[k + 2]);
+                    let uv = [
+                        uv0[0] * b0 + u1[0] * b1 + u2[0] * b2,
+                        uv0[1] * b0 + u1[1] * b1 + u2[1] * b2,
+                    ];
+                    let dist = math::len(sub(p, view.eye));
+                    let texels = part.uv_density[ti] * maps.width() as f32 * dist * inv_f / dot(n, v).max(0.25);
+                    let lod = texels.max(1e-6).log2();
+                    if let Some(t) = &maps.base {
+                        surf.base = t.sample(uv, lod);
+                    }
+                    if let Some(t) = &maps.roughness {
+                        surf.roughness = t.sample(uv, lod)[0];
+                    }
+                    if let Some(t) = &maps.metallic {
+                        surf.metallic = t.sample(uv, lod)[0];
+                    }
+                    if let Some(t) = &maps.ao {
+                        surf.ao = t.sample(uv, lod)[0];
+                    }
+                    if let Some(t) = &maps.normal {
+                        let c = t.sample(uv, lod);
+                        let tn = [2.0 * c[0] - 1.0, 2.0 * c[1] - 1.0, 2.0 * c[2] - 1.0];
+                        let tt = norm(xp.dir(part.tan[ti]));
+                        let tt = norm(sub(tt, scale(n, dot(n, tt))));
+                        let bt = scale(cross(n, tt), part.tan_w[ti]);
+                        n = norm(add(add(scale(tt, tn[0]), scale(bt, tn[1])), scale(n, tn[2].max(0.05))));
+                    }
+                }
+                if let Some(pr) = &m.procedural {
+                    let lp = lerp3(part.pos[k], part.pos[k + 1], part.pos[k + 2]);
+                    let (base, nn) = procedural(pr, lp, n, xp, part);
+                    if let Some(b) = base {
+                        surf.base = b;
+                    }
+                    n = nn;
+                }
                 add(light::shade(&surf, p, n, v, lights, sky.ambient), m.emissive)
             };
         }
@@ -513,6 +628,93 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
             t.bary[i] = [sb[1], sb[2]];
         }
     }
+}
+
+/// Split every triangle into four, `levels` times (corners stay unwelded).
+fn subdivide(part: &mut Part, levels: u32) {
+    for _ in 0..levels {
+        let n = part.tri_mat.len();
+        let (mut pos, mut nrm, mut uv) = (Vec::with_capacity(12 * n), Vec::with_capacity(12 * n), Vec::with_capacity(12 * n));
+        let mut per_tri = Vec::with_capacity(4 * n);
+        for t in 0..n {
+            let k = 3 * t;
+            let mid = |a: usize, b: usize| {
+                (math::lerp(part.pos[k + a], part.pos[k + b], 0.5), norm(add(part.nrm[k + a], part.nrm[k + b])),
+                 [0.5 * (part.uv[k + a][0] + part.uv[k + b][0]), 0.5 * (part.uv[k + a][1] + part.uv[k + b][1])])
+            };
+            let c = |a: usize| (part.pos[k + a], part.nrm[k + a], part.uv[k + a]);
+            let (m01, m12, m20) = (mid(0, 1), mid(1, 2), mid(2, 0));
+            for tri in [[c(0), m01, m20], [m01, c(1), m12], [m20, m12, c(2)], [m01, m12, m20]] {
+                for (p, nn, u) in tri {
+                    pos.push(p);
+                    nrm.push(nn);
+                    uv.push(u);
+                }
+                per_tri.push(t);
+            }
+        }
+        part.pos = pos;
+        part.nrm = nrm;
+        part.uv = uv;
+        part.tri_mat = per_tri.iter().map(|&t| part.tri_mat[t]).collect();
+        part.tan = per_tri.iter().map(|&t| part.tan[t]).collect();
+        part.tan_w = per_tri.iter().map(|&t| part.tan_w[t]).collect();
+        part.uv_density = per_tri.iter().map(|&t| part.uv_density[t] * 2.0).collect();
+    }
+}
+
+/// Subdivide, then push each corner out from the part centre by noise; corners
+/// that share a position move together, so the surface stays closed. Normals
+/// are rebuilt smooth across shared positions.
+fn displace(part: &mut Part, pr: &shot::Procedural) {
+    subdivide(part, 2);
+    for p in &mut part.pos {
+        // Blender's Clouds texture at noise size 0.6 m, values spread to about 0..1.
+        let q = scale(sub(*p, part.center), 1.0 / 0.6);
+        let d = ((sky::fbm(q, 3, 21) - 0.5) * 3.0 + 0.5).clamp(0.0, 1.0) * pr.displace;
+        let r = sub(*p, part.center);
+        *p = add(*p, scale(norm(r), d));
+    }
+    let key = |p: V3| p.map(|c| (c * 1e4).round() as i64);
+    let mut acc: std::collections::HashMap<[i64; 3], V3> = Default::default();
+    for c in part.pos.chunks_exact(3) {
+        let n = cross(sub(c[1], c[0]), sub(c[2], c[0]));
+        for &p in c {
+            let e = acc.entry(key(p)).or_insert([0.0; 3]);
+            *e = add(*e, n);
+        }
+    }
+    for (i, p) in part.pos.iter().enumerate() {
+        part.nrm[i] = norm(acc[&key(*p)]);
+    }
+}
+
+/// Two-tone noise colour and a bumped normal at model-space point `lp`.
+fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> (Option<V3>, V3) {
+    let oct = pr.octaves;
+    // Metres per noise-space unit.
+    let unit = if pr.space == "world" { 1.0 } else { (2.0 * part.radius).max(1e-3) };
+    let lp = if pr.space == "world" { lp } else { add(scale(sub(lp, part.center), 1.0 / unit), [0.5; 3]) };
+    let height = |q: V3| sky::fbm(scale(q, pr.scale), oct, 3) + 0.5 * sky::fbm(scale(q, pr.detail_scale), oct.min(4), 9);
+    let base = pr.colors.map(|[c0, c1]| {
+        let f = sky::fbm(scale(lp, pr.scale), oct, 3);
+        let t = ((f - 0.3) / 0.4).clamp(0.0, 1.0);
+        math::lerp(c0, c1, t)
+    });
+    if pr.bump <= 0.0 {
+        return (base, n);
+    }
+    let eps = 0.25 / pr.detail_scale.max(pr.scale);
+    let h0 = height(lp);
+    let g = [
+        (height(add(lp, [eps, 0.0, 0.0])) - h0) / eps,
+        (height(add(lp, [0.0, eps, 0.0])) - h0) / eps,
+        (height(add(lp, [0.0, 0.0, eps])) - h0) / eps,
+    ];
+    let g = scale(xp.dir(g), 1.0 / unit);
+    let tangential = sub(g, scale(n, dot(n, g)));
+    let k = pr.bump;
+    (base, norm(sub(n, scale(tangential, k))))
 }
 
 /// Per-run statistics.

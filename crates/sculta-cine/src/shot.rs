@@ -40,6 +40,9 @@ pub struct Shot {
     pub lights: Vec<Light>,
     #[serde(default)]
     pub shadows: Shadows,
+    /// Material overrides by name (applied to every model).
+    #[serde(default)]
+    pub materials: BTreeMap<String, MatOverride>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -183,6 +186,89 @@ pub struct Model {
     /// The group whose transform the model's parts follow.
     #[serde(default)]
     pub group: Option<String>,
+    /// PBR image maps for this model's materials.
+    #[serde(default)]
+    pub textures: Option<Textures>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Textures {
+    /// Directory of the maps, relative to `root`.
+    pub dir: String,
+    /// File name with `{mat}` and `{channel}` (`baseColor`, `roughness`, `metallic`, `normal`, `ambientOcclusion`).
+    #[serde(default = "tex_pattern")]
+    pub pattern: String,
+    /// Materials to leave untextured.
+    #[serde(default)]
+    pub skip: Vec<String>,
+    /// Multiply in the `ambientOcclusion` map too.
+    #[serde(default)]
+    pub ao: bool,
+}
+
+fn tex_pattern() -> String {
+    "mesh_{mat}_{channel}.png".into()
+}
+
+/// Procedural surface detail for a material: two-tone noise colour and bump.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Procedural {
+    /// Noise frequency per metre for colour and coarse bumps.
+    #[serde(default = "proc_scale")]
+    pub scale: f32,
+    /// Frequency of the fine bump layer.
+    #[serde(default = "proc_detail")]
+    pub detail_scale: f32,
+    /// Bump strength (0 = flat).
+    #[serde(default = "proc_bump")]
+    pub bump: f32,
+    /// Linear colours at low and high noise; omit to keep the material colour.
+    #[serde(default)]
+    pub colors: Option<[V3; 2]>,
+    #[serde(default = "proc_octaves")]
+    pub octaves: u32,
+    /// `object`: noise over the part's bounds scaled to 0..1 (Blender's Generated
+    /// coordinates), so `scale` counts features across the part. `world`: per metre.
+    #[serde(default = "proc_space")]
+    pub space: String,
+    /// Push vertices out from the part's centre by noise, up to this many metres
+    /// (applied once at load; a rough stand-in for Blender's Displace modifier).
+    #[serde(default)]
+    pub displace: f32,
+}
+
+fn proc_space() -> String {
+    "object".into()
+}
+
+fn proc_scale() -> f32 {
+    3.0
+}
+fn proc_detail() -> f32 {
+    14.0
+}
+fn proc_bump() -> f32 {
+    0.8
+}
+fn proc_octaves() -> u32 {
+    5
+}
+
+/// Per-material changes, by material name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatOverride {
+    #[serde(default)]
+    pub procedural: Option<Procedural>,
+    /// Display sRGB colour.
+    #[serde(default)]
+    pub color: Option<V3>,
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    #[serde(default)]
+    pub metallic: Option<f32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
