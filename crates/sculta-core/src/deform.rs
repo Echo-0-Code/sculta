@@ -1234,3 +1234,78 @@ pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Resul
     out.ensure_outward_winding();
     Ok(out)
 }
+
+/// Integer hash used by [`fbm3`].
+fn noise_hash(x: i64, y: i64, z: i64, seed: u32) -> f64 {
+    let mut h = (x as u64).wrapping_mul(0x9E37_79B1_85EB_CA87)
+        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (z as u64).wrapping_mul(0x1656_67B1_9E37_79F9)
+        ^ (seed as u64).wrapping_mul(0x27D4_EB2F_1656_67C5);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0x7FB5_D329_728E_A185);
+    h ^= h >> 27;
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Smooth value noise in `0..1`.
+fn value_noise3(p: Vec3, seed: u32) -> f64 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor());
+    let (ix, iy, iz) = (fx as i64, fy as i64, fz as i64);
+    let s = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let (tx, ty, tz) = (s(p.x - fx), s(p.y - fy), s(p.z - fz));
+    let mut acc = 0.0;
+    for c in 0..8i64 {
+        let (dx, dy, dz) = (c & 1, (c >> 1) & 1, (c >> 2) & 1);
+        let w = (if dx == 1 { tx } else { 1.0 - tx })
+            * (if dy == 1 { ty } else { 1.0 - ty })
+            * (if dz == 1 { tz } else { 1.0 - tz });
+        acc += w * noise_hash(ix + dx, iy + dy, iz + dz, seed);
+    }
+    acc
+}
+
+/// Fractal value noise centred on zero, roughly in `-1..1`.
+pub fn fbm3(p: Vec3, octaves: u32, seed: u32) -> f64 {
+    let (mut sum, mut amp, mut total, mut q) = (0.0, 1.0, 0.0, p);
+    for o in 0..octaves.clamp(1, 12) {
+        sum += amp * (value_noise3(q, seed.wrapping_add(o * 7919)) - 0.5);
+        total += amp;
+        amp *= 0.5;
+        q = q * 2.03;
+    }
+    2.0 * sum / total
+}
+
+/// Push every vertex along its area-weighted normal by fractal noise:
+/// `amount * fbm(p * scale)`, so offsets reach about `+-amount` metres.
+/// Vertices are shared, so a closed mesh stays closed. Subdivide first
+/// (`subsurf`, a finer `icosphere`) for detail finer than the mesh.
+pub fn deform_noise(mesh: &PolyMesh, amount: f64, scale: f64, octaves: u32, seed: u32, op_id: u32) -> Result<PolyMesh, String> {
+    if mesh.faces.is_empty() {
+        return Err("noise: empty mesh".into());
+    }
+    if !amount.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return Err("noise: amount must be finite and scale positive".into());
+    }
+    let mut normals = vec![Vec3::ZERO; mesh.verts.len()];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        // Newell normal, scaled by face area.
+        let n = mesh.face_normal(fi) * mesh.face_area(fi);
+        for &v in &f.verts {
+            normals[v] += n;
+        }
+    }
+    let mut out = mesh.clone();
+    for (v, n) in out.verts.iter_mut().zip(&normals) {
+        if n.len_sq() <= 1e-30 {
+            continue;
+        }
+        let d = amount * fbm3(*v * scale, octaves, seed);
+        *v += n.normalized() * d;
+    }
+    for f in &mut out.faces {
+        f.op_id = op_id;
+    }
+    out.ensure_outward_winding();
+    Ok(out)
+}
