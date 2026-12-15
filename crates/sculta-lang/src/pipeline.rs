@@ -1062,7 +1062,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "pivot" => &["mode", "at"],
         "solidify" => &["t", "thickness", "offset", "open_top"],
         "deform" => &[
-            "mode", "axis", "path", "corners", "angle", "factor", "subdivs",
+            "mode", "axis", "path", "corners", "angle", "factor", "subdivs", "amount", "scale", "octaves", "seed",
         ],
         "unwrap" | "uv" => &["angle", "margin", "seams", "islands"],
         "uv_project" => &["rect", "faces", "project", "axis", "rotate", "flip", "fit"],
@@ -4444,7 +4444,7 @@ impl<'a> Parser<'a> {
                     .get("mode")
                     .or_else(|| pos.first())
                     .ok_or(format!(
-                        "{ctx}: missing deform mode (bend|twist|taper|curve|lattice)"
+                        "{ctx}: missing deform mode (bend|twist|taper|curve|lattice|noise)"
                     ))?
                     .as_str(&ctx)?;
                 // The parameter each positional argument fills, as the arms below read them: the 3rd is
@@ -4453,6 +4453,7 @@ impl<'a> Parser<'a> {
                 let slots: Option<&[&str]> = match mode.to_lowercase().as_str() {
                     "curve" => Some(&["mode", "path", "axis"]),
                     "lattice" => Some(&["mode", "corners"]),
+                    "noise" => Some(&["mode", "amount", "scale"]),
                     "bend" | "twist" => Some(&["mode", "axis", "angle"]),
                     "taper" => Some(&["mode", "axis", "factor"]),
                     _ => None,
@@ -4469,6 +4470,17 @@ impl<'a> Parser<'a> {
                             .as_vec3_list(&ctx)?;
                         let axis = axis_letter(kw.get("axis").or_else(|| pos.get(2)), &ctx)?;
                         sculta_core::deform::deform_curve(&mesh, &path, axis, op_id)
+                            .map_err(|e| format!("{ctx}: {e}"))
+                    }
+                    "noise" => {
+                        let num = |key: &str, i: usize, default: f64| -> Result<f64, String> {
+                            kw.get(key).or_else(|| pos.get(i)).map(|v| v.as_num(&ctx)).transpose().map(|v| v.unwrap_or(default))
+                        };
+                        let amount = num("amount", 1, 0.2)?;
+                        let scale = num("scale", 2, 1.0)?;
+                        let octaves = whole_count(num("octaves", usize::MAX, 4.0)?, &ctx)? as u32;
+                        let seed = whole_count(num("seed", usize::MAX, 0.0)?, &ctx)? as u32;
+                        sculta_core::deform::deform_noise(&mesh, amount, scale, octaves, seed, op_id)
                             .map_err(|e| format!("{ctx}: {e}"))
                     }
                     "lattice" => {
