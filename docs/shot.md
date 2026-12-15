@@ -43,3 +43,24 @@ interpolate linearly and hold outside their range; any vector may be a constant 
 | `cameras[]` | A cut holds from `start` until the next cut. `lens` is mm on a 36 mm sensor fitted to the longer image side (Blender's Auto fit); `fov_y` (degrees) is the alternative. `target` or `target_group`; `parent` puts `eye` and `target` in a group's space; `up` defaults to `+Z`; `clip` to `[0.1, 2000]`. |
 | `cull[]` | Drops parts whose name starts with `prefix` and whose bounds centre is within `radius` of a segment, to keep lines of sight clear. |
 | `background` | Display sRGB colour behind everything. |
+
+## Lights and world (step 2)
+
+```json
+"world": {"color": [0, 0, 0],
+          "nebula": [{"scale": 1.4, "octaves": 8, "color": [0.02, 0.11, 0.14], "ramp": [0.42, 0.75]}],
+          "stars": {"count": 60000, "brightness": 3.0, "seed": 7}},
+"lights": [{"type": "sun", "rot": [50, 10, 140], "color": [1.0, 0.82, 0.62], "energy": 9}],
+"shadows": {"size": 2048, "distance": 120}
+```
+
+| Field | Meaning |
+|---|---|
+| `world.color` / `world.image` | sRGB colour, or an equirectangular PNG (Z up), times `strength`. Baked once into a cube map. |
+| `world.nebula[]` | Fractal-noise clouds added over it: linear `color` faded in across `ramp`. |
+| `world.stars` | `count` point stars, splatted sub-pixel each frame so they do not flicker. |
+| `world.ambient` | Linear ambient light; defaults to the world's average colour. |
+| `lights[]` | `sun` (`rot` as Blender XYZ Euler degrees shining down local -Z, or `dir`; `energy` is irradiance like Blender's Strength) or `point` (`pos`, optional `group`; `energy` in W). Suns cast PCF shadow-mapped shadows unless `"shadow": false`. |
+| `shadows` | Map resolution per sun, and how far from the camera shadows reach. |
+
+Surfaces use Lambert diffuse plus GGX specular from each material's colour, metallic and roughness.
