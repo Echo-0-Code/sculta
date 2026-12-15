@@ -1,0 +1,561 @@
+//! Render animated shots from Sculta models: load once, then render every frame
+//! of a camera track (with keyed part transforms) in one process.
+//!
+//! The renderer is a CPU visibility-buffer rasteriser: each frame first records,
+//! per pixel, the nearest triangle and its barycentrics, then shades each pixel
+//! once. Frames render in parallel on all cores.
+
+pub mod math;
+pub mod shot;
+
+use math::{add, cross, dot, norm, scale, sub, Xform, V3};
+use sculta_core::mesh::PolyMesh;
+use shot::Shot;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+/// One shaded material, in linear RGB.
+#[derive(Clone, Debug)]
+pub struct Mat {
+    pub name: String,
+    pub base: V3,
+    pub alpha: f32,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: V3,
+    pub double_sided: bool,
+}
+
+/// A part ready to draw: unwelded corners (3 per triangle) in model space.
+pub struct Part {
+    pub name: String,
+    pub group: Option<String>,
+    pub pos: Vec<V3>,
+    pub nrm: Vec<V3>,
+    pub uv: Vec<[f32; 2]>,
+    /// Material index per triangle, into `Scene::mats`.
+    pub tri_mat: Vec<u32>,
+    pub center: V3,
+    pub radius: f32,
+}
+
+pub struct Scene {
+    pub parts: Vec<Part>,
+    pub mats: Vec<Mat>,
+}
+
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn to_v3(p: sculta_core::math::Vec3) -> V3 {
+    [p.x as f32, p.y as f32, p.z as f32]
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Scene { parts: Vec::new(), mats: Vec::new() }
+    }
+
+    /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
+    pub fn add_mesh(&mut self, name: &str, group: Option<String>, mesh: &PolyMesh) {
+        let mat_base = self.mats.len() as u32;
+        for m in &mesh.materials {
+            let em = m.emissive_strength.max(0.0);
+            self.mats.push(Mat {
+                name: m.name.clone(),
+                base: [m.color[0], m.color[1], m.color[2]].map(srgb_to_linear),
+                alpha: m.color[3].clamp(0.0, 1.0),
+                metallic: m.metallic,
+                roughness: m.roughness,
+                emissive: m.emissive.map(|c| srgb_to_linear(c) * em),
+                double_sided: m.double_sided,
+            });
+        }
+        if mesh.materials.is_empty() {
+            self.mats.push(Mat {
+                name: "default".into(),
+                base: [0.6, 0.62, 0.66],
+                alpha: 1.0,
+                metallic: 0.0,
+                roughness: 0.6,
+                emissive: [0.0; 3],
+                double_sided: false,
+            });
+        }
+        let nmat = mesh.materials.len().max(1) as u32;
+        let corner = mesh.smooth_angle_deg.map(|_| mesh.compute_corner_normals_flat());
+        let mut part = Part {
+            name: name.to_string(),
+            group,
+            pos: Vec::new(),
+            nrm: Vec::new(),
+            uv: Vec::new(),
+            tri_mat: Vec::new(),
+            center: [0.0; 3],
+            radius: 0.0,
+        };
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let fnrm = to_v3(mesh.face_normal(fi));
+            if dot(fnrm, fnrm) < 1e-20 {
+                continue;
+            }
+            let has_uv = f.uvs.len() == f.verts.len();
+            for c in mesh.triangulate_face_corners(fi) {
+                for &ci in &c {
+                    part.pos.push(to_v3(mesh.verts[f.verts[ci]]));
+                    let n = corner.as_ref().map_or(fnrm, |(all, off)| to_v3(all[off[fi] + ci]));
+                    part.nrm.push(n);
+                    part.uv.push(if has_uv { f.uvs[ci] } else { [0.0; 2] });
+                }
+                part.tri_mat.push(mat_base + (f.mat_id as u32).min(nmat - 1));
+            }
+        }
+        if part.pos.is_empty() {
+            return;
+        }
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &part.pos {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        part.center = scale(add(lo, hi), 0.5);
+        part.radius = math::len(sub(hi, part.center));
+        self.parts.push(part);
+    }
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn seg_dist(p: V3, a: V3, b: V3) -> f32 {
+    let ab = sub(b, a);
+    let t = (dot(sub(p, a), ab) / dot(ab, ab).max(1e-12)).clamp(0.0, 1.0);
+    math::len(sub(p, add(a, scale(ab, t))))
+}
+
+/// Load every model the shot names (relative to `root`) and apply its cull rules.
+pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
+    let mut scene = Scene::new();
+    for m in &shot.models {
+        let path = root.join(&m.glb);
+        let parts = sculta_core::import::read_glb_parts_file(&path, None)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        for (name, mesh) in parts {
+            scene.add_mesh(&name, m.group.clone(), &mesh);
+        }
+    }
+    scene.parts.retain(|p| {
+        !shot.cull.iter().any(|c| {
+            p.name.starts_with(&c.prefix) && c.segments.iter().any(|s| seg_dist(p.center, s[0], s[1]) < c.radius)
+        })
+    });
+    Ok(scene)
+}
+
+/// A camera resolved for one frame.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub eye: V3,
+    pub right: V3,
+    pub up: V3,
+    pub fwd: V3,
+    /// Focal length in pixels.
+    pub focal: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+pub fn view_at(shot: &Shot, f: i32) -> View {
+    let cam = shot.camera_at(f);
+    let ff = f as f32;
+    let parent = cam.parent.as_ref().map(|g| shot.group_xform(g, ff));
+    let place = |p: V3| parent.as_ref().map_or(p, |x| x.point(p));
+    let eye = place(cam.eye.at(ff));
+    let target = match (&cam.target, &cam.target_group) {
+        (Some(t), _) => place(t.at(ff)),
+        (None, Some(g)) => shot.group_xform(g, ff).t,
+        (None, None) => add(eye, [1.0, 0.0, 0.0]),
+    };
+    let fwd = norm(sub(target, eye));
+    let mut right = cross(fwd, cam.up);
+    if dot(right, right) < 1e-12 {
+        right = cross(fwd, [0.0, 1.0, 0.0]);
+    }
+    let right = norm(right);
+    let up = cross(right, fwd);
+    let (w, h) = (shot.width as f32, shot.height as f32);
+    let focal = match (cam.lens, cam.fov_y) {
+        (Some(lens), _) => lens / 36.0 * w.max(h),
+        (None, Some(a)) => 0.5 * h / (a.to_radians() * 0.5).tan(),
+        _ => h,
+    };
+    View { eye, right, up, fwd, focal, near: cam.clip[0], far: cam.clip[1] }
+}
+
+/// Per-thread frame buffers.
+struct Target {
+    w: usize,
+    h: usize,
+    /// Reciprocal view depth; 0 is empty.
+    inv_z: Vec<f32>,
+    /// Global triangle index + 1; 0 is background.
+    id: Vec<u32>,
+    bary: Vec<[f32; 2]>,
+    /// Scratch: view-space corners of the part being drawn.
+    vs: Vec<V3>,
+    rgb: Vec<u8>,
+}
+
+impl Target {
+    fn new(w: usize, h: usize) -> Self {
+        Target {
+            w,
+            h,
+            inv_z: vec![0.0; w * h],
+            id: vec![0; w * h],
+            bary: vec![[0.0; 2]; w * h],
+            vs: Vec::new(),
+            rgb: vec![0; w * h * 3],
+        }
+    }
+}
+
+/// A clip-space corner: view position plus barycentrics in the source triangle.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct Cv {
+    p: V3,
+    b: V3,
+}
+
+/// Everything a frame needs that does not change between frames.
+pub struct Renderer<'a> {
+    pub shot: &'a Shot,
+    pub scene: &'a Scene,
+    /// First global triangle index of each part.
+    tri_base: Vec<u32>,
+    bg: V3,
+}
+
+impl<'a> Renderer<'a> {
+    pub fn new(shot: &'a Shot, scene: &'a Scene) -> Self {
+        let mut tri_base = Vec::with_capacity(scene.parts.len());
+        let mut n = 0u32;
+        for p in &scene.parts {
+            tri_base.push(n);
+            n += p.tri_mat.len() as u32;
+        }
+        Renderer { shot, scene, tri_base, bg: shot.background.map(srgb_to_linear) }
+    }
+
+    fn part_xforms(&self, f: f32) -> Vec<Xform> {
+        let mut cache: std::collections::BTreeMap<&str, Xform> = Default::default();
+        self.scene
+            .parts
+            .iter()
+            .map(|p| match &p.group {
+                None => Xform::IDENTITY,
+                Some(g) => *cache.entry(g.as_str()).or_insert_with(|| self.shot.group_xform(g, f)),
+            })
+            .collect()
+    }
+
+    /// Render frame `f` into `t.rgb` (8-bit sRGB).
+    fn render_into(&self, f: i32, t: &mut Target) {
+        let view = view_at(self.shot, f);
+        let xf = self.part_xforms(f as f32);
+        t.inv_z.fill(0.0);
+        t.id.fill(0);
+        let (w, h) = (t.w as f32, t.h as f32);
+        let (cx, cy) = (0.5 * w, 0.5 * h);
+        let tan_x = cx / view.focal;
+        let tan_y = cy / view.focal;
+        for (pi, part) in self.scene.parts.iter().enumerate() {
+            let x = &xf[pi];
+            // Bounding-sphere frustum test.
+            let c = sub(x.point(part.center), view.eye);
+            let r = part.radius * x.scale;
+            let (vx, vy, vz) = (dot(c, view.right), dot(c, view.up), dot(c, view.fwd));
+            if vz + r < view.near || vz - r > view.far {
+                continue;
+            }
+            let sx = (1.0 + tan_x * tan_x).sqrt();
+            let sy = (1.0 + tan_y * tan_y).sqrt();
+            if vx.abs() - tan_x * vz > r * sx || vy.abs() - tan_y * vz > r * sy {
+                continue;
+            }
+            let mut vs = std::mem::take(&mut t.vs);
+            vs.clear();
+            vs.extend(part.pos.iter().map(|&p| {
+                let d = sub(x.point(p), view.eye);
+                [dot(d, view.right), dot(d, view.up), dot(d, view.fwd)]
+            }));
+            let base = self.tri_base[pi];
+            for ti in 0..part.tri_mat.len() {
+                let ds = self.scene.mats[part.tri_mat[ti] as usize].double_sided;
+                let tri = [vs[3 * ti], vs[3 * ti + 1], vs[3 * ti + 2]];
+                if tri.iter().all(|p| p[2] < view.near) || tri.iter().all(|p| p[2] > view.far) {
+                    continue;
+                }
+                let id = base + ti as u32 + 1;
+                let cv = [
+                    Cv { p: tri[0], b: [1.0, 0.0, 0.0] },
+                    Cv { p: tri[1], b: [0.0, 1.0, 0.0] },
+                    Cv { p: tri[2], b: [0.0, 0.0, 1.0] },
+                ];
+                let mut poly: smallpoly::Poly = smallpoly::Poly::new();
+                if tri.iter().all(|p| p[2] >= view.near) {
+                    poly.extend(cv);
+                } else {
+                    // Sutherland-Hodgman against the near plane.
+                    for i in 0..3 {
+                        let (a, b) = (cv[i], cv[(i + 1) % 3]);
+                        let (ina, inb) = (a.p[2] >= view.near, b.p[2] >= view.near);
+                        if ina {
+                            poly.push(a);
+                        }
+                        if ina != inb {
+                            let s = (view.near - a.p[2]) / (b.p[2] - a.p[2]);
+                            poly.push(Cv { p: math::lerp(a.p, b.p, s), b: math::lerp(a.b, b.b, s) });
+                        }
+                    }
+                }
+                let proj = |c: &Cv| {
+                    let iz = 1.0 / c.p[2];
+                    [cx + c.p[0] * view.focal * iz, cy - c.p[1] * view.focal * iz, iz]
+                };
+                let p0 = proj(&poly[0]);
+                for k in 1..poly.len().saturating_sub(1) {
+                    let (p1, p2) = (proj(&poly[k]), proj(&poly[k + 1]));
+                    raster(t, [p0, p1, p2], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds);
+                }
+            }
+            t.vs = vs;
+        }
+        self.shade(&view, &xf, t);
+    }
+
+    fn locate(&self, id: u32) -> (usize, usize) {
+        let g = id - 1;
+        let pi = self.tri_base.partition_point(|&b| b <= g) - 1;
+        (pi, (g - self.tri_base[pi]) as usize)
+    }
+
+    fn shade(&self, view: &View, xf: &[Xform], t: &mut Target) {
+        let key = norm([0.45, -0.35, 0.8]);
+        let fill = norm([-0.6, 0.5, 0.2]);
+        for i in 0..t.w * t.h {
+            let id = t.id[i];
+            let col = if id == 0 {
+                self.bg
+            } else {
+                let (pi, ti) = self.locate(id);
+                let part = &self.scene.parts[pi];
+                let [b1, b2] = t.bary[i];
+                let b0 = 1.0 - b1 - b2;
+                let n0 = part.nrm[3 * ti];
+                let n = add(add(scale(n0, b0), scale(part.nrm[3 * ti + 1], b1)), scale(part.nrm[3 * ti + 2], b2));
+                let mut n = norm(xf[pi].dir(n));
+                let p = xf[pi].point(part.pos[3 * ti]);
+                if dot(n, sub(p, view.eye)) > 0.0 {
+                    n = scale(n, -1.0);
+                }
+                let m = &self.scene.mats[part.tri_mat[ti] as usize];
+                let lum = 0.18 + 0.75 * dot(n, key).max(0.0) + 0.25 * dot(n, fill).max(0.0);
+                add(scale(m.base, lum), m.emissive)
+            };
+            let o = &mut t.rgb[3 * i..3 * i + 3];
+            for k in 0..3 {
+                o[k] = (linear_to_srgb(col[k]) * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+}
+
+pub(crate) mod smallpoly {
+    /// Up to 4 corners: a triangle clipped by one plane.
+    pub struct Poly {
+        v: [super::Cv; 4],
+        n: usize,
+    }
+    impl Poly {
+        pub fn new() -> Self {
+            let z = super::Cv { p: [0.0; 3], b: [0.0; 3] };
+            Poly { v: [z; 4], n: 0 }
+        }
+        pub fn push(&mut self, c: super::Cv) {
+            if self.n < 4 {
+                self.v[self.n] = c;
+                self.n += 1;
+            }
+        }
+        pub fn extend(&mut self, cs: [super::Cv; 3]) {
+            for c in cs {
+                self.push(c);
+            }
+        }
+        pub fn len(&self) -> usize {
+            self.n
+        }
+    }
+    impl std::ops::Index<usize> for Poly {
+        type Output = super::Cv;
+        fn index(&self, i: usize) -> &super::Cv {
+            &self.v[i]
+        }
+    }
+}
+
+/// Rasterise one screen triangle (`[x, y, 1/z]`) into the visibility buffer.
+fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: bool) {
+    let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+    // Outward counter-clockwise faces turn clockwise once y points down.
+    if area.abs() < 1e-12 || (area > 0.0 && !double_sided) {
+        return;
+    }
+    let inv_area = 1.0 / area;
+    let x0 = p.iter().map(|v| v[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+    let x1 = (p.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil() as isize).min(t.w as isize - 1);
+    let y0 = p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+    let y1 = (p.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil() as isize).min(t.h as isize - 1);
+    if x1 < x0 as isize || y1 < y0 as isize {
+        return;
+    }
+    let edge = |a: [f32; 3], c: [f32; 3], x: f32, y: f32| (c[0] - a[0]) * (y - a[1]) - (c[1] - a[1]) * (x - a[0]);
+    for y in y0..=y1 as usize {
+        let py = y as f32 + 0.5;
+        let row = y * t.w;
+        for x in x0..=x1 as usize {
+            let px = x as f32 + 0.5;
+            let w0 = edge(p[1], p[2], px, py) * inv_area;
+            let w1 = edge(p[2], p[0], px, py) * inv_area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let iz = w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2];
+            let i = row + x;
+            if iz <= t.inv_z[i] {
+                continue;
+            }
+            t.inv_z[i] = iz;
+            t.id[i] = id;
+            // Perspective-correct weights of the screen corners, then of the source triangle.
+            let (q0, q1, q2) = (w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz);
+            let sb = add(add(scale(b[0], q0), scale(b[1], q1)), scale(b[2], q2));
+            t.bary[i] = [sb[1], sb[2]];
+        }
+    }
+}
+
+/// Per-run statistics.
+#[derive(Debug, Clone)]
+pub struct Stats {
+    pub frames: usize,
+    pub load_s: f64,
+    pub render_s: f64,
+    pub threads: usize,
+}
+
+/// Expand `f_%04d.png`-style patterns (also `####`).
+pub fn frame_path(pattern: &str, f: i32) -> PathBuf {
+    if let Some(i) = pattern.find('%') {
+        let rest = &pattern[i + 1..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if rest[digits.len()..].starts_with('d') {
+            let width = digits.trim_start_matches('0').parse::<usize>().unwrap_or(0);
+            let tail = &rest[digits.len() + 1..];
+            return PathBuf::from(format!("{}{:0width$}{}", &pattern[..i], f, tail, width = width));
+        }
+    }
+    if let Some(i) = pattern.find('#') {
+        let n = pattern[i..].chars().take_while(|&c| c == '#').count();
+        return PathBuf::from(format!("{}{:0n$}{}", &pattern[..i], f, &pattern[i + n..], n = n));
+    }
+    PathBuf::from(pattern)
+}
+
+pub fn encode_png(w: usize, h: usize, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut wr = enc.write_header().map_err(|e| e.to_string())?;
+        wr.write_image_data(rgb).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// Render `frames` (a subset of the shot's range is fine) to `pattern`, on `threads` workers.
+pub fn render_frames(
+    shot: &Shot,
+    scene: &Scene,
+    frames: &[i32],
+    pattern: &str,
+    threads: usize,
+) -> Result<f64, String> {
+    let r = Renderer::new(shot, scene);
+    let next = AtomicUsize::new(0);
+    let start = Instant::now();
+    let threads = threads.clamp(1, frames.len().max(1));
+    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| -> Result<(), String> {
+                    let mut t = Target::new(shot.width, shot.height);
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&f) = frames.get(k) else { return Ok(()) };
+                        r.render_into(f, &mut t);
+                        let png = encode_png(t.w, t.h, &t.rgb)?;
+                        let path = frame_path(pattern, f);
+                        std::fs::write(&path, png).map_err(|e| format!("write {}: {e}", path.display()))?;
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("render thread panicked".into()))).collect()
+    });
+    results.into_iter().collect::<Result<Vec<()>, String>>()?;
+    Ok(start.elapsed().as_secs_f64())
+}
+
+/// Render one frame to RGB bytes (for tests and embedding).
+pub fn render_rgb(shot: &Shot, scene: &Scene, f: i32) -> Vec<u8> {
+    let r = Renderer::new(shot, scene);
+    let mut t = Target::new(shot.width, shot.height);
+    r.render_into(f, &mut t);
+    t.rgb
+}
+
+/// Parse a shot file; returns it with the directory its paths are relative to.
+pub fn read_shot(path: &Path) -> Result<(Shot, PathBuf), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let shot: Shot = serde_json::from_str(&text).map_err(|e| format!("shot {}: {e}", path.display()))?;
+    shot.validate()?;
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let root = shot.root.as_ref().map_or(dir.clone(), |r| dir.join(r));
+    Ok((shot, root))
+}

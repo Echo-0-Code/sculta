@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 sculta-core = { path = "../sculta-core" }
 sculta-lang = { path = "../sculta-lang" }
+sculta-cine = { path = "../sculta-cine" }
 serde_json = "1.0"
 
 [lints]

@@ -183,9 +183,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sculta-cine"
+version = "0.4.6"
+dependencies = [
+ "png",
+ "sculta-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sculta-cli"
 version = "0.4.6"
 dependencies = [
+ "sculta-cine",
  "sculta-core",
  "sculta-lang",
  "serde_json",

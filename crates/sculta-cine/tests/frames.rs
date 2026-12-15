@@ -1,0 +1,54 @@
+use sculta_cine::{frame_path, render_rgb, shot::Shot, Scene};
+
+fn shot(json: &str) -> Shot {
+    let s: Shot = serde_json::from_str(json).expect("shot parses");
+    s.validate().expect("shot is valid");
+    s
+}
+
+fn cube_scene() -> Scene {
+    let mut scene = Scene::new();
+    let mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+    scene.add_mesh("cube", Some("mover".into()), &mesh);
+    scene
+}
+
+const SHOT: &str = r#"{
+  "width": 64, "height": 48, "frames": [1, 10],
+  "models": [],
+  "groups": {"mover": {"loc": [[1, [0, 0, 0]], [10, [0, 0, 100]]]}},
+  "cameras": [{"start": 1, "lens": 50, "eye": [10, 0, 0], "target": [0, 0, 0]}]
+}"#;
+
+#[test]
+fn keyed_group_moves_part_out_of_view() {
+    let s = shot(SHOT);
+    let scene = cube_scene();
+    let centre = |rgb: &[u8]| {
+        let i = 3 * (24 * 64 + 32);
+        [rgb[i], rgb[i + 1], rgb[i + 2]]
+    };
+    let first = render_rgb(&s, &scene, 1);
+    let last = render_rgb(&s, &scene, 10);
+    assert_ne!(centre(&first), [0, 0, 0], "cube covers the centre at frame 1");
+    assert_eq!(centre(&last), [0, 0, 0], "cube has flown out of view by frame 10");
+}
+
+#[test]
+fn camera_cuts_switch_at_their_start_frame() {
+    let s = shot(&SHOT.replace(
+        r#"[{"start": 1,"#,
+        r#"[{"start": 5, "lens": 50, "eye": [-10, 0, 0], "target": [-20, 0, 0]}, {"start": 1,"#,
+    ));
+    assert_eq!(s.camera_at(4).start, 1);
+    assert_eq!(s.camera_at(5).start, 5);
+    let scene = Scene::new();
+    assert_eq!(render_rgb(&s, &scene, 5).len(), 64 * 48 * 3);
+}
+
+#[test]
+fn frame_patterns_expand() {
+    assert_eq!(frame_path("f_%04d.png", 7).to_string_lossy(), "f_0007.png");
+    assert_eq!(frame_path("f_####.png", 12).to_string_lossy(), "f_0012.png");
+    assert_eq!(frame_path("still.png", 3).to_string_lossy(), "still.png");
+}
