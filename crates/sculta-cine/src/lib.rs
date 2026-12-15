@@ -5,8 +5,10 @@
 //! per pixel, the nearest triangle and its barycentrics, then shades each pixel
 //! once. Frames render in parallel on all cores.
 
+pub mod light;
 pub mod math;
 pub mod shot;
+pub mod sky;
 
 use math::{add, cross, dot, norm, scale, sub, Xform, V3};
 use sculta_core::mesh::PolyMesh;
@@ -43,6 +45,7 @@ pub struct Part {
 pub struct Scene {
     pub parts: Vec<Part>,
     pub mats: Vec<Mat>,
+    pub sky: sky::Sky,
 }
 
 pub fn srgb_to_linear(c: f32) -> f32 {
@@ -68,7 +71,7 @@ fn to_v3(p: sculta_core::math::Vec3) -> V3 {
 
 impl Scene {
     pub fn new() -> Self {
-        Scene { parts: Vec::new(), mats: Vec::new() }
+        Scene { parts: Vec::new(), mats: Vec::new(), sky: sky::Sky::flat([0.0; 3]) }
     }
 
     /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
@@ -156,6 +159,11 @@ fn seg_dist(p: V3, a: V3, b: V3) -> f32 {
 /// Load every model the shot names (relative to `root`) and apply its cull rules.
 pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     let mut scene = Scene::new();
+    let bg = shot.background.map(srgb_to_linear);
+    scene.sky = match &shot.world {
+        Some(w) => sky::Sky::build(w, bg, root)?,
+        None => sky::Sky::flat(bg),
+    };
     for m in &shot.models {
         let path = root.join(&m.glb);
         let parts = sculta_core::import::read_glb_parts_file(&path, None)
@@ -223,7 +231,10 @@ struct Target {
     bary: Vec<[f32; 2]>,
     /// Scratch: view-space corners of the part being drawn.
     vs: Vec<V3>,
+    /// Linear HDR colour.
+    hdr: Vec<V3>,
     rgb: Vec<u8>,
+    shadow_bufs: Vec<Vec<f32>>,
 }
 
 impl Target {
@@ -235,7 +246,9 @@ impl Target {
             id: vec![0; w * h],
             bary: vec![[0.0; 2]; w * h],
             vs: Vec::new(),
+            hdr: vec![[0.0; 3]; w * h],
             rgb: vec![0; w * h * 3],
+            shadow_bufs: Vec::new(),
         }
     }
 }
@@ -254,7 +267,6 @@ pub struct Renderer<'a> {
     pub scene: &'a Scene,
     /// First global triangle index of each part.
     tri_base: Vec<u32>,
-    bg: V3,
 }
 
 impl<'a> Renderer<'a> {
@@ -265,7 +277,7 @@ impl<'a> Renderer<'a> {
             tri_base.push(n);
             n += p.tri_mat.len() as u32;
         }
-        Renderer { shot, scene, tri_base, bg: shot.background.map(srgb_to_linear) }
+        Renderer { shot, scene, tri_base }
     }
 
     fn part_xforms(&self, f: f32) -> Vec<Xform> {
@@ -352,7 +364,12 @@ impl<'a> Renderer<'a> {
             }
             t.vs = vs;
         }
-        self.shade(&view, &xf, t);
+        let mut bufs = std::mem::take(&mut t.shadow_bufs);
+        let lights = light::frame_lights(self.shot, self.scene, &view, &xf, f as f32, [tan_x, tan_y], &mut bufs);
+        self.shade(&view, &xf, &lights, t);
+        light::recycle(lights, &mut bufs);
+        t.shadow_bufs = bufs;
+        self.resolve(t);
     }
 
     fn locate(&self, id: u32) -> (usize, usize) {
@@ -361,32 +378,62 @@ impl<'a> Renderer<'a> {
         (pi, (g - self.tri_base[pi]) as usize)
     }
 
-    fn shade(&self, view: &View, xf: &[Xform], t: &mut Target) {
-        let key = norm([0.45, -0.35, 0.8]);
-        let fill = norm([-0.6, 0.5, 0.2]);
+    fn shade(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], t: &mut Target) {
+        let sky = &self.scene.sky;
+        let (cx, cy) = (0.5 * t.w as f32, 0.5 * t.h as f32);
+        let inv_f = 1.0 / view.focal;
         for i in 0..t.w * t.h {
             let id = t.id[i];
-            let col = if id == 0 {
-                self.bg
+            let (x, y) = ((i % t.w) as f32 + 0.5, (i / t.w) as f32 + 0.5);
+            let ray = norm(add(add(scale(view.right, (x - cx) * inv_f), scale(view.up, (cy - y) * inv_f)), view.fwd));
+            t.hdr[i] = if id == 0 {
+                sky.sample(ray)
             } else {
                 let (pi, ti) = self.locate(id);
                 let part = &self.scene.parts[pi];
                 let [b1, b2] = t.bary[i];
                 let b0 = 1.0 - b1 - b2;
-                let n0 = part.nrm[3 * ti];
-                let n = add(add(scale(n0, b0), scale(part.nrm[3 * ti + 1], b1)), scale(part.nrm[3 * ti + 2], b2));
-                let mut n = norm(xf[pi].dir(n));
-                let p = xf[pi].point(part.pos[3 * ti]);
-                if dot(n, sub(p, view.eye)) > 0.0 {
+                let k = 3 * ti;
+                let lerp3 = |a: V3, b: V3, c: V3| add(add(scale(a, b0), scale(b, b1)), scale(c, b2));
+                let xp = &xf[pi];
+                let mut n = norm(xp.dir(lerp3(part.nrm[k], part.nrm[k + 1], part.nrm[k + 2])));
+                let p = xp.point(lerp3(part.pos[k], part.pos[k + 1], part.pos[k + 2]));
+                let v = scale(ray, -1.0);
+                if dot(n, v) < 0.0 {
                     n = scale(n, -1.0);
                 }
                 let m = &self.scene.mats[part.tri_mat[ti] as usize];
-                let lum = 0.18 + 0.75 * dot(n, key).max(0.0) + 0.25 * dot(n, fill).max(0.0);
-                add(scale(m.base, lum), m.emissive)
+                let surf = light::Surface { base: m.base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
+                add(light::shade(&surf, p, n, v, lights, sky.ambient), m.emissive)
             };
-            let o = &mut t.rgb[3 * i..3 * i + 3];
+        }
+        // Stars: splat each as a point over the background only.
+        for &(d, b) in &sky.stars {
+            let z = dot(d, view.fwd);
+            if z <= 0.0 {
+                continue;
+            }
+            let sx = cx + dot(d, view.right) / z * view.focal - 0.5;
+            let sy = cy - dot(d, view.up) / z * view.focal - 0.5;
+            if sx < 0.0 || sy < 0.0 || sx >= (t.w - 1) as f32 || sy >= (t.h - 1) as f32 {
+                continue;
+            }
+            let (x0, y0) = (sx as usize, sy as usize);
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            for (dx, dy, w) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+                let i = (y0 + dy) * t.w + x0 + dx;
+                if t.id[i] == 0 {
+                    t.hdr[i] = add(t.hdr[i], [b * w; 3]);
+                }
+            }
+        }
+    }
+
+    /// HDR to 8-bit sRGB.
+    fn resolve(&self, t: &mut Target) {
+        for (o, c) in t.rgb.chunks_exact_mut(3).zip(&t.hdr) {
             for k in 0..3 {
-                o[k] = (linear_to_srgb(col[k]) * 255.0 + 0.5) as u8;
+                o[k] = (linear_to_srgb(c[k]) * 255.0 + 0.5) as u8;
             }
         }
     }

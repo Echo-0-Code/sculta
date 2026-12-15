@@ -30,9 +30,145 @@ pub struct Shot {
     /// within `radius` of any segment (keeps lines of sight clear).
     #[serde(default)]
     pub cull: Vec<Cull>,
-    /// Display sRGB background colour.
+    /// Display sRGB background colour (shorthand for `world.color`).
     #[serde(default)]
     pub background: [f32; 3],
+    /// What lies behind the scene and lights it softly.
+    #[serde(default)]
+    pub world: Option<World>,
+    #[serde(default)]
+    pub lights: Vec<Light>,
+    #[serde(default)]
+    pub shadows: Shadows,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct World {
+    /// Display sRGB colour.
+    #[serde(default)]
+    pub color: Option<V3>,
+    /// An equirectangular PNG (Z up, +X at the centre column), relative to `root`.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Multiplies the colour or image.
+    #[serde(default = "one")]
+    pub strength: f32,
+    /// Noise clouds added over the colour or image.
+    #[serde(default)]
+    pub nebula: Vec<Nebula>,
+    #[serde(default)]
+    pub stars: Option<Stars>,
+    /// Linear ambient light; defaults to the world's average colour.
+    #[serde(default)]
+    pub ambient: Option<V3>,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Nebula {
+    /// Noise frequency over the unit sphere of directions.
+    pub scale: f32,
+    /// Linear RGB at full density.
+    pub color: V3,
+    /// Noise value where the cloud starts and where it is full (0..1).
+    #[serde(default = "nebula_ramp")]
+    pub ramp: [f32; 2],
+    #[serde(default = "nebula_octaves")]
+    pub octaves: u32,
+    #[serde(default)]
+    pub seed: u32,
+}
+
+fn nebula_ramp() -> [f32; 2] {
+    [0.42, 0.75]
+}
+
+fn nebula_octaves() -> u32 {
+    6
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stars {
+    pub count: usize,
+    /// Linear brightness of the brightest stars.
+    #[serde(default = "star_brightness")]
+    pub brightness: f32,
+    #[serde(default)]
+    pub seed: u32,
+}
+
+fn star_brightness() -> f32 {
+    2.5
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Light {
+    /// `sun` (parallel rays) or `point`.
+    #[serde(default = "sun", rename = "type")]
+    pub kind: String,
+    /// Sun orientation as XYZ Euler degrees; it shines down its local -Z (as in Blender).
+    #[serde(default)]
+    pub rot: Option<V3>,
+    /// The direction the sun's light travels; the alternative to `rot`.
+    #[serde(default)]
+    pub dir: Option<V3>,
+    /// Point light position (in `group` space if given).
+    #[serde(default)]
+    pub pos: Option<Track>,
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Linear RGB.
+    #[serde(default = "white")]
+    pub color: V3,
+    /// Sun: irradiance (Blender's Strength, W/m^2). Point: power in W (Blender's Power).
+    pub energy: f32,
+    /// Suns cast shadow-mapped shadows unless this is false.
+    #[serde(default = "yes")]
+    pub shadow: bool,
+}
+
+fn sun() -> String {
+    "sun".into()
+}
+
+fn white() -> V3 {
+    [1.0; 3]
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shadows {
+    /// Shadow map resolution per sun.
+    #[serde(default = "shadow_size")]
+    pub size: usize,
+    /// Shadows cover the view out to this distance from the camera.
+    #[serde(default = "shadow_distance")]
+    pub distance: f32,
+}
+
+impl Default for Shadows {
+    fn default() -> Self {
+        Shadows { size: shadow_size(), distance: shadow_distance() }
+    }
+}
+
+fn shadow_size() -> usize {
+    2048
+}
+
+fn shadow_distance() -> f32 {
+    120.0
 }
 
 fn default_fps() -> f32 {
@@ -158,6 +294,23 @@ impl Shot {
                     return Err(format!("camera at frame {}: unknown group `{g}`", c.start));
                 }
             }
+        }
+        for l in &self.lights {
+            match l.kind.as_str() {
+                "sun" if l.rot.is_some() != l.dir.is_some() => {}
+                "sun" => return Err("a sun light needs one of rot or dir".into()),
+                "point" if l.pos.is_some() => {}
+                "point" => return Err("a point light needs pos".into()),
+                k => return Err(format!("unknown light type `{k}` (sun, point)")),
+            }
+            if let Some(g) = &l.group {
+                if !self.groups.contains_key(g) {
+                    return Err(format!("light: unknown group `{g}`"));
+                }
+            }
+        }
+        if !(16..=8192).contains(&self.shadows.size) {
+            return Err("shadows.size must be in 16..=8192".into());
         }
         for m in &self.models {
             if let Some(g) = &m.group {
