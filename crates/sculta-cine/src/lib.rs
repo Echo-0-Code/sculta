@@ -31,6 +31,14 @@ pub struct Mat {
     pub double_sided: bool,
     pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
     pub procedural: Option<shot::Procedural>,
+    pub fade: Option<shot::Fade>,
+}
+
+impl Mat {
+    /// Drawn in the sorted, blended pass rather than the opaque one.
+    pub fn is_translucent(&self) -> bool {
+        self.alpha < 0.995 || self.fade.is_some()
+    }
 }
 
 /// A part ready to draw: unwelded corners (3 per triangle) in model space.
@@ -49,6 +57,9 @@ pub struct Part {
     pub tri_mat: Vec<u32>,
     pub center: V3,
     pub radius: f32,
+    /// Model-space bounds.
+    pub lo: V3,
+    pub hi: V3,
 }
 
 pub struct Scene {
@@ -98,6 +109,7 @@ impl Scene {
                 double_sided: m.double_sided,
                 maps: None,
                 procedural: None,
+                fade: None,
             });
         }
         if mesh.materials.is_empty() {
@@ -111,6 +123,7 @@ impl Scene {
                 double_sided: false,
                 maps: None,
                 procedural: None,
+                fade: None,
             });
         }
         let nmat = mesh.materials.len().max(1) as u32;
@@ -127,6 +140,8 @@ impl Scene {
             tri_mat: Vec::new(),
             center: [0.0; 3],
             radius: 0.0,
+            lo: [0.0; 3],
+            hi: [0.0; 3],
         };
         for (fi, f) in mesh.faces.iter().enumerate() {
             let fnrm = to_v3(mesh.face_normal(fi));
@@ -160,6 +175,8 @@ impl Scene {
             }
         }
         part.center = scale(add(lo, hi), 0.5);
+        part.lo = lo;
+        part.hi = hi;
         part.radius = math::len(sub(hi, part.center));
         self.parts.push(part);
     }
@@ -241,6 +258,13 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
                 mat.metallic = v;
             }
             mat.procedural = o.procedural.clone();
+            mat.fade = o.fade.clone();
+            if let Some(a) = o.alpha {
+                mat.alpha = a;
+            }
+            if let Some(e) = o.emissive {
+                mat.emissive = scale(e, o.emissive_strength.unwrap_or(1.0));
+            }
         }
     }
     for part in &mut scene.parts {
@@ -268,11 +292,18 @@ pub struct View {
     pub focal: f32,
     pub near: f32,
     pub far: f32,
+    /// Principal point in pixels (the image centre, plus any sub-pixel jitter).
+    pub cx: f32,
+    pub cy: f32,
 }
 
 pub fn view_at(shot: &Shot, f: i32) -> View {
+    view_at_time(shot, f, f as f32, [0.0; 2])
+}
+
+/// The camera of cut `f` at (possibly fractional) time `ff`, with a sub-pixel `jitter`.
+pub fn view_at_time(shot: &Shot, f: i32, ff: f32, jitter: [f32; 2]) -> View {
     let cam = shot.camera_at(f);
-    let ff = f as f32;
     let parent = cam.parent.as_ref().map(|g| shot.group_xform(g, ff));
     let place = |p: V3| parent.as_ref().map_or(p, |x| x.point(p));
     let eye = place(cam.eye.at(ff));
@@ -294,7 +325,7 @@ pub fn view_at(shot: &Shot, f: i32) -> View {
         (None, Some(a)) => 0.5 * h / (a.to_radians() * 0.5).tan(),
         _ => h,
     };
-    View { eye, right, up, fwd, focal, near: cam.clip[0], far: cam.clip[1] }
+    View { eye, right, up, fwd, focal, near: cam.clip[0], far: cam.clip[1], cx: 0.5 * w + jitter[0], cy: 0.5 * h + jitter[1] }
 }
 
 /// Per-thread frame buffers.
@@ -313,6 +344,9 @@ struct Target {
     rgb: Vec<u8>,
     shadow_bufs: Vec<Vec<f32>>,
     bloom: Vec<Vec<V3>>,
+    accum: Vec<V3>,
+    /// Translucent triangles of the current sample: view depth, part, triangle.
+    translucent: Vec<(f32, u32, u32)>,
 }
 
 impl Target {
@@ -328,6 +362,8 @@ impl Target {
             rgb: vec![0; w * h * 3],
             shadow_bufs: Vec::new(),
             bloom: Vec::new(),
+            accum: Vec::new(),
+            translucent: Vec::new(),
         }
     }
 }
@@ -372,15 +408,47 @@ impl<'a> Renderer<'a> {
     }
 
     /// Render frame `f` into `t.rgb` (8-bit sRGB).
+    /// Render frame `f`: `samples` jittered sub-frames spread over the shutter, averaged in HDR.
     fn render_into(&self, f: i32, t: &mut Target) {
+        let n = self.shot.samples.max(1);
+        // Lights and shadow maps once per frame, at the frame's own time.
         let view = view_at(self.shot, f);
         let xf = self.part_xforms(f as f32);
+        let tan = [0.5 * t.w as f32 / view.focal, 0.5 * t.h as f32 / view.focal];
+        let mut bufs = std::mem::take(&mut t.shadow_bufs);
+        let lights = light::frame_lights(self.shot, self.scene, &view, &xf, f as f32, tan, &mut bufs);
+        if n == 1 {
+            self.render_sample(f, f as f32, [0.0; 2], &lights, t);
+        } else {
+            t.accum.clear();
+            t.accum.resize(t.w * t.h, [0.0; 3]);
+            for k in 0..n {
+                let time = f as f32 + self.shot.shutter * ((k as f32 + 0.5) / n as f32 - 0.5);
+                let jitter = [halton(k + 1, 2) - 0.5, halton(k + 1, 3) - 0.5];
+                self.render_sample(f, time, jitter, &lights, t);
+                for (a, c) in t.accum.iter_mut().zip(&t.hdr) {
+                    *a = add(*a, *c);
+                }
+            }
+            let inv = 1.0 / n as f32;
+            for (c, a) in t.hdr.iter_mut().zip(&t.accum) {
+                *c = scale(*a, inv);
+            }
+        }
+        light::recycle(lights, &mut bufs);
+        t.shadow_bufs = bufs;
+        self.resolve(t);
+    }
+
+    fn render_sample(&self, f: i32, time: f32, jitter: [f32; 2], lights: &[light::FrameLight], t: &mut Target) {
+        let view = view_at_time(self.shot, f, time, jitter);
+        let xf = self.part_xforms(time);
         t.inv_z.fill(0.0);
         t.id.fill(0);
-        let (w, h) = (t.w as f32, t.h as f32);
-        let (cx, cy) = (0.5 * w, 0.5 * h);
-        let tan_x = cx / view.focal;
-        let tan_y = cy / view.focal;
+        t.translucent.clear();
+        let (cx, cy) = (view.cx, view.cy);
+        let tan_x = 0.5 * t.w as f32 / view.focal;
+        let tan_y = 0.5 * t.h as f32 / view.focal;
         for (pi, part) in self.scene.parts.iter().enumerate() {
             let x = &xf[pi];
             // Bounding-sphere frustum test.
@@ -403,9 +471,15 @@ impl<'a> Renderer<'a> {
             }));
             let base = self.tri_base[pi];
             for ti in 0..part.tri_mat.len() {
-                let ds = self.scene.mats[part.tri_mat[ti] as usize].double_sided;
+                let mat = &self.scene.mats[part.tri_mat[ti] as usize];
+                let ds = mat.double_sided;
                 let tri = [vs[3 * ti], vs[3 * ti + 1], vs[3 * ti + 2]];
                 if tri.iter().all(|p| p[2] < view.near) || tri.iter().all(|p| p[2] > view.far) {
+                    continue;
+                }
+                if mat.is_translucent() {
+                    let depth = (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0;
+                    t.translucent.push((depth, pi as u32, ti as u32));
                     continue;
                 }
                 let id = base + ti as u32 + 1;
@@ -443,12 +517,63 @@ impl<'a> Renderer<'a> {
             }
             t.vs = vs;
         }
-        let mut bufs = std::mem::take(&mut t.shadow_bufs);
-        let lights = light::frame_lights(self.shot, self.scene, &view, &xf, f as f32, [tan_x, tan_y], &mut bufs);
-        self.shade(&view, &xf, &lights, t);
-        light::recycle(lights, &mut bufs);
-        t.shadow_bufs = bufs;
-        self.resolve(t);
+        self.shade(&view, &xf, lights, t);
+        self.translucent_pass(&view, &xf, lights, t);
+    }
+
+    /// Blend translucent triangles back to front over the shaded opaque image.
+    fn translucent_pass(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], t: &mut Target) {
+        if t.translucent.is_empty() {
+            return;
+        }
+        let mut list = std::mem::take(&mut t.translucent);
+        list.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        for &(_, pi, ti) in &list {
+            let (pi, ti) = (pi as usize, ti as usize);
+            let part = &self.scene.parts[pi];
+            let x = &xf[pi];
+            let m = &self.scene.mats[part.tri_mat[ti] as usize];
+            let k = 3 * ti;
+            let to_view = |p: V3| {
+                let d = sub(x.point(p), view.eye);
+                [dot(d, view.right), dot(d, view.up), dot(d, view.fwd)]
+            };
+            let tri = [to_view(part.pos[k]), to_view(part.pos[k + 1]), to_view(part.pos[k + 2])];
+            if tri.iter().any(|p| p[2] < view.near) {
+                continue;
+            }
+            let proj = |c: V3| {
+                let iz = 1.0 / c[2];
+                [view.cx + c[0] * view.focal * iz, view.cy - c[1] * view.focal * iz, iz]
+            };
+            let sp = [proj(tri[0]), proj(tri[1]), proj(tri[2])];
+            let wn = [norm(x.dir(part.nrm[k])), norm(x.dir(part.nrm[k + 1])), norm(x.dir(part.nrm[k + 2]))];
+            let wp = [x.point(part.pos[k]), x.point(part.pos[k + 1]), x.point(part.pos[k + 2])];
+            let lp = [part.pos[k], part.pos[k + 1], part.pos[k + 2]];
+            let (w, inv_z) = (t.w, &t.inv_z);
+            let hdr = &mut t.hdr;
+            let sky_ambient = self.scene.sky.ambient;
+            raster_each(w, t.h, sp, |i, b| {
+                if b[3] <= inv_z[i] {
+                    return;
+                }
+                let mix = |v: [V3; 3]| add(add(scale(v[0], b[0]), scale(v[1], b[1])), scale(v[2], b[2]));
+                let a = m.alpha * m.fade.as_ref().map_or(1.0, |fd| fd.at(mix(lp), part));
+                if a <= 1e-4 {
+                    return;
+                }
+                let p = mix(wp);
+                let v = norm(sub(view.eye, p));
+                let mut n = norm(mix(wn));
+                if dot(n, v) < 0.0 {
+                    n = scale(n, -1.0);
+                }
+                let surf = light::Surface { base: m.base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
+                let col = add(light::shade(&surf, p, n, v, lights, sky_ambient), m.emissive);
+                hdr[i] = add(scale(hdr[i], 1.0 - a), scale(col, a));
+            });
+        }
+        t.translucent = list;
     }
 
     fn locate(&self, id: u32) -> (usize, usize) {
@@ -459,7 +584,7 @@ impl<'a> Renderer<'a> {
 
     fn shade(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], t: &mut Target) {
         let sky = &self.scene.sky;
-        let (cx, cy) = (0.5 * t.w as f32, 0.5 * t.h as f32);
+        let (cx, cy) = (view.cx, view.cy);
         let inv_f = 1.0 / view.focal;
         for i in 0..t.w * t.h {
             let id = t.id[i];
@@ -721,6 +846,49 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
     let tangential = sub(g, scale(n, dot(n, g)));
     let k = pr.bump;
     (base, norm(sub(n, scale(tangential, k))))
+}
+
+/// Call `f(pixel, [b0, b1, b2, 1/z])` for each pixel centre inside a screen triangle
+/// (`[x, y, 1/z]`), with perspective-correct barycentrics. Both windings draw.
+fn raster_each(w: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f32; 4])) {
+    let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+    if area.abs() < 1e-12 {
+        return;
+    }
+    let inv_area = 1.0 / area;
+    let x0 = p.iter().map(|v| v[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+    let x1 = (p.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil() as isize).min(w as isize - 1);
+    let y0 = p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+    let y1 = (p.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil() as isize).min(h as isize - 1);
+    if x1 < x0 as isize || y1 < y0 as isize {
+        return;
+    }
+    let edge = |a: [f32; 3], c: [f32; 3], x: f32, y: f32| (c[0] - a[0]) * (y - a[1]) - (c[1] - a[1]) * (x - a[0]);
+    for y in y0..=y1 as usize {
+        let py = y as f32 + 0.5;
+        for x in x0..=x1 as usize {
+            let px = x as f32 + 0.5;
+            let w0 = edge(p[1], p[2], px, py) * inv_area;
+            let w1 = edge(p[2], p[0], px, py) * inv_area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let iz = w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2];
+            f(y * w + x, [w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz, iz]);
+        }
+    }
+}
+
+/// Element `i` (from 1) of the base-`b` Halton sequence, in `0..1`.
+fn halton(mut i: usize, b: usize) -> f32 {
+    let (mut f, mut r) = (1.0f32, 0.0f32);
+    while i > 0 {
+        f /= b as f32;
+        r += f * (i % b) as f32;
+        i /= b;
+    }
+    r
 }
 
 /// Per-run statistics.

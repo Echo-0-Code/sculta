@@ -77,3 +77,27 @@ fn agx_maps_black_to_black_and_compresses_highlights() {
     let mid = sculta_cine::post::agx([0.18; 3], false);
     assert!(mid[0] > 0.05 && mid[0] < 0.5, "{mid:?}");
 }
+
+#[test]
+fn faded_translucent_part_blends_over_the_background() {
+    // A cube with a material that fades out along X: blended, so the pixel lies
+    // between the background and the emissive colour.
+    let mut scene = Scene::new();
+    let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+    mesh.materials = vec![sculta_core::mesh::Material {
+        name: "glow".into(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        emissive: [1.0, 1.0, 1.0],
+        double_sided: true,
+        ..Default::default()
+    }];
+    scene.add_mesh("cube", None, &mesh);
+    scene.mats[0].fade = Some(sculta_cine::shot::Fade { axis: "x".into(), from: [0.0, 0.5], to: [1.0, 0.5] });
+    let s = shot(r#"{
+      "width": 32, "height": 32, "frames": [1, 1], "models": [], "samples": 4,
+      "cameras": [{"start": 1, "lens": 50, "eye": [10, 0, 0], "target": [0, 0, 0]}]
+    }"#);
+    let rgb = render_rgb(&s, &scene, 1);
+    let c = rgb[3 * (16 * 32 + 16)];
+    assert!(c > 60 && c < 250, "half-transparent white over black, got {c}");
+}
