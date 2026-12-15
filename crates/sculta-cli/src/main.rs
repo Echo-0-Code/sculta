@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 mod camera;
+mod shot;
 mod pose;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -43,6 +44,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
+        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N] [--threads N]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -52,7 +54,7 @@ fn command_usage(cmd: &str) -> Option<String> {
 fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
-    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "version"]
+    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "shot", "version"]
         .iter()
         .filter_map(|cmd| command_usage(cmd))
         .collect::<Vec<_>>()
@@ -157,6 +159,13 @@ fn main() {
     match cmd {
         "version" | "--version" | "-V" => {
             write_stdout_line(&format!("sculta {VERSION}"));
+            return;
+        }
+        "shot" => {
+            if let Err(e) = shot::run(&args[1..]) {
+                eprintln!("ERR: {e}");
+                process::exit(1);
+            }
             return;
         }
         "spec" => {

@@ -1,0 +1,213 @@
+//! The shot file: what to load, how it moves, and which camera sees each frame.
+//!
+//! Coordinates are Sculta's right-handed Z-up metres. Frame numbers are the
+//! shot's own (Blender-style, usually starting at 1); keys interpolate linearly
+//! and hold their end values outside the keyed range.
+
+use crate::math::{lerp, Xform, V3};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shot {
+    pub width: usize,
+    pub height: usize,
+    #[serde(default = "default_fps")]
+    pub fps: f32,
+    /// First and last frame, inclusive.
+    pub frames: [i32; 2],
+    /// Directory the model and texture paths are relative to (default: the shot file's directory).
+    #[serde(default)]
+    pub root: Option<String>,
+    pub models: Vec<Model>,
+    /// Named transforms that whole models follow, keyed over frames.
+    #[serde(default)]
+    pub groups: BTreeMap<String, Group>,
+    /// Camera cuts; each holds from its `start` frame until the next cut's.
+    pub cameras: Vec<CameraCut>,
+    /// Drop parts whose name starts with `prefix` and whose bounds centre lies
+    /// within `radius` of any segment (keeps lines of sight clear).
+    #[serde(default)]
+    pub cull: Vec<Cull>,
+    /// Display sRGB background colour.
+    #[serde(default)]
+    pub background: [f32; 3],
+}
+
+fn default_fps() -> f32 {
+    30.0
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    /// A `.glb` path; each named node becomes a part with its materials and UVs.
+    pub glb: String,
+    /// The group whose transform the model's parts follow.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    #[serde(default)]
+    pub loc: Option<Track>,
+    /// XYZ Euler angles in degrees (Blender's default rotation mode).
+    #[serde(default)]
+    pub rot: Option<Track>,
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraCut {
+    pub start: i32,
+    /// Focal length in mm on a 36 mm sensor (fit to the longer image side, as Blender's Auto).
+    #[serde(default)]
+    pub lens: Option<f32>,
+    /// Vertical field of view in degrees; the alternative to `lens`.
+    #[serde(default)]
+    pub fov_y: Option<f32>,
+    pub eye: Track,
+    /// The point looked at. Without one, `target_group`'s origin.
+    #[serde(default)]
+    pub target: Option<Track>,
+    #[serde(default)]
+    pub target_group: Option<String>,
+    /// `eye` and `target` are in this group's space.
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default = "default_up")]
+    pub up: V3,
+    /// Near and far clip distances.
+    #[serde(default = "default_clip")]
+    pub clip: [f32; 2],
+}
+
+fn default_up() -> V3 {
+    [0.0, 0.0, 1.0]
+}
+
+fn default_clip() -> [f32; 2] {
+    [0.1, 2000.0]
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cull {
+    pub prefix: String,
+    pub radius: f32,
+    pub segments: Vec<[V3; 2]>,
+}
+
+/// A constant vector, or `[[frame, [x, y, z]], ...]` keys.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Track {
+    Const(V3),
+    Keys(Vec<(f32, V3)>),
+}
+
+impl Track {
+    pub fn at(&self, f: f32) -> V3 {
+        match self {
+            Track::Const(v) => *v,
+            Track::Keys(keys) => {
+                let Some(first) = keys.first() else { return [0.0; 3] };
+                if f <= first.0 {
+                    return first.1;
+                }
+                for w in keys.windows(2) {
+                    let (a, b) = (&w[0], &w[1]);
+                    if f <= b.0 {
+                        let t = if b.0 > a.0 { (f - a.0) / (b.0 - a.0) } else { 1.0 };
+                        return lerp(a.1, b.1, t);
+                    }
+                }
+                keys.last().map_or([0.0; 3], |k| k.1)
+            }
+        }
+    }
+}
+
+impl Shot {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=8192).contains(&self.width) || !(1..=8192).contains(&self.height) {
+            return Err("width and height must each be in 1..=8192".into());
+        }
+        if self.frames[1] < self.frames[0] {
+            return Err("frames must be [first, last] with last >= first".into());
+        }
+        if self.cameras.is_empty() {
+            return Err("a shot needs at least one camera".into());
+        }
+        for c in &self.cameras {
+            match (c.lens, c.fov_y) {
+                (Some(l), None) if l > 0.0 => {}
+                (None, Some(a)) if a > 0.0 && a < 180.0 => {}
+                _ => return Err(format!("camera at frame {}: give one positive lens or fov_y", c.start)),
+            }
+            if c.target.is_none() && c.target_group.is_none() {
+                return Err(format!("camera at frame {}: give target or target_group", c.start));
+            }
+            for g in c.parent.iter().chain(&c.target_group) {
+                if !self.groups.contains_key(g) {
+                    return Err(format!("camera at frame {}: unknown group `{g}`", c.start));
+                }
+            }
+        }
+        for m in &self.models {
+            if let Some(g) = &m.group {
+                if !self.groups.contains_key(g) {
+                    return Err(format!("model {}: unknown group `{g}`", m.glb));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The world transform of group `name` at frame `f` (parents applied).
+    pub fn group_xform(&self, name: &str, f: f32) -> Xform {
+        let mut chain = Vec::new();
+        let mut cur = Some(name);
+        while let Some(n) = cur {
+            if chain.len() > 32 {
+                break;
+            }
+            let Some(g) = self.groups.get(n) else { break };
+            chain.push(g);
+            cur = g.parent.as_deref();
+        }
+        let mut out = Xform::IDENTITY;
+        for g in chain.iter().rev() {
+            let loc = g.loc.as_ref().map_or([0.0; 3], |t| t.at(f));
+            let rot = g.rot.as_ref().map_or([0.0; 3], |t| t.at(f));
+            let local = Xform::from_euler_deg(loc, rot, 1.0);
+            out = compose(&out, &local);
+        }
+        out
+    }
+
+    pub fn camera_at(&self, f: i32) -> &CameraCut {
+        self.cameras
+            .iter()
+            .filter(|c| c.start <= f)
+            .max_by_key(|c| c.start)
+            .unwrap_or(&self.cameras[0])
+    }
+}
+
+/// `a` after `b`: `p -> a(b(p))`.
+pub fn compose(a: &Xform, b: &Xform) -> Xform {
+    let col = |j: usize| [b.rot[0][j], b.rot[1][j], b.rot[2][j]];
+    let mut rot = [[0.0; 3]; 3];
+    for (i, row) in rot.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = crate::math::dot(a.rot[i], col(j));
+        }
+    }
+    Xform { rot, scale: a.scale * b.scale, t: a.point(b.t) }
+}
