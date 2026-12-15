@@ -251,6 +251,23 @@ pub struct Procedural {
     /// (applied once at load; a rough stand-in for Blender's Displace modifier).
     #[serde(default)]
     pub displace: f32,
+    /// `noise` (two-tone fBm) or `bands`: stripes along `axis` warped by noise,
+    /// like Blender's Wave texture in Bands mode (`scale` matches its Scale).
+    #[serde(default = "proc_pattern")]
+    pub pattern: String,
+    /// Band axis: `x`, `y` or `z`.
+    #[serde(default = "proc_axis")]
+    pub axis: String,
+    /// How far noise bends the bands (Blender's Distortion).
+    #[serde(default)]
+    pub distortion: f32,
+}
+
+fn proc_pattern() -> String {
+    "noise".into()
+}
+fn proc_axis() -> String {
+    "z".into()
 }
 
 fn proc_space() -> String {
@@ -410,6 +427,13 @@ impl Shot {
         }
         if self.frames[1] < self.frames[0] {
             return Err("frames must be [first, last] with last >= first".into());
+        }
+        for (name, m) in &self.materials {
+            if let Some(pr) = &m.procedural {
+                if !matches!(pr.pattern.as_str(), "noise" | "bands") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
+                    return Err(format!("material {name}: procedural pattern must be noise|bands and axis x|y|z"));
+                }
+            }
         }
         if self.cameras.is_empty() {
             return Err("a shot needs at least one camera".into());

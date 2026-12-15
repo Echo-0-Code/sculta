@@ -828,8 +828,15 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
     let lp = if pr.space == "world" { lp } else { add(scale(sub(lp, part.center), 1.0 / unit), [0.5; 3]) };
     let height = |q: V3| sky::fbm(scale(q, pr.scale), oct, 3) + 0.5 * sky::fbm(scale(q, pr.detail_scale), oct.min(4), 9);
     let base = pr.colors.map(|[c0, c1]| {
-        let f = sky::fbm(scale(lp, pr.scale), oct, 3);
-        let t = ((f - 0.3) / 0.4).clamp(0.0, 1.0);
+        let t = if pr.pattern == "bands" {
+            let q = scale(lp, pr.scale);
+            let along = q[match pr.axis.as_str() { "x" => 0, "y" => 1, _ => 2 }];
+            let warp = pr.distortion * (2.0 * sky::fbm(q, oct, 3) - 1.0);
+            0.5 + 0.5 * (20.0 * along + warp).sin()
+        } else {
+            let f = sky::fbm(scale(lp, pr.scale), oct, 3);
+            ((f - 0.3) / 0.4).clamp(0.0, 1.0)
+        };
         math::lerp(c0, c1, t)
     });
     if pr.bump <= 0.0 {
