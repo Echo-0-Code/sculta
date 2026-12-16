@@ -188,8 +188,8 @@ pub fn agx(c: V3, punchy: bool) -> V3 {
 }
 
 /// Scene-linear to 8-bit sRGB through the shot's view transform.
-pub fn to_display(c: V3, post: &Post) -> V3 {
-    let e = 2f32.powf(post.exposure);
+pub fn to_display(c: V3, post: &Post, exposure: f32) -> V3 {
+    let e = 2f32.powf(exposure);
     let c = c.map(|x| x * e);
     match post.view.as_str() {
         "agx" => agx(c, post.look == "punchy"),

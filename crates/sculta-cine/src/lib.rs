@@ -220,7 +220,7 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     let mut scene = Scene::new();
     let bg = shot.background.map(srgb_to_linear);
     scene.sky = match &shot.world {
-        Some(w) => sky::Sky::build(w, bg, root)?,
+        Some(w) => sky::Sky::build(w, bg, root, shot.frames[0] as f32)?,
         None => sky::Sky::flat(bg),
     };
     for m in &shot.models {
@@ -248,8 +248,8 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     }
     for mat in &mut scene.mats {
         if let Some(o) = shot.materials.get(&mat.name) {
-            if let Some(c) = o.color {
-                mat.base = c.map(srgb_to_linear);
+            if let Some(c) = &o.color {
+                mat.base = c.at(shot.frames[0] as f32).map(srgb_to_linear);
             }
             if let Some(r) = o.roughness {
                 mat.roughness = r;
@@ -377,6 +377,18 @@ pub struct Cv {
 }
 
 /// Everything a frame needs that does not change between frames.
+/// What changes over a shot besides geometry, resolved for one frame.
+pub struct Look {
+    /// Per part: its group's opacity (`visible` x `alpha`).
+    pub alpha: Vec<f32>,
+    /// Per material: linear base colour.
+    pub base: Vec<V3>,
+    /// Multiplies the sky.
+    pub tint: V3,
+    pub ambient: V3,
+    pub exposure: f32,
+}
+
 pub struct Renderer<'a> {
     pub shot: &'a Shot,
     pub scene: &'a Scene,
@@ -393,6 +405,44 @@ impl<'a> Renderer<'a> {
             n += p.tri_mat.len() as u32;
         }
         Renderer { shot, scene, tri_base }
+    }
+
+    /// Keyed group opacity, material colours, sky tint, ambient and exposure at frame `f`.
+    pub fn look_at(&self, f: f32) -> Look {
+        let shot = self.shot;
+        let mut cache: std::collections::BTreeMap<&str, f32> = Default::default();
+        let alpha = self
+            .scene
+            .parts
+            .iter()
+            .map(|p| match &p.group {
+                None => 1.0,
+                Some(g) => *cache.entry(g.as_str()).or_insert_with(|| shot.group_alpha(g, f)),
+            })
+            .collect();
+        let base = self
+            .scene
+            .mats
+            .iter()
+            .map(|m| match shot.materials.get(&m.name).and_then(|o| o.color.as_ref()) {
+                Some(c) if c.is_keyed() => c.at(f).map(srgb_to_linear),
+                _ => m.base,
+            })
+            .collect();
+        let f0 = shot.frames[0] as f32;
+        let world = shot.world.as_ref();
+        let tint = match world.and_then(|w| w.color.as_ref()) {
+            Some(c) if c.is_keyed() => {
+                let (a, b) = (c.at(f0).map(srgb_to_linear), c.at(f).map(srgb_to_linear));
+                [0, 1, 2].map(|k| if a[k] > 1e-6 { b[k] / a[k] } else { 1.0 })
+            }
+            _ => [1.0; 3],
+        };
+        let ambient = match world.and_then(|w| w.ambient.as_ref()) {
+            Some(a) => a.at(f),
+            None => math::mul(self.scene.sky.ambient, tint),
+        };
+        Look { alpha, base, tint, ambient, exposure: shot.post.exposure.at(f) }
     }
 
     fn part_xforms(&self, f: f32) -> Vec<Xform> {
@@ -416,16 +466,17 @@ impl<'a> Renderer<'a> {
         let xf = self.part_xforms(f as f32);
         let tan = [0.5 * t.w as f32 / view.focal, 0.5 * t.h as f32 / view.focal];
         let mut bufs = std::mem::take(&mut t.shadow_bufs);
-        let lights = light::frame_lights(self.shot, self.scene, &view, &xf, f as f32, tan, &mut bufs);
+        let look = self.look_at(f as f32);
+        let lights = light::frame_lights(self.shot, self.scene, &view, &xf, &look.alpha, f as f32, tan, &mut bufs);
         if n == 1 {
-            self.render_sample(f, f as f32, [0.0; 2], &lights, t);
+            self.render_sample(f, f as f32, [0.0; 2], &lights, &look, t);
         } else {
             t.accum.clear();
             t.accum.resize(t.w * t.h, [0.0; 3]);
             for k in 0..n {
                 let time = f as f32 + self.shot.shutter * ((k as f32 + 0.5) / n as f32 - 0.5);
                 let jitter = [halton(k + 1, 2) - 0.5, halton(k + 1, 3) - 0.5];
-                self.render_sample(f, time, jitter, &lights, t);
+                self.render_sample(f, time, jitter, &lights, &look, t);
                 for (a, c) in t.accum.iter_mut().zip(&t.hdr) {
                     *a = add(*a, *c);
                 }
@@ -437,10 +488,10 @@ impl<'a> Renderer<'a> {
         }
         light::recycle(lights, &mut bufs);
         t.shadow_bufs = bufs;
-        self.resolve(t);
+        self.resolve(t, look.exposure);
     }
 
-    fn render_sample(&self, f: i32, time: f32, jitter: [f32; 2], lights: &[light::FrameLight], t: &mut Target) {
+    fn render_sample(&self, f: i32, time: f32, jitter: [f32; 2], lights: &[light::FrameLight], look: &Look, t: &mut Target) {
         let view = view_at_time(self.shot, f, time, jitter);
         let xf = self.part_xforms(time);
         t.inv_z.fill(0.0);
@@ -451,6 +502,10 @@ impl<'a> Renderer<'a> {
         let tan_y = 0.5 * t.h as f32 / view.focal;
         for (pi, part) in self.scene.parts.iter().enumerate() {
             let x = &xf[pi];
+            let faded = look.alpha[pi] < 0.995;
+            if look.alpha[pi] <= 1e-4 || x.scale <= 0.0 {
+                continue;
+            }
             // Bounding-sphere frustum test.
             let c = sub(x.point(part.center), view.eye);
             let r = part.radius * x.scale;
@@ -477,7 +532,7 @@ impl<'a> Renderer<'a> {
                 if tri.iter().all(|p| p[2] < view.near) || tri.iter().all(|p| p[2] > view.far) {
                     continue;
                 }
-                if mat.is_translucent() {
+                if faded || mat.is_translucent() {
                     let depth = (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0;
                     t.translucent.push((depth, pi as u32, ti as u32));
                     continue;
@@ -517,12 +572,12 @@ impl<'a> Renderer<'a> {
             }
             t.vs = vs;
         }
-        self.shade(&view, &xf, lights, t);
-        self.translucent_pass(&view, &xf, lights, t);
+        self.shade(&view, &xf, lights, look, t);
+        self.translucent_pass(&view, &xf, lights, look, t);
     }
 
     /// Blend translucent triangles back to front over the shaded opaque image.
-    fn translucent_pass(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], t: &mut Target) {
+    fn translucent_pass(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], look: &Look, t: &mut Target) {
         if t.translucent.is_empty() {
             return;
         }
@@ -532,7 +587,9 @@ impl<'a> Renderer<'a> {
             let (pi, ti) = (pi as usize, ti as usize);
             let part = &self.scene.parts[pi];
             let x = &xf[pi];
-            let m = &self.scene.mats[part.tri_mat[ti] as usize];
+            let mi = part.tri_mat[ti] as usize;
+            let m = &self.scene.mats[mi];
+            let (base, group_a) = (look.base[mi], look.alpha[pi]);
             let k = 3 * ti;
             let to_view = |p: V3| {
                 let d = sub(x.point(p), view.eye);
@@ -552,13 +609,13 @@ impl<'a> Renderer<'a> {
             let lp = [part.pos[k], part.pos[k + 1], part.pos[k + 2]];
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
-            let sky_ambient = self.scene.sky.ambient;
+            let sky_ambient = look.ambient;
             raster_each(w, t.h, sp, |i, b| {
                 if b[3] <= inv_z[i] {
                     return;
                 }
                 let mix = |v: [V3; 3]| add(add(scale(v[0], b[0]), scale(v[1], b[1])), scale(v[2], b[2]));
-                let a = m.alpha * m.fade.as_ref().map_or(1.0, |fd| fd.at(mix(lp), part));
+                let a = group_a * m.alpha * m.fade.as_ref().map_or(1.0, |fd| fd.at(mix(lp), part));
                 if a <= 1e-4 {
                     return;
                 }
@@ -568,7 +625,7 @@ impl<'a> Renderer<'a> {
                 if dot(n, v) < 0.0 {
                     n = scale(n, -1.0);
                 }
-                let surf = light::Surface { base: m.base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
+                let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 let col = add(light::shade(&surf, p, n, v, lights, sky_ambient), m.emissive);
                 hdr[i] = add(scale(hdr[i], 1.0 - a), scale(col, a));
             });
@@ -582,7 +639,7 @@ impl<'a> Renderer<'a> {
         (pi, (g - self.tri_base[pi]) as usize)
     }
 
-    fn shade(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], t: &mut Target) {
+    fn shade(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], look: &Look, t: &mut Target) {
         let sky = &self.scene.sky;
         let (cx, cy) = (view.cx, view.cy);
         let inv_f = 1.0 / view.focal;
@@ -591,7 +648,7 @@ impl<'a> Renderer<'a> {
             let (x, y) = ((i % t.w) as f32 + 0.5, (i / t.w) as f32 + 0.5);
             let ray = norm(add(add(scale(view.right, (x - cx) * inv_f), scale(view.up, (cy - y) * inv_f)), view.fwd));
             t.hdr[i] = if id == 0 {
-                sky.sample(ray)
+                math::mul(sky.sample(ray), look.tint)
             } else {
                 let (pi, ti) = self.locate(id);
                 let part = &self.scene.parts[pi];
@@ -606,8 +663,9 @@ impl<'a> Renderer<'a> {
                 if dot(n, v) < 0.0 {
                     n = scale(n, -1.0);
                 }
-                let m = &self.scene.mats[part.tri_mat[ti] as usize];
-                let mut surf = light::Surface { base: m.base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
+                let mi = part.tri_mat[ti] as usize;
+                let m = &self.scene.mats[mi];
+                let mut surf = light::Surface { base: look.base[mi], metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 if let Some(maps) = &m.maps {
                     let uv0 = part.uv[k];
                     let (u1, u2) = (part.uv[k + 1], part.uv[k + 2]);
@@ -647,7 +705,7 @@ impl<'a> Renderer<'a> {
                     }
                     n = nn;
                 }
-                add(light::shade(&surf, p, n, v, lights, sky.ambient), m.emissive)
+                add(light::shade(&surf, p, n, v, lights, look.ambient), m.emissive)
             };
         }
         // Stars: splat each as a point over the background only.
@@ -673,11 +731,11 @@ impl<'a> Renderer<'a> {
     }
 
     /// HDR to 8-bit sRGB.
-    fn resolve(&self, t: &mut Target) {
+    fn resolve(&self, t: &mut Target, exposure: f32) {
         let post = &self.shot.post;
         post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom);
         for (o, c) in t.rgb.chunks_exact_mut(3).zip(&t.hdr) {
-            let d = post::to_display(*c, post);
+            let d = post::to_display(*c, post, exposure);
             for k in 0..3 {
                 o[k] = (linear_to_srgb(d[k]) * 255.0 + 0.5) as u8;
             }

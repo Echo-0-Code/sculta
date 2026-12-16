@@ -127,8 +127,9 @@ impl Sky {
         Sky { faces: vec![color], ambient: color, stars: Vec::new() }
     }
 
-    pub fn build(world: &World, fallback: V3, root: &Path) -> Result<Sky, String> {
-        let base = world.color.map_or(fallback, |c| c.map(srgb_to_linear));
+    /// The sky as it is on frame `f0`; keyed `color` and `ambient` are applied per frame by the renderer.
+    pub fn build(world: &World, fallback: V3, root: &Path, f0: f32) -> Result<Sky, String> {
+        let base = world.color.as_ref().map_or(fallback, |c| c.at(f0).map(srgb_to_linear));
         let img = world.image.as_ref().map(|p| read_png(&root.join(p), false)).transpose()?;
         let mut sky = if img.is_none() && world.nebula.is_empty() {
             Sky::flat(scale(base, world.strength))
@@ -162,8 +163,8 @@ impl Sky {
             let n = faces.len() as f64;
             Sky { faces, ambient: mean.map(|m| (m / n) as f32), stars: Vec::new() }
         };
-        if let Some(a) = world.ambient {
-            sky.ambient = a;
+        if let Some(a) = &world.ambient {
+            sky.ambient = a.at(f0);
         }
         if let Some(st) = &world.stars {
             sky.stars = (0..st.count as u32)

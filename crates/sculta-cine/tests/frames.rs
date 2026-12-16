@@ -101,3 +101,84 @@ fn faded_translucent_part_blends_over_the_background() {
     let c = rgb[3 * (16 * 32 + 16)];
     assert!(c > 60 && c < 250, "half-transparent white over black, got {c}");
 }
+
+fn px(rgb: &[u8], w: usize, x: usize, y: usize) -> [u8; 3] {
+    let i = 3 * (y * w + x);
+    [rgb[i], rgb[i + 1], rgb[i + 2]]
+}
+
+fn lit(p: [u8; 3]) -> u32 {
+    p.iter().map(|&c| c as u32).sum()
+}
+
+const STILL: &str = r#"{
+  "width": 64, "height": 48, "frames": [1, 10],
+  "models": [],
+  "groups": {"mover": GROUP},
+  "cameras": [{"start": 1, "lens": 50, "eye": [10, 0, 0], "target": [0, 0, 0]}],
+  "lights": [{"type": "sun", "dir": [-1, 0.2, -0.3], "energy": 3}]
+}"#;
+
+#[test]
+fn keyed_scale_grows_a_group_about_its_pivot() {
+    let s = shot(&STILL.replace("GROUP", r#"{"scale": [[1, 0], [10, 1.5]]}"#));
+    let scene = cube_scene();
+    assert_eq!(px(&render_rgb(&s, &scene, 1), 64, 32, 24), [0, 0, 0], "scale 0 draws nothing");
+    // At 1.5 the 2 m cube is 3 m wide: a pixel 1.2 m off-centre is covered, which the unscaled cube misses.
+    let edge = |rgb: &[u8]| px(rgb, 64, 32, 24 - 13);
+    let big = render_rgb(&s, &scene, 10);
+    assert_ne!(px(&big, 64, 32, 24), [0, 0, 0]);
+    assert_ne!(edge(&big), [0, 0, 0], "grown cube reaches the edge pixel");
+    let unit = shot(&STILL.replace("GROUP", "{}"));
+    assert_eq!(edge(&render_rgb(&unit, &scene, 10)), [0, 0, 0], "unscaled cube does not");
+}
+
+#[test]
+fn visible_steps_hide_and_show_a_group() {
+    let s = shot(&STILL.replace("GROUP", r#"{"visible": [[1, true], [4, false], [8, true]]}"#));
+    let scene = cube_scene();
+    assert!(s.groups["mover"].visible.as_ref().unwrap().at(3.9));
+    assert_ne!(px(&render_rgb(&s, &scene, 3), 64, 32, 24), [0, 0, 0]);
+    assert_eq!(px(&render_rgb(&s, &scene, 5), 64, 32, 24), [0, 0, 0], "hidden from frame 4");
+    assert_ne!(px(&render_rgb(&s, &scene, 8), 64, 32, 24), [0, 0, 0], "shown again on frame 8");
+}
+
+#[test]
+fn keyed_alpha_fades_a_group_and_children_inherit_it() {
+    let s = shot(&STILL.replace("GROUP", r#"{"alpha": [[1, 1], [10, 0]]}, "child": {"parent": "mover", "alpha": 0.5}"#));
+    assert!((s.group_alpha("child", 1.0) - 0.5).abs() < 1e-6);
+    assert!((s.group_alpha("child", 5.5) - 0.25).abs() < 1e-6);
+    let scene = cube_scene();
+    let full = lit(px(&render_rgb(&s, &scene, 1), 64, 32, 24));
+    let half = lit(px(&render_rgb(&s, &scene, 5), 64, 32, 24));
+    let gone = lit(px(&render_rgb(&s, &scene, 10), 64, 32, 24));
+    assert!(full > half && half > gone && gone == 0, "{full} > {half} > {gone} == 0");
+}
+
+#[test]
+fn keyed_light_energy_and_exposure_change_brightness() {
+    let s = shot(&STILL.replace("GROUP", "{}").replace(r#""energy": 3"#, r#""energy": [[1, 0.5], [10, 6]], "color": [[1, [1, 1, 1]], [10, [1, 0.6, 0.3]]]"#));
+    let scene = cube_scene();
+    let (dim, bright) = (px(&render_rgb(&s, &scene, 1), 64, 32, 24), px(&render_rgb(&s, &scene, 10), 64, 32, 24));
+    assert!(lit(bright) > lit(dim), "{bright:?} vs {dim:?}");
+    assert!(bright[0] > bright[2], "warm light at frame 10: {bright:?}");
+    let e = shot(&STILL.replace("GROUP", "{}").replace(r#""lights""#, r#""post": {"exposure": [[1, -2], [10, 1]]}, "lights""#));
+    assert!(lit(px(&render_rgb(&e, &scene, 10), 64, 32, 24)) > lit(px(&render_rgb(&e, &scene, 1), 64, 32, 24)));
+}
+
+#[test]
+fn keyed_world_and_material_colours_change_over_frames() {
+    let mut scene = cube_scene();
+    scene.mats[0].name = "leaf".into();
+    let s = shot(&STILL.replace("GROUP", "{}").replace(
+        r#""lights""#,
+        r#""world": {"color": [[1, [0.2, 0.4, 0.2]], [10, [0.4, 0.3, 0.1]]]},
+           "materials": {"leaf": {"color": [[1, [0.2, 0.6, 0.2]], [10, [0.7, 0.4, 0.1]]]}}, "lights""#,
+    ));
+    scene.sky = sculta_cine::sky::Sky::build(s.world.as_ref().unwrap(), [0.0; 3], std::path::Path::new("."), 1.0).unwrap();
+    let (a, b) = (render_rgb(&s, &scene, 1), render_rgb(&s, &scene, 10));
+    let (bg0, bg1) = (px(&a, 64, 2, 2), px(&b, 64, 2, 2));
+    assert!(bg0[1] > bg0[0] && bg1[0] > bg1[1], "sky green then brown: {bg0:?} {bg1:?}");
+    let (c0, c1) = (px(&a, 64, 32, 24), px(&b, 64, 32, 24));
+    assert!(c0[1] > c0[0] && c1[0] > c1[1], "leaf green then autumn: {c0:?} {c1:?}");
+}
