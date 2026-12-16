@@ -58,9 +58,10 @@ pub struct Shot {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct World {
-    /// Display sRGB colour.
+    /// Display sRGB colour (constant or keyed). Keyed, the whole sky is tinted by
+    /// the ratio of the colour at each frame to its colour on the first frame.
     #[serde(default)]
-    pub color: Option<V3>,
+    pub color: Option<Track>,
     /// An equirectangular PNG (Z up, +X at the centre column), relative to `root`.
     #[serde(default)]
     pub image: Option<String>,
@@ -72,9 +73,10 @@ pub struct World {
     pub nebula: Vec<Nebula>,
     #[serde(default)]
     pub stars: Option<Stars>,
-    /// Linear ambient light; defaults to the world's average colour.
+    /// Linear ambient light (constant or keyed); defaults to the world's average colour,
+    /// following the `color` tint.
     #[serde(default)]
-    pub ambient: Option<V3>,
+    pub ambient: Option<Track>,
 }
 
 fn one() -> f32 {
@@ -128,20 +130,20 @@ pub struct Light {
     pub kind: String,
     /// Sun orientation as XYZ Euler degrees; it shines down its local -Z (as in Blender).
     #[serde(default)]
-    pub rot: Option<V3>,
+    pub rot: Option<Track>,
     /// The direction the sun's light travels; the alternative to `rot`.
     #[serde(default)]
-    pub dir: Option<V3>,
+    pub dir: Option<Track>,
     /// Point light position (in `group` space if given).
     #[serde(default)]
     pub pos: Option<Track>,
     #[serde(default)]
     pub group: Option<String>,
-    /// Linear RGB.
-    #[serde(default = "white")]
-    pub color: V3,
-    /// Sun: irradiance (Blender's Strength, W/m^2). Point: power in W (Blender's Power).
-    pub energy: f32,
+    /// Linear RGB (constant or keyed).
+    #[serde(default = "white_track")]
+    pub color: Track,
+    /// Sun: irradiance (Blender's Strength, W/m^2). Point: power in W (Blender's Power). Constant or keyed.
+    pub energy: Scalar,
     /// Suns cast shadow-mapped shadows unless this is false.
     #[serde(default = "yes")]
     pub shadow: bool,
@@ -149,6 +151,10 @@ pub struct Light {
 
 fn sun() -> String {
     "sun".into()
+}
+
+fn white_track() -> Track {
+    Track::Const([1.0; 3])
 }
 
 fn white() -> V3 {
@@ -293,9 +299,9 @@ fn proc_octaves() -> u32 {
 pub struct MatOverride {
     #[serde(default)]
     pub procedural: Option<Procedural>,
-    /// Display sRGB colour.
+    /// Display sRGB colour (constant or keyed).
     #[serde(default)]
-    pub color: Option<V3>,
+    pub color: Option<Track>,
     #[serde(default)]
     pub roughness: Option<f32>,
     #[serde(default)]
@@ -344,6 +350,17 @@ pub struct Group {
     /// XYZ Euler angles in degrees (Blender's default rotation mode).
     #[serde(default)]
     pub rot: Option<Track>,
+    /// Uniform scale about the group's origin (its pivot), constant or keyed. Inherited by children.
+    #[serde(default)]
+    pub scale: Option<Scalar>,
+    /// Shown or hidden: `true`/`false`, or `[[frame, bool], ...]` steps (each holds until the next).
+    /// Hidden groups draw nothing and cast no shadow. Inherited by children.
+    #[serde(default)]
+    pub visible: Option<Flag>,
+    /// Opacity multiplied into every material of the group's models, constant or keyed.
+    /// Below 1 the group draws blended; below 0.5 it stops casting shadows. Inherited by children.
+    #[serde(default)]
+    pub alpha: Option<Scalar>,
     #[serde(default)]
     pub parent: Option<String>,
 }
@@ -398,7 +415,63 @@ pub enum Track {
     Keys(Vec<(f32, V3)>),
 }
 
+/// A constant number, or `[[frame, value], ...]` keys (linear, held outside).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Scalar {
+    Const(f32),
+    Keys(Vec<(f32, f32)>),
+}
+
+impl Scalar {
+    pub fn at(&self, f: f32) -> f32 {
+        match self {
+            Scalar::Const(v) => *v,
+            Scalar::Keys(keys) => {
+                let Some(first) = keys.first() else { return 0.0 };
+                if f <= first.0 {
+                    return first.1;
+                }
+                for w in keys.windows(2) {
+                    let (a, b) = (&w[0], &w[1]);
+                    if f <= b.0 {
+                        let t = if b.0 > a.0 { (f - a.0) / (b.0 - a.0) } else { 1.0 };
+                        return a.1 + (b.1 - a.1) * t;
+                    }
+                }
+                keys.last().map_or(0.0, |k| k.1)
+            }
+        }
+    }
+
+    pub fn is_keyed(&self) -> bool {
+        matches!(self, Scalar::Keys(_))
+    }
+}
+
+/// A constant bool, or `[[frame, bool], ...]` steps: each value holds from its frame
+/// until the next key; before the first key the first value holds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Flag {
+    Const(bool),
+    Keys(Vec<(f32, bool)>),
+}
+
+impl Flag {
+    pub fn at(&self, f: f32) -> bool {
+        match self {
+            Flag::Const(v) => *v,
+            Flag::Keys(keys) => keys.iter().take_while(|k| k.0 <= f).last().or(keys.first()).is_none_or(|k| k.1),
+        }
+    }
+}
+
 impl Track {
+    pub fn is_keyed(&self) -> bool {
+        matches!(self, Track::Keys(_))
+    }
+
     pub fn at(&self, f: f32) -> V3 {
         match self {
             Track::Const(v) => *v,
@@ -502,10 +575,26 @@ impl Shot {
         for g in chain.iter().rev() {
             let loc = g.loc.as_ref().map_or([0.0; 3], |t| t.at(f));
             let rot = g.rot.as_ref().map_or([0.0; 3], |t| t.at(f));
-            let local = Xform::from_euler_deg(loc, rot, 1.0);
+            let s = g.scale.as_ref().map_or(1.0, |t| t.at(f)).max(0.0);
+            let local = Xform::from_euler_deg(loc, rot, s);
             out = compose(&out, &local);
         }
         out
+    }
+
+    /// The opacity of group `name` at frame `f`: `visible` and `alpha` multiplied up the parent chain.
+    pub fn group_alpha(&self, name: &str, f: f32) -> f32 {
+        let mut a = 1.0;
+        let mut cur = Some(name);
+        for _ in 0..33 {
+            let Some(g) = cur.and_then(|n| self.groups.get(n)) else { break };
+            if g.visible.as_ref().is_some_and(|v| !v.at(f)) {
+                return 0.0;
+            }
+            a *= g.alpha.as_ref().map_or(1.0, |t| t.at(f)).clamp(0.0, 1.0);
+            cur = g.parent.as_deref();
+        }
+        a
     }
 
     pub fn camera_at(&self, f: i32) -> &CameraCut {
@@ -538,17 +627,21 @@ pub struct Post {
     /// `none` or `punchy` (AgX - Punchy).
     #[serde(default = "look_none")]
     pub look: String,
-    /// Stops of exposure.
-    #[serde(default)]
-    pub exposure: f32,
+    /// Stops of exposure, constant or keyed.
+    #[serde(default = "zero")]
+    pub exposure: Scalar,
     #[serde(default)]
     pub bloom: Option<Bloom>,
 }
 
 impl Default for Post {
     fn default() -> Self {
-        Post { view: view_standard(), look: look_none(), exposure: 0.0, bloom: None }
+        Post { view: view_standard(), look: look_none(), exposure: zero(), bloom: None }
     }
+}
+
+fn zero() -> Scalar {
+    Scalar::Const(0.0)
 }
 
 fn view_standard() -> String {

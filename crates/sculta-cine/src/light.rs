@@ -30,25 +30,26 @@ pub fn sun_travel(rot: V3) -> V3 {
     Xform::from_euler_deg([0.0; 3], rot, 1.0).dir([0.0, 0.0, -1.0])
 }
 
-pub fn frame_lights(shot: &Shot, scene: &Scene, view: &View, xf: &[Xform], f: f32, tan: [f32; 2], bufs: &mut Vec<Vec<f32>>) -> Vec<FrameLight> {
+#[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
+pub fn frame_lights(shot: &Shot, scene: &Scene, view: &View, xf: &[Xform], alpha: &[f32], f: f32, tan: [f32; 2], bufs: &mut Vec<Vec<f32>>) -> Vec<FrameLight> {
     let mut out = Vec::with_capacity(shot.lights.len());
     let mut buf_i = 0;
     for l in &shot.lights {
-        let rgb = scale(l.color, l.energy);
+        let rgb = scale(l.color.at(f), l.energy.at(f));
         if l.kind == "point" {
             let p = l.pos.as_ref().map_or([0.0; 3], |t| t.at(f));
             let p = l.group.as_ref().map_or(p, |g| shot.group_xform(g, f).point(p));
             out.push(FrameLight { vec: p, point: true, rgb: scale(rgb, 1.0 / (4.0 * std::f32::consts::PI)), shadow: None });
             continue;
         }
-        let along = norm(l.dir.unwrap_or_else(|| sun_travel(l.rot.unwrap_or([0.0; 3]))));
+        let along = norm(l.dir.as_ref().map_or_else(|| sun_travel(l.rot.as_ref().map_or([0.0; 3], |r| r.at(f))), |d| d.at(f)));
         let shadow = l.shadow.then(|| {
             if bufs.len() <= buf_i {
                 bufs.push(Vec::new());
             }
             let buf = std::mem::take(&mut bufs[buf_i]);
             buf_i += 1;
-            build_shadow(scene, view, xf, along, tan, shot.shadows.size, shot.shadows.distance, buf)
+            build_shadow(scene, view, xf, alpha, along, tan, shot.shadows.size, shot.shadows.distance, buf)
         });
         out.push(FrameLight { vec: scale(along, -1.0), point: false, rgb, shadow });
     }
@@ -69,7 +70,7 @@ pub fn recycle(lights: Vec<FrameLight>, bufs: &mut [Vec<f32>]) {
 }
 
 #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-fn build_shadow(scene: &Scene, view: &View, xf: &[Xform], along: V3, tan: [f32; 2], size: usize, distance: f32, mut depth: Vec<f32>) -> ShadowMap {
+fn build_shadow(scene: &Scene, view: &View, xf: &[Xform], alpha: &[f32], along: V3, tan: [f32; 2], size: usize, distance: f32, mut depth: Vec<f32>) -> ShadowMap {
     let helper = if along[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
     let right = norm(cross(helper, along));
     let up = cross(along, right);
@@ -86,6 +87,9 @@ fn build_shadow(scene: &Scene, view: &View, xf: &[Xform], along: V3, tan: [f32; 
     let mut pts: Vec<[f32; 3]> = Vec::new();
     for (pi, part) in scene.parts.iter().enumerate() {
         let x = &xf[pi];
+        if alpha[pi] < 0.5 || x.scale <= 0.0 {
+            continue;
+        }
         let c = x.point(part.center);
         let r = part.radius * x.scale;
         let (u, v) = (dot(c, right) - origin[0], dot(c, up) - origin[1]);
