@@ -43,11 +43,11 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
         Some([col[x] * z, row[y] * z, z])
     };
     // The spiral before each pixel turns it: direction and distance (0..1) of sample k.
-    let spiral: Vec<(f32, f32, f32)> = (0..n_samples)
+    let spiral: Vec<(f32, f32)> = (0..n_samples)
         .map(|k| {
             let (s, c) = (k as f32 * GOLDEN).sin_cos();
             let r = ((k as f32 + 0.5) / n_samples as f32).sqrt();
-            (c * r, s * r, 0.0)
+            (c * r, s * r)
         })
         .collect();
     let inv_r2 = 1.0 / (ao.radius * ao.radius);
@@ -81,7 +81,7 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
             let (ts, tc) = (ts * reach, tc * reach);
             let (ox, oy) = (x as f32 + 0.5, y as f32 + 0.5);
             let mut occ = 0.0;
-            for &(c, s, _) in &spiral {
+            for &(c, s) in &spiral {
                 // The spiral's direction turned by `turn` and stretched to `reach`.
                 let sx = ox + c * tc - s * ts;
                 let sy = oy + s * tc + c * ts;
