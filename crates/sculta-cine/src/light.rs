@@ -2,7 +2,7 @@
 
 use crate::math::{add, cross, dot, mul, norm, scale, sub, Xform, V3};
 use crate::shot::Shot;
-use crate::{Scene, View};
+use crate::{centres, Scene, View, Welded};
 
 /// A light resolved for one frame.
 pub struct FrameLight {
@@ -14,6 +14,9 @@ pub struct FrameLight {
     pub shadow: Option<ShadowMap>,
 }
 
+/// Depths along a sun's light, on a grid of `size` by `size` texels over the
+/// shadowed region. The grid is cut into tiles that are only drawn when a
+/// look-up first needs them, so memory and time go where something in view is.
 pub struct ShadowMap {
     size: usize,
     right: V3,
@@ -22,7 +25,29 @@ pub struct ShadowMap {
     along: V3,
     origin: [f32; 2],
     texel: f32,
-    depth: Vec<f32>,
+    /// Caster corners in texels (x, y) and depth along the light, and their triangles.
+    verts: Vec<V3>,
+    tris: Vec<[u32; 3]>,
+    /// Per tile, the triangles that touch it: `list[start[t]..start[t + 1]]`.
+    start: Vec<u32>,
+    list: Vec<u32>,
+    tiles: Vec<std::sync::OnceLock<Box<[f32]>>>,
+}
+
+/// Texels along a tile's side.
+const TILE: usize = 64;
+
+/// What can throw and catch shadows in one frame.
+pub(crate) struct Casters<'a> {
+    pub scene: &'a Scene,
+    pub welded: &'a [Welded],
+    pub view: &'a View,
+    /// Tangents of the half angles of view.
+    pub tan: [f32; 2],
+    pub xf: &'a [Xform],
+    pub alpha: &'a [f32],
+    /// Per sub-frame: where each part is, and whether the camera sees it.
+    pub receivers: &'a [(&'a [Xform], &'a [bool])],
 }
 
 /// The direction a sun's light travels for a Blender-style XYZ Euler rotation (local -Z).
@@ -30,88 +55,203 @@ pub fn sun_travel(rot: V3) -> V3 {
     Xform::from_euler_deg([0.0; 3], rot, 1.0).dir([0.0, 0.0, -1.0])
 }
 
-#[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-pub fn frame_lights(shot: &Shot, scene: &Scene, view: &View, xf: &[Xform], alpha: &[f32], f: f32, tan: [f32; 2], bufs: &mut Vec<Vec<f32>>) -> Vec<FrameLight> {
+/// A light at one frame, before any shadow map: what [`FrameLight`] holds, and
+/// whether a sun casts shadows.
+pub(crate) struct LightState {
+    pub vec: V3,
+    pub point: bool,
+    pub rgb: V3,
+    pub shadow: bool,
+}
+
+/// The shot's lights resolved at frame `f`.
+pub(crate) fn light_state(shot: &Shot, f: f32) -> Vec<LightState> {
+    shot.lights
+        .iter()
+        .map(|l| {
+            let rgb = scale(l.color.at(f), l.energy.at(f));
+            if l.kind == "point" {
+                let p = l.pos.as_ref().map_or([0.0; 3], |t| t.at(f));
+                let p = l.group.as_ref().map_or(p, |g| shot.group_xform(g, f).point(p));
+                return LightState { vec: p, point: true, rgb: scale(rgb, 1.0 / (4.0 * std::f32::consts::PI)), shadow: false };
+            }
+            let along = norm(l.dir.as_ref().map_or_else(|| sun_travel(l.rot.as_ref().map_or([0.0; 3], |r| r.at(f))), |d| d.at(f)));
+            LightState { vec: scale(along, -1.0), point: false, rgb, shadow: l.shadow && rgb != [0.0; 3] }
+        })
+        .collect()
+}
+
+/// The shot's lights at frame `f`, with a shadow map per sun, set up on up to `threads` threads.
+pub(crate) fn frame_lights(shot: &Shot, casters: &Casters, f: f32, threads: usize) -> Result<Vec<FrameLight>, String> {
     let mut out = Vec::with_capacity(shot.lights.len());
-    let mut buf_i = 0;
-    for l in &shot.lights {
-        let rgb = scale(l.color.at(f), l.energy.at(f));
-        if l.kind == "point" {
-            let p = l.pos.as_ref().map_or([0.0; 3], |t| t.at(f));
-            let p = l.group.as_ref().map_or(p, |g| shot.group_xform(g, f).point(p));
-            out.push(FrameLight { vec: p, point: true, rgb: scale(rgb, 1.0 / (4.0 * std::f32::consts::PI)), shadow: None });
-            continue;
+    let mut suns = Vec::new();
+    for l in light_state(shot, f) {
+        if l.shadow {
+            suns.push((out.len(), scale(l.vec, -1.0)));
         }
-        let along = norm(l.dir.as_ref().map_or_else(|| sun_travel(l.rot.as_ref().map_or([0.0; 3], |r| r.at(f))), |d| d.at(f)));
-        let shadow = l.shadow.then(|| {
-            if bufs.len() <= buf_i {
-                bufs.push(Vec::new());
-            }
-            let buf = std::mem::take(&mut bufs[buf_i]);
-            buf_i += 1;
-            build_shadow(scene, view, xf, alpha, along, tan, shot.shadows.size, shot.shadows.distance, buf)
-        });
-        out.push(FrameLight { vec: scale(along, -1.0), point: false, rgb, shadow });
+        out.push(FrameLight { vec: l.vec, point: l.point, rgb: l.rgb, shadow: None });
     }
-    out
+    let build = |along: V3| build_shadow(casters, along, shot.shadows.size, shot.shadows.distance);
+    let maps: Vec<Result<ShadowMap, String>> = if threads > 1 {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = suns.iter().map(|&(_, along)| s.spawn(move || build(along))).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("shadow thread panicked".into()))).collect()
+        })
+    } else {
+        suns.iter().map(|&(_, along)| build(along)).collect()
+    };
+    for (&(i, _), map) in suns.iter().zip(maps) {
+        out[i].shadow = Some(map?);
+    }
+    Ok(out)
 }
 
-/// Give the shadow buffers back for reuse next frame.
-pub fn recycle(lights: Vec<FrameLight>, bufs: &mut [Vec<f32>]) {
-    let mut i = 0;
-    for l in lights {
-        if let Some(s) = l.shadow {
-            if i < bufs.len() {
-                bufs[i] = s.depth;
-            }
-            i += 1;
-        }
+/// A part's bounds in a shadow map: texel columns and rows, and depth along the light.
+#[derive(Clone, Copy)]
+struct Reach {
+    lo: V3,
+    hi: V3,
+}
+
+impl Reach {
+    fn new(map: &ShadowMap, centre: V3, radius: f32, texels: f32) -> Reach {
+        let c = map.project(centre);
+        let r = radius / map.texel + texels;
+        Reach { lo: [c[0] - r, c[1] - r, c[2] - radius], hi: [c[0] + r, c[1] + r, c[2] + radius] }
+    }
+
+    fn union(self, o: Reach) -> Reach {
+        Reach { lo: [0, 1, 2].map(|k| self.lo[k].min(o.lo[k])), hi: [0, 1, 2].map(|k| self.hi[k].max(o.hi[k])) }
+    }
+
+    /// Where a caster with these bounds can darken a receiver with bounds `on`.
+    fn shades(self, on: Reach) -> Option<Reach> {
+        let both = Reach { lo: [0, 1, 2].map(|k| self.lo[k].max(on.lo[k])), hi: [0, 1, 2].map(|k| self.hi[k].min(on.hi[k])) };
+        (both.lo[0] <= both.hi[0] && both.lo[1] <= both.hi[1] && self.lo[2] <= on.hi[2]).then_some(both)
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-fn build_shadow(scene: &Scene, view: &View, xf: &[Xform], alpha: &[f32], along: V3, tan: [f32; 2], size: usize, distance: f32, mut depth: Vec<f32>) -> ShadowMap {
+fn build_shadow(c: &Casters, along: V3, size: usize, distance: f32) -> Result<ShadowMap, String> {
     let helper = if along[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
     let right = norm(cross(helper, along));
     let up = cross(along, right);
     let half = 0.5 * distance;
-    let centre = add(view.eye, scale(view.fwd, half));
-    let radius = (half * half + (tan[0] * distance).powi(2) + (tan[1] * distance).powi(2)).sqrt();
+    let centre = add(c.view.eye, scale(c.view.fwd, half));
+    let radius = (half * half + (c.tan[0] * distance).powi(2) + (c.tan[1] * distance).powi(2)).sqrt();
     let texel = 2.0 * radius / size as f32;
     // Snap to whole texels so the map does not shimmer as the camera moves.
     let snap = |v: f32| (v / texel).floor() * texel;
     let origin = [snap(dot(centre, right)) - radius, snap(dot(centre, up)) - radius];
-    depth.clear();
-    depth.resize(size * size, f32::INFINITY);
-    let mut map = ShadowMap { size, right, up, along, origin, texel, depth };
-    let mut pts: Vec<[f32; 3]> = Vec::new();
-    for (pi, part) in scene.parts.iter().enumerate() {
-        let x = &xf[pi];
-        if alpha[pi] < 0.5 || x.scale <= 0.0 {
+    let n = size.div_ceil(TILE);
+    let mut map = ShadowMap {
+        size,
+        right,
+        up,
+        along,
+        origin,
+        texel,
+        verts: Vec::new(),
+        tris: Vec::new(),
+        start: vec![0; n * n + 1],
+        list: Vec::new(),
+        tiles: (0..n * n).map(|_| std::sync::OnceLock::new()).collect(),
+    };
+    let parts = &c.scene.parts;
+    let opaque = |m: u32| c.scene.mats[m as usize].alpha >= 0.5;
+    // Where each part in view can be looked up over the shutter; a look-up spans a few texels.
+    let seen: Vec<Reach> = (0..parts.len())
+        .filter_map(|pi| {
+            c.receivers
+                .iter()
+                .filter(|(_, seen)| seen[pi])
+                .map(|(xf, _)| Reach::new(&map, xf[pi].point(parts[pi].center), parts[pi].radius * xf[pi].scale, 5.0))
+                .reduce(Reach::union)
+        })
+        .collect();
+    for (pi, part) in parts.iter().enumerate() {
+        let x = &c.xf[pi];
+        if c.alpha[pi] < 0.5 || x.scale <= 0.0 || !part.tri_mat.iter().any(|&m| opaque(m)) {
             continue;
         }
-        let c = x.point(part.center);
-        let r = part.radius * x.scale;
-        let (u, v) = (dot(c, right) - origin[0], dot(c, up) - origin[1]);
-        if u + r < 0.0 || v + r < 0.0 || u - r > 2.0 * radius || v - r > 2.0 * radius {
+        let me = Reach::new(&map, x.point(part.center), part.radius * x.scale, 1.0);
+        if !seen.iter().any(|&r| me.shades(r).is_some()) {
             continue;
         }
-        if part.tri_mat.iter().all(|&m| scene.mats[m as usize].alpha < 0.5) {
-            continue;
-        }
-        pts.clear();
-        pts.extend(part.pos.iter().map(|&p| map.project(x.point(p))));
-        for (ti, tri) in pts.chunks_exact(3).enumerate() {
-            if scene.mats[part.tri_mat[ti] as usize].alpha < 0.5 {
-                continue;
+        let first = map.verts.len() as u32;
+        let geo = &c.welded[pi];
+        let at: Vec<V3> = geo.verts.iter().map(|&p| map.project(x.point(p))).collect();
+        map.verts.extend(at);
+        let tris = geo.tris.iter().enumerate().filter(|(ti, _)| opaque(part.tri_mat[*ti])).map(|(_, t)| t.map(|v| v + first));
+        map.tris.extend(tris);
+    }
+    // Bin the triangles by tile: count, then fill.
+    let tiles_of = |t: &[u32; 3]| -> Option<[usize; 4]> {
+        let p = t.map(|v| map.verts[v as usize]);
+        let (x0, x1) = centres(p[0][0], p[1][0], p[2][0], size)?;
+        let (y0, y1) = centres(p[0][1], p[1][1], p[2][1], size)?;
+        Some([x0 / TILE, x1 / TILE, y0 / TILE, y1 / TILE])
+    };
+    let mut count = vec![0u32; n * n];
+    for t in &map.tris {
+        if let Some([x0, x1, y0, y1]) = tiles_of(t) {
+            for ty in y0..=y1 {
+                for tx in x0..=x1 {
+                    count[ty * n + tx] += 1;
+                }
             }
-            raster_depth(&mut map, [tri[0], tri[1], tri[2]]);
         }
     }
-    map
+    for (i, k) in count.iter().enumerate() {
+        map.start[i + 1] = map.start[i] + k;
+    }
+    let total = map.start[n * n] as usize;
+    map.list.try_reserve_exact(total).map_err(|_| format!("not enough memory to bin {total} shadow casters; use fewer --threads"))?;
+    map.list.resize(total, 0);
+    let mut fill = map.start.clone();
+    for (ti, t) in map.tris.iter().enumerate() {
+        if let Some([x0, x1, y0, y1]) = tiles_of(t) {
+            for ty in y0..=y1 {
+                for tx in x0..=x1 {
+                    let at = &mut fill[ty * n + tx];
+                    map.list[*at as usize] = ti as u32;
+                    *at += 1;
+                }
+            }
+        }
+    }
+    Ok(map)
 }
 
 impl ShadowMap {
+    /// Memory held now: casters, bins and the tiles drawn so far.
+    pub(crate) fn bytes(&self) -> usize {
+        let drawn = self.tiles.iter().filter(|t| t.get().is_some()).count();
+        self.verts.len() * 12 + self.tris.len() * 12 + (self.list.len() + self.start.len()) * 4 + drawn * TILE * TILE * 4
+    }
+
+    /// Depths of tile `t`, drawn on first use; `None` where nothing casts.
+    #[inline]
+    fn tile(&self, t: usize) -> Option<&[f32]> {
+        let (a, b) = (self.start[t] as usize, self.start[t + 1] as usize);
+        if a == b {
+            return None;
+        }
+        Some(self.tiles[t].get_or_init(|| {
+            let n = self.size.div_ceil(TILE);
+            let at = [(t % n) * TILE, (t / n) * TILE];
+            let dims = [TILE.min(self.size - at[0]), TILE.min(self.size - at[1])];
+            let mut depth = vec![f32::INFINITY; TILE * TILE].into_boxed_slice();
+            for &ti in &self.list[a..b] {
+                let p = self.tris[ti as usize].map(|v| {
+                    let q = self.verts[v as usize];
+                    [q[0] - at[0] as f32, q[1] - at[1] as f32, q[2]]
+                });
+                raster_depth(&mut depth, dims, p);
+            }
+            depth
+        }))
+    }
+
     #[inline]
     fn project(&self, p: V3) -> [f32; 3] {
         [
@@ -134,10 +274,18 @@ impl ShadowMap {
         let s = self.size;
         let mut acc = 0.0;
         // Bilinear PCF over a 3x3 footprint.
-        let tap = |xx: usize, yy: usize| -> f32 {
-            let xx = xx.min(s - 1);
-            let yy = yy.min(s - 1);
-            if q[2] - bias > self.depth[yy * s + xx] { 0.0 } else { 1.0 }
+        let n = s.div_ceil(TILE);
+        let mut last = (usize::MAX, None);
+        let mut tap = |xx: usize, yy: usize| -> f32 {
+            let (xx, yy) = (xx.min(s - 1), yy.min(s - 1));
+            let t = (yy / TILE) * n + xx / TILE;
+            if last.0 != t {
+                last = (t, self.tile(t));
+            }
+            match last.1 {
+                Some(d) if q[2] - bias > d[(yy % TILE) * TILE + xx % TILE] => 0.0,
+                _ => 1.0,
+            }
         };
         let mut grid = [[0.0f32; 4]; 4];
         for (j, row) in grid.iter_mut().enumerate() {
@@ -156,17 +304,15 @@ impl ShadowMap {
     }
 }
 
-fn raster_depth(m: &mut ShadowMap, p: [[f32; 3]; 3]) {
+/// Draw a triangle (texel x, y and depth) into a tile of `dims` texels, keeping the nearest depth.
+fn raster_depth(depth: &mut [f32], dims: [usize; 2], p: [V3; 3]) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     if area.abs() < 1e-12 {
         return;
     }
+    let Some((x0, x1)) = centres(p[0][0], p[1][0], p[2][0], dims[0]) else { return };
+    let Some((y0, y1)) = centres(p[0][1], p[1][1], p[2][1], dims[1]) else { return };
     let inv = 1.0 / area;
-    let s = m.size as isize;
-    let x0 = (p.iter().map(|v| v[0]).fold(f32::MAX, f32::min).floor() as isize).max(0);
-    let x1 = (p.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil() as isize).min(s - 1);
-    let y0 = (p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor() as isize).max(0);
-    let y1 = (p.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil() as isize).min(s - 1);
     let edge = |a: [f32; 3], c: [f32; 3], x: f32, y: f32| (c[0] - a[0]) * (y - a[1]) - (c[1] - a[1]) * (x - a[0]);
     for y in y0..=y1 {
         let py = y as f32 + 0.5;
@@ -179,13 +325,16 @@ fn raster_depth(m: &mut ShadowMap, p: [[f32; 3]; 3]) {
                 continue;
             }
             let d = w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2];
-            let i = y as usize * m.size + x as usize;
-            if d < m.depth[i] {
-                m.depth[i] = d;
+            let i = y * TILE + x;
+            if d < depth[i] {
+                depth[i] = d;
             }
         }
     }
 }
+
+/// Scene-linear light too faint to change an 8-bit pixel at ordinary exposures.
+const FAINT: f32 = 1e-5;
 
 /// Surface inputs for [`shade`], in linear RGB.
 pub struct Surface {
@@ -195,20 +344,28 @@ pub struct Surface {
     pub ao: f32,
 }
 
-/// Principled-style direct light: Lambert diffuse plus GGX specular, and a flat ambient term.
-pub fn shade(s: &Surface, p: V3, n: V3, v: V3, lights: &[FrameLight], ambient: V3) -> V3 {
+/// Principled-style light: a flat ambient term, then direct light with Lambert
+/// diffuse plus GGX specular. Returned apart, as occlusion treats them differently.
+pub fn shade(s: &Surface, p: V3, n: V3, v: V3, lights: &[FrameLight], ambient: V3) -> (V3, V3) {
     let f0 = add(scale([0.04; 3], 1.0 - s.metallic), scale(s.base, s.metallic));
     let diff = scale(s.base, (1.0 - s.metallic) / std::f32::consts::PI);
     let a = (s.roughness * s.roughness).max(0.002);
     let a2 = a * a;
     let nv = dot(n, v).max(1e-4);
-    let mut col = add(mul(scale(s.base, 1.0 - s.metallic), ambient), mul(f0, scale(ambient, 0.5)));
-    col = scale(col, s.ao);
+    let amb = scale(add(mul(scale(s.base, 1.0 - s.metallic), ambient), mul(f0, scale(ambient, 0.5))), s.ao);
+    let mut col = [0.0; 3];
+    // Most the specular lobe can send back per unit of light, to skip lamps too far to matter.
+    let k2 = 0.25 * a2;
+    let peak = 1.0 + 1.0 / (4.0 * k2 * std::f32::consts::PI * a2);
     for l in lights {
         let (ldir, rgb) = if l.point {
             let d = sub(l.vec, p);
             let r2 = dot(d, d).max(1e-4);
-            (scale(d, 1.0 / r2.sqrt()), scale(l.rgb, 1.0 / r2))
+            let rgb = scale(l.rgb, 1.0 / r2);
+            if rgb[0].max(rgb[1]).max(rgb[2]) * peak < FAINT {
+                continue;
+            }
+            (scale(d, 1.0 / r2.sqrt()), rgb)
         } else {
             (l.vec, l.rgb)
         };
@@ -234,5 +391,5 @@ pub fn shade(s: &Surface, p: V3, n: V3, v: V3, lights: &[FrameLight], ambient: V
         let brdf = add(scale(diff, kd), spec);
         col = add(col, scale(mul(brdf, rgb), nl * vis));
     }
-    col
+    (amb, col)
 }

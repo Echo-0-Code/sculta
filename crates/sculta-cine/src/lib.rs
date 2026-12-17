@@ -2,16 +2,20 @@
 //! of a camera track (with keyed part transforms) in one process.
 //!
 //! The renderer is a CPU visibility-buffer rasteriser: each frame first records,
-//! per pixel, the nearest triangle and its barycentrics, then shades each pixel
-//! once. Frames render in parallel on all cores.
+//! per pixel, the nearest triangle and its barycentrics, then shades what is
+//! visible, sharing colours between sub-frames (`reuse`). Frames render in
+//! parallel; with more threads than frames, each frame is split into bands.
 
 pub mod atmos;
 pub mod light;
+pub mod keys;
 pub mod math;
 pub mod post;
+mod reuse;
 pub mod shot;
 pub mod sky;
 pub mod tex;
+pub mod timing;
 
 use math::{add, cross, dot, norm, scale, sub, Xform, V3};
 use sculta_core::mesh::PolyMesh;
@@ -19,6 +23,7 @@ use shot::Shot;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+use timing::{Stage, Timings};
 
 /// One shaded material, in linear RGB.
 #[derive(Clone, Debug)]
@@ -67,6 +72,8 @@ pub struct Scene {
     pub parts: Vec<Part>,
     pub mats: Vec<Mat>,
     pub sky: sky::Sky,
+    /// The sky image file's contents, hashed (0 without one).
+    pub sky_hash: u64,
 }
 
 pub fn srgb_to_linear(c: f32) -> f32 {
@@ -92,7 +99,7 @@ fn to_v3(p: sculta_core::math::Vec3) -> V3 {
 
 impl Scene {
     pub fn new() -> Self {
-        Scene { parts: Vec::new(), mats: Vec::new(), sky: sky::Sky::flat([0.0; 3]) }
+        Scene { parts: Vec::new(), mats: Vec::new(), sky: sky::Sky::flat([0.0; 3]), sky_hash: 0 }
     }
 
     /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
@@ -224,6 +231,9 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         Some(w) => sky::Sky::build(w, bg, root, shot.frames[0] as f32)?,
         None => sky::Sky::flat(bg),
     };
+    if let Some(img) = shot.world.as_ref().and_then(|w| w.image.as_ref()) {
+        scene.sky_hash = keys::file_hash(&root.join(img));
+    }
     for m in &shot.models {
         let path = root.join(&m.glb);
         let parts = sculta_core::import::read_glb_parts_file(&path, None)
@@ -329,47 +339,86 @@ pub fn view_at_time(shot: &Shot, f: i32, ff: f32, jitter: [f32; 2]) -> View {
     View { eye, right, up, fwd, focal, near: cam.clip[0], far: cam.clip[1], cx: 0.5 * w + jitter[0], cy: 0.5 * h + jitter[1] }
 }
 
-/// Per-thread frame buffers.
+/// The buffers one thread draws into: a band of rows of the frame, with a margin
+/// above and below that is rasterised (occlusion reads it) but not shaded.
+#[derive(Default)]
 struct Target {
     w: usize,
+    /// Rows held, margins included.
     h: usize,
+    /// Frame row of the first row held.
+    top: usize,
+    /// Rows to shade, counted from `top`.
+    rows: std::ops::Range<usize>,
     /// Reciprocal view depth; 0 is empty.
     inv_z: Vec<f32>,
     /// Global triangle index + 1; 0 is background.
     id: Vec<u32>,
     bary: Vec<[f32; 2]>,
-    /// Scratch: view-space corners of the part being drawn.
+    /// Scratch: view-space corners of the part being drawn, and the same projected to `[x, y, 1/z]`.
     vs: Vec<V3>,
+    ps: Vec<V3>,
     /// Linear HDR colour.
     hdr: Vec<V3>,
-    rgb: Vec<u8>,
-    shadow_bufs: Vec<Vec<f32>>,
-    bloom: Vec<Vec<V3>>,
     /// Ambient visibility per pixel.
     ao: Vec<f32>,
-    dof: Vec<V3>,
     accum: Vec<V3>,
     /// Translucent triangles of the current sample: view depth, part, triangle.
     translucent: Vec<(f32, u32, u32)>,
+    cache: reuse::Cache,
+    time: Timings,
 }
 
 impl Target {
-    fn new(w: usize, h: usize) -> Self {
-        Target {
+    /// Size the buffers for frame rows `rows`, with `margin` rows around them.
+    fn fit(&mut self, w: usize, frame_h: usize, rows: std::ops::Range<usize>, margin: usize) {
+        self.w = w;
+        self.top = rows.start.saturating_sub(margin);
+        self.h = (rows.end + margin).min(frame_h) - self.top;
+        self.rows = rows.start - self.top..rows.end - self.top;
+        let n = w * self.h;
+        self.inv_z.resize(n, 0.0);
+        self.id.resize(n, 0);
+        self.bary.resize(n, [0.0; 2]);
+        self.hdr.resize(n, [0.0; 3]);
+        self.accum.clear();
+        self.accum.resize(n, [0.0; 3]);
+    }
+
+    /// Buffer indices of the rows to shade.
+    fn span(&self) -> std::ops::Range<usize> {
+        self.rows.start * self.w..self.rows.end * self.w
+    }
+}
+
+/// One worker's whole-frame buffers, and the bands its frame is drawn in.
+struct Canvas {
+    w: usize,
+    h: usize,
+    bands: Vec<Target>,
+    hdr: Vec<V3>,
+    inv_z: Vec<f32>,
+    rgb: Vec<u8>,
+    bloom: Vec<Vec<V3>>,
+    dof: Vec<V3>,
+    time: Timings,
+}
+
+impl Canvas {
+    /// `threads` threads share each frame.
+    fn new(w: usize, h: usize, threads: usize) -> Self {
+        // More bands than threads, as some rows cost far more than others.
+        let bands = if threads > 1 { (2 * threads).min(h) } else { 1 };
+        Canvas {
             w,
             h,
-            inv_z: vec![0.0; w * h],
-            id: vec![0; w * h],
-            bary: vec![[0.0; 2]; w * h],
-            vs: Vec::new(),
+            bands: (0..bands).map(|_| Target::default()).collect(),
             hdr: vec![[0.0; 3]; w * h],
+            inv_z: vec![0.0; w * h],
             rgb: vec![0; w * h * 3],
-            shadow_bufs: Vec::new(),
             bloom: Vec::new(),
-            ao: Vec::new(),
             dof: Vec::new(),
-            accum: Vec::new(),
-            translucent: Vec::new(),
+            time: Timings::default(),
         }
     }
 }
@@ -382,7 +431,6 @@ pub struct Cv {
     b: V3,
 }
 
-/// Everything a frame needs that does not change between frames.
 /// What changes over a shot besides geometry, resolved for one frame.
 pub struct Look {
     /// Per part: its group's opacity (`visible` x `alpha`).
@@ -393,7 +441,84 @@ pub struct Look {
     pub tint: V3,
     pub ambient: V3,
     pub exposure: f32,
-    fog: Option<atmos::FrameFog>,
+    pub(crate) fog: Option<atmos::FrameFog>,
+}
+
+/// One sub-frame: the camera and parts at its time, and which parts are in view.
+pub(crate) struct Sub {
+    pub view: View,
+    pub xf: Vec<Xform>,
+    pub seen: Vec<bool>,
+}
+
+/// How far a part is, in a sub-frame, from where the frame's middle view has it.
+enum Shift {
+    /// Within a fraction of a pixel.
+    None,
+    /// The transform from this sub-frame's view space to the middle one's.
+    Slides([(V3, f32); 3]),
+    /// So far that light crosses its surface within the shutter: nothing is shared.
+    Far,
+}
+
+/// Below this cosine between normal and view, a spot is side-on and never shares its colour.
+const GRAZING: f32 = 0.35;
+
+/// Pixels a part may slide within half a shutter and still share shading.
+const FAST: f32 = 8.0;
+
+/// Everything about one frame that its bands share.
+struct Frame {
+    /// The camera and parts at the frame's own time, without jitter.
+    mid: Sub,
+    subs: Vec<Sub>,
+    /// The order to draw `subs` in.
+    order: Vec<usize>,
+    look: Look,
+    lights: Vec<light::FrameLight>,
+    /// Stars that any sub-frame can see.
+    stars: Vec<(V3, f32)>,
+}
+
+/// A part's corners welded by position, so each is transformed once.
+pub(crate) struct Welded {
+    pub verts: Vec<V3>,
+    pub tris: Vec<[u32; 3]>,
+}
+
+impl Welded {
+    fn new(pos: &[V3]) -> Self {
+        let mut seen: std::collections::HashMap<[u32; 3], u32> = std::collections::HashMap::with_capacity(pos.len() / 4);
+        let mut verts = Vec::new();
+        let mut at = |p: V3| {
+            *seen.entry(p.map(f32::to_bits)).or_insert_with(|| {
+                verts.push(p);
+                verts.len() as u32 - 1
+            })
+        };
+        let tris = pos.chunks_exact(3).map(|c| [at(c[0]), at(c[1]), at(c[2])]).collect();
+        Welded { verts, tris }
+    }
+
+    /// Weld every part, on all cores.
+    fn all(parts: &[Part]) -> Vec<Welded> {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(p) = parts.get(i) else { return out };
+                out.push((i, Welded::new(&p.pos)));
+            }
+        };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(parts.len());
+        let mut all: Vec<(usize, Welded)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+            handles.into_iter().flat_map(|h| h.join().expect("welding does not panic")).collect()
+        });
+        all.sort_unstable_by_key(|w| w.0);
+        all.into_iter().map(|w| w.1).collect()
+    }
 }
 
 pub struct Renderer<'a> {
@@ -401,17 +526,34 @@ pub struct Renderer<'a> {
     pub scene: &'a Scene,
     /// First global triangle index of each part.
     tri_base: Vec<u32>,
+    welded: Vec<Welded>,
+    /// Unit face normal of every triangle, in its part's space.
+    face_n: Vec<V3>,
+    /// Content hashes for `--changed`.
+    part_hash: Vec<u64>,
+    mat_hash: Vec<u64>,
 }
 
 impl<'a> Renderer<'a> {
     pub fn new(shot: &'a Shot, scene: &'a Scene) -> Self {
+        let face = |c: &[V3]| norm(cross(sub(c[1], c[0]), sub(c[2], c[0])));
+        let mut r = Renderer::bare(shot, scene);
+        r.welded = Welded::all(&scene.parts);
+        r.face_n = scene.parts.iter().flat_map(|p| p.pos.chunks_exact(3).map(face)).collect();
+        r
+    }
+
+    /// A renderer that can work out frame keys but not draw.
+    pub fn bare(shot: &'a Shot, scene: &'a Scene) -> Self {
         let mut tri_base = Vec::with_capacity(scene.parts.len());
         let mut n = 0u32;
         for p in &scene.parts {
             tri_base.push(n);
             n += p.tri_mat.len() as u32;
         }
-        Renderer { shot, scene, tri_base }
+        let part_hash = scene.parts.iter().map(keys::part_hash).collect();
+        let mat_hash = scene.mats.iter().map(keys::mat_hash).collect();
+        Renderer { shot, scene, tri_base, welded: Vec::new(), face_n: Vec::new(), part_hash, mat_hash }
     }
 
     /// Keyed group opacity, material colours, sky tint, ambient and exposure at frame `f`.
@@ -465,131 +607,247 @@ impl<'a> Renderer<'a> {
             .collect()
     }
 
-    /// Render frame `f` into `t.rgb` (8-bit sRGB).
-    /// Render frame `f`: `samples` jittered sub-frames spread over the shutter, averaged in HDR.
-    fn render_into(&self, f: i32, t: &mut Target) {
-        let n = self.shot.samples.max(1);
-        // Lights and shadow maps once per frame, at the frame's own time.
-        let view = view_at(self.shot, f);
-        let xf = self.part_xforms(f as f32);
-        let tan = [0.5 * t.w as f32 / view.focal, 0.5 * t.h as f32 / view.focal];
-        let mut bufs = std::mem::take(&mut t.shadow_bufs);
-        let look = self.look_at(f as f32);
-        let lights = light::frame_lights(self.shot, self.scene, &view, &xf, &look.alpha, f as f32, tan, &mut bufs);
-        if n == 1 {
-            self.render_sample(f, f as f32, [0.0; 2], &lights, &look, t);
-        } else {
-            t.accum.clear();
-            t.accum.resize(t.w * t.h, [0.0; 3]);
-            for k in 0..n {
-                let time = f as f32 + self.shot.shutter * ((k as f32 + 0.5) / n as f32 - 0.5);
-                let jitter = [halton(k + 1, 2) - 0.5, halton(k + 1, 3) - 0.5];
-                self.render_sample(f, time, jitter, &lights, &look, t);
-                for (a, c) in t.accum.iter_mut().zip(&t.hdr) {
-                    *a = add(*a, *c);
+    /// Which parts the camera can see: opaque enough, and their bounding sphere touches the view.
+    fn seen(&self, view: &View, xf: &[Xform], look: &Look) -> Vec<bool> {
+        let tan_x = 0.5 * self.shot.width as f32 / view.focal;
+        let tan_y = 0.5 * self.shot.height as f32 / view.focal;
+        let sx = (1.0 + tan_x * tan_x).sqrt();
+        let sy = (1.0 + tan_y * tan_y).sqrt();
+        self.scene
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(pi, part)| {
+                let x = &xf[pi];
+                if look.alpha[pi] <= 1e-4 || x.scale <= 0.0 {
+                    return false;
                 }
-            }
-            let inv = 1.0 / n as f32;
-            for (c, a) in t.hdr.iter_mut().zip(&t.accum) {
+                let c = sub(x.point(part.center), view.eye);
+                let r = part.radius * x.scale;
+                let (vx, vy, vz) = (dot(c, view.right), dot(c, view.up), dot(c, view.fwd));
+                vz + r >= view.near && vz - r <= view.far && vx.abs() - tan_x * vz <= r * sx && vy.abs() - tan_y * vz <= r * sy
+            })
+            .collect()
+    }
+
+    pub(crate) fn sub_frame(&self, f: i32, time: f32, jitter: [f32; 2], look: &Look) -> Sub {
+        let view = view_at_time(self.shot, f, time, jitter);
+        let xf = self.part_xforms(time);
+        let seen = self.seen(&view, &xf, look);
+        Sub { view, xf, seen }
+    }
+
+    /// Everything the bands of frame `f` share. Lights and shadow maps are
+    /// resolved once, at the frame's own time.
+    fn prepare(&self, f: i32, threads: usize, t: &mut Canvas) -> Result<Frame, String> {
+        let mut clock = Instant::now();
+        let shot = self.shot;
+        let n = shot.samples.max(1);
+        let look = self.look_at(f as f32);
+        let mid = self.sub_frame(f, f as f32, [0.0; 2], &look);
+        let jitter: Vec<[f32; 2]> = match n {
+            1 => vec![[0.0; 2]],
+            _ => (0..n).map(|k| [halton(k + 1, 2) - 0.5, halton(k + 1, 3) - 0.5]).collect(),
+        };
+        let subs: Vec<Sub> = jitter
+            .iter()
+            .enumerate()
+            .map(|(k, &j)| {
+                let time = if n == 1 { f as f32 } else { f as f32 + shot.shutter * ((k as f32 + 0.5) / n as f32 - 0.5) };
+                self.sub_frame(f, time, j, &look)
+            })
+            .collect();
+        let order = reuse::spread_order(&jitter);
+        // Stars inside the cone around the image corners, widened by how far the camera turns.
+        let tan = [0.5 * t.w as f32 / mid.view.focal, 0.5 * t.h as f32 / mid.view.focal];
+        let corner = (tan[0].hypot(tan[1]) * 1.01 + 2.0 / mid.view.focal).atan();
+        let turn = subs.iter().map(|s| math::len(sub(s.view.fwd, mid.view.fwd))).fold(0.0, f32::max);
+        let least = (corner + 1.1 * turn).min(3.1).cos();
+        let stars = self.scene.sky.stars.iter().copied().filter(|&(d, _)| dot(d, mid.view.fwd) >= least).collect();
+        t.time.lap(Stage::Setup, &mut clock);
+        let receivers: Vec<(&[Xform], &[bool])> = subs.iter().map(|s| (&s.xf[..], &s.seen[..])).collect();
+        let casters = light::Casters {
+            scene: self.scene,
+            welded: &self.welded,
+            view: &mid.view,
+            tan,
+            xf: &mid.xf,
+            alpha: &look.alpha,
+            receivers: &receivers,
+        };
+        let lights = light::frame_lights(shot, &casters, f as f32, threads)?;
+        t.time.lap(Stage::Shadows, &mut clock);
+        Ok(Frame { mid, subs, order, look, lights, stars })
+    }
+
+    /// Render frame `f` into `t.rgb` (8-bit sRGB) on `threads` threads: `samples`
+    /// jittered sub-frames spread over the shutter, averaged in HDR.
+    fn render_into(&self, f: i32, threads: usize, t: &mut Canvas) -> Result<(), String> {
+        let frame = self.prepare(f, threads, t)?;
+        let (w, h) = (t.w, t.h);
+        let margin = if self.shot.ao.is_some() { atmos::reach_px(h).ceil() as usize + 2 } else { 0 };
+        let count = t.bands.len();
+        // Each band draws itself, then hands its rows to the frame.
+        let mut jobs = Vec::with_capacity(count);
+        let (mut hdr, mut inv_z) = (&mut t.hdr[..], &mut t.inv_z[..]);
+        for (i, band) in t.bands.iter_mut().enumerate() {
+            let rows = h * i / count..h * (i + 1) / count;
+            let (a, rest) = hdr.split_at_mut(rows.len() * w);
+            let (b, rest_z) = inv_z.split_at_mut(rows.len() * w);
+            (hdr, inv_z) = (rest, rest_z);
+            jobs.push((band, rows, a, b));
+        }
+        let jobs = std::sync::Mutex::new(jobs);
+        let work = || loop {
+            let job = jobs.lock().ok().and_then(|mut j| j.pop());
+            let Some((band, rows, hdr, inv_z)) = job else { return };
+            band.fit(w, h, rows, margin);
+            self.render_band(&frame, band);
+            let span = band.span();
+            let inv = 1.0 / frame.subs.len() as f32;
+            for (c, a) in hdr.iter_mut().zip(&band.accum[span.clone()]) {
                 *c = scale(*a, inv);
             }
+            inv_z.copy_from_slice(&band.inv_z[span]);
+        };
+        if count == 1 {
+            work();
+        } else {
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(work);
+                }
+            });
         }
-        light::recycle(lights, &mut bufs);
-        t.shadow_bufs = bufs;
+        drop(jobs);
+        for b in &mut t.bands {
+            t.time.merge(&std::mem::take(&mut b.time));
+        }
+        let mut clock = Instant::now();
+        t.time.shadow_bytes = frame.lights.iter().filter_map(|l| l.shadow.as_ref()).map(light::ShadowMap::bytes).sum();
+        drop(frame.lights);
         let cam = self.shot.camera_at(f);
         if let (Some(focus), Some(aperture)) = (&cam.focus, &cam.aperture) {
             // Depth is the last sub-frame's, within a pixel of the average.
-            atmos::depth_of_field(&mut t.hdr, &t.inv_z, t.w, t.h, view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof);
+            atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof);
         }
-        self.resolve(t, look.exposure);
+        self.resolve(t, frame.look.exposure);
+        t.time.lap(Stage::Post, &mut clock);
+        Ok(())
     }
 
-    fn render_sample(&self, f: i32, time: f32, jitter: [f32; 2], lights: &[light::FrameLight], look: &Look, t: &mut Target) {
-        let view = view_at_time(self.shot, f, time, jitter);
-        let xf = self.part_xforms(time);
+    /// Sum every sub-frame of `t`'s rows into `t.accum`.
+    fn render_band(&self, frame: &Frame, t: &mut Target) {
+        // Row 0 of the band's buffers is frame row `top`.
+        let top = t.top as f32;
+        let shift = |v: &View| View { cy: v.cy - top, ..*v };
+        let mid = shift(&frame.mid.view);
+        let views: Vec<View> = frame.subs.iter().map(|s| shift(&s.view)).collect();
+        t.cache.reset(if self.reuses(frame) { t.w * t.h } else { 0 });
+        for &k in &frame.order {
+            let (view, s) = (&views[k], &frame.subs[k]);
+            let mut clock = Instant::now();
+            self.raster_parts(view, s, &frame.look, t);
+            t.time.lap(Stage::Raster, &mut clock);
+            if let Some(ao) = &self.shot.ao {
+                let seed = (view.cx - mid.cx) * 0.37 + (view.cy - mid.cy) * 0.71;
+                let rows = atmos::Rows { shade: t.rows.clone(), top: t.top, frame_h: self.shot.height };
+                atmos::occlusion(ao, &t.inv_z, t.w, t.h, rows, view, seed, &mut t.ao);
+                t.time.lap(Stage::Occlusion, &mut clock);
+            }
+            self.shade(view, &mid, s, frame, t);
+            t.time.lap(Stage::Shade, &mut clock);
+            self.splat_stars(view, frame, t);
+            t.time.lap(Stage::Stars, &mut clock);
+            self.translucent_pass(view, &s.xf, &frame.lights, &frame.look, t);
+            t.time.lap(Stage::Translucent, &mut clock);
+            let span = t.span();
+            for (a, c) in t.accum[span.clone()].iter_mut().zip(&t.hdr[span]) {
+                *a = add(*a, *c);
+            }
+            t.time.lap(Stage::Post, &mut clock);
+        }
+    }
+
+    /// Whether sub-frames share shading.
+    fn reuses(&self, frame: &Frame) -> bool {
+        self.shot.shading == "adaptive" && frame.subs.len() > 4
+    }
+
+    /// Fill the visibility buffer, and list the translucent triangles.
+    fn raster_parts(&self, view: &View, s: &Sub, look: &Look, t: &mut Target) {
         t.inv_z.fill(0.0);
         t.id.fill(0);
         t.translucent.clear();
         let (cx, cy) = (view.cx, view.cy);
-        let tan_x = 0.5 * t.w as f32 / view.focal;
-        let tan_y = 0.5 * t.h as f32 / view.focal;
+        let proj = |p: V3| {
+            let iz = 1.0 / p[2];
+            [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
+        };
         for (pi, part) in self.scene.parts.iter().enumerate() {
-            let x = &xf[pi];
+            if !s.seen[pi] {
+                continue;
+            }
+            let x = &s.xf[pi];
             let faded = look.alpha[pi] < 0.995;
-            if look.alpha[pi] <= 1e-4 || x.scale <= 0.0 {
-                continue;
-            }
-            // Bounding-sphere frustum test.
-            let c = sub(x.point(part.center), view.eye);
-            let r = part.radius * x.scale;
-            let (vx, vy, vz) = (dot(c, view.right), dot(c, view.up), dot(c, view.fwd));
-            if vz + r < view.near || vz - r > view.far {
-                continue;
-            }
-            let sx = (1.0 + tan_x * tan_x).sqrt();
-            let sy = (1.0 + tan_y * tan_y).sqrt();
-            if vx.abs() - tan_x * vz > r * sx || vy.abs() - tan_y * vz > r * sy {
-                continue;
-            }
+            let geo = &self.welded[pi];
+            // Model space straight to view space.
+            let off = sub(x.t, view.eye);
+            let axes = [view.right, view.up, view.fwd].map(|a| {
+                let col = |j: usize| (x.rot[0][j] * a[0] + x.rot[1][j] * a[1] + x.rot[2][j] * a[2]) * x.scale;
+                ([col(0), col(1), col(2)], dot(off, a))
+            });
             let mut vs = std::mem::take(&mut t.vs);
+            let mut ps = std::mem::take(&mut t.ps);
             vs.clear();
-            vs.extend(part.pos.iter().map(|&p| {
-                let d = sub(x.point(p), view.eye);
-                [dot(d, view.right), dot(d, view.up), dot(d, view.fwd)]
-            }));
+            vs.extend(geo.verts.iter().map(|&p| axes.map(|(a, d)| dot(a, p) + d)));
+            ps.clear();
+            ps.extend(vs.iter().map(|&p| proj(p)));
             let base = self.tri_base[pi];
-            for ti in 0..part.tri_mat.len() {
+            for (ti, &[a, b, c]) in geo.tris.iter().enumerate() {
+                let (a, b, c) = (a as usize, b as usize, c as usize);
+                let (za, zb, zc) = (vs[a][2], vs[b][2], vs[c][2]);
+                let nearest = za.min(zb).min(zc);
+                if za.max(zb).max(zc) < view.near || nearest > view.far {
+                    continue;
+                }
                 let mat = &self.scene.mats[part.tri_mat[ti] as usize];
-                let ds = mat.double_sided;
-                let tri = [vs[3 * ti], vs[3 * ti + 1], vs[3 * ti + 2]];
-                if tri.iter().all(|p| p[2] < view.near) || tri.iter().all(|p| p[2] > view.far) {
-                    continue;
-                }
                 if faded || mat.is_translucent() {
-                    let depth = (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0;
-                    t.translucent.push((depth, pi as u32, ti as u32));
+                    t.translucent.push(((za + zb + zc) / 3.0, pi as u32, ti as u32));
                     continue;
                 }
+                let ds = mat.double_sided;
                 let id = base + ti as u32 + 1;
+                if nearest >= view.near {
+                    raster(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds);
+                    continue;
+                }
                 let cv = [
-                    Cv { p: tri[0], b: [1.0, 0.0, 0.0] },
-                    Cv { p: tri[1], b: [0.0, 1.0, 0.0] },
-                    Cv { p: tri[2], b: [0.0, 0.0, 1.0] },
+                    Cv { p: vs[a], b: [1.0, 0.0, 0.0] },
+                    Cv { p: vs[b], b: [0.0, 1.0, 0.0] },
+                    Cv { p: vs[c], b: [0.0, 0.0, 1.0] },
                 ];
+                // Sutherland-Hodgman against the near plane.
                 let mut poly: smallpoly::Poly = smallpoly::Poly::new();
-                if tri.iter().all(|p| p[2] >= view.near) {
-                    poly.extend(cv);
-                } else {
-                    // Sutherland-Hodgman against the near plane.
-                    for i in 0..3 {
-                        let (a, b) = (cv[i], cv[(i + 1) % 3]);
-                        let (ina, inb) = (a.p[2] >= view.near, b.p[2] >= view.near);
-                        if ina {
-                            poly.push(a);
-                        }
-                        if ina != inb {
-                            let s = (view.near - a.p[2]) / (b.p[2] - a.p[2]);
-                            poly.push(Cv { p: math::lerp(a.p, b.p, s), b: math::lerp(a.b, b.b, s) });
-                        }
+                for i in 0..3 {
+                    let (a, b) = (cv[i], cv[(i + 1) % 3]);
+                    let (ina, inb) = (a.p[2] >= view.near, b.p[2] >= view.near);
+                    if ina {
+                        poly.push(a);
+                    }
+                    if ina != inb {
+                        let s = (view.near - a.p[2]) / (b.p[2] - a.p[2]);
+                        poly.push(Cv { p: math::lerp(a.p, b.p, s), b: math::lerp(a.b, b.b, s) });
                     }
                 }
-                let proj = |c: &Cv| {
-                    let iz = 1.0 / c.p[2];
-                    [cx + c.p[0] * view.focal * iz, cy - c.p[1] * view.focal * iz, iz]
-                };
-                let p0 = proj(&poly[0]);
+                let p0 = proj(poly[0].p);
                 for k in 1..poly.len().saturating_sub(1) {
-                    let (p1, p2) = (proj(&poly[k]), proj(&poly[k + 1]));
-                    raster(t, [p0, p1, p2], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds);
+                    raster(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds);
                 }
             }
             t.vs = vs;
+            t.ps = ps;
         }
-        if let Some(ao) = &self.shot.ao {
-            atmos::occlusion(ao, &t.inv_z, t.w, t.h, &view, jitter[0] * 0.37 + jitter[1] * 0.71, &mut t.ao);
-        }
-        self.shade(&view, &xf, lights, look, t);
-        self.translucent_pass(&view, &xf, lights, look, t);
     }
 
     /// Blend translucent triangles back to front over the shaded opaque image.
@@ -642,7 +900,8 @@ impl<'a> Renderer<'a> {
                     n = scale(n, -1.0);
                 }
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
-                let mut col = add(light::shade(&surf, p, n, v, lights, sky_ambient), m.emissive);
+                let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
+                let mut col = add(add(amb, direct), m.emissive);
                 if let Some(fog) = &look.fog {
                     let d = sub(p, view.eye);
                     col = fog.apply(col, view.eye, norm(d), math::len(d));
@@ -659,104 +918,218 @@ impl<'a> Renderer<'a> {
         (pi, (g - self.tri_base[pi]) as usize)
     }
 
-    fn shade(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], look: &Look, t: &mut Target) {
-        let sky = &self.scene.sky;
+    /// How each part gets from sub-frame `s` to the frame's middle view.
+    fn to_middle(&self, view: &View, s: &Sub, frame: &Frame) -> Vec<Shift> {
+        let mid = &frame.mid;
+        (0..self.scene.parts.len())
+            .map(|pi| {
+                let (x, y) = (&s.xf[pi], &mid.xf[pi]);
+                if !s.seen[pi] || x.scale <= 0.0 {
+                    return Shift::Far;
+                }
+                // World space now to world space at the middle: y after the inverse of x.
+                let ratio = y.scale / x.scale;
+                let col = |m: &Xform, j: usize| [m.rot[0][j], m.rot[1][j], m.rot[2][j]];
+                let turn = |v: V3| {
+                    let model = [dot(col(x, 0), v), dot(col(x, 1), v), dot(col(x, 2), v)];
+                    scale(y.dir(model), ratio)
+                };
+                let axes = [turn(view.right), turn(view.up), turn(view.fwd)];
+                // Where this sub-frame's eye lands, seen from the middle eye.
+                let off = sub(add(turn(sub(view.eye, x.t)), y.t), mid.view.eye);
+                let m = [mid.view.right, mid.view.up, mid.view.fwd].map(|a| ([dot(a, axes[0]), dot(a, axes[1]), dot(a, axes[2])], dot(a, off)));
+                // A bound on the shift on screen over the part's bounding sphere.
+                let part = &self.scene.parts[pi];
+                let c = sub(x.point(part.center), view.eye);
+                let c = [dot(c, view.right), dot(c, view.up), dot(c, view.fwd)];
+                let r = part.radius * x.scale;
+                let moved = math::len(sub(m.map(|(a, d)| dot(a, c) + d), c));
+                let mut spin = 0.0f32;
+                for (i, (a, _)) in m.iter().enumerate() {
+                    for (j, v) in a.iter().enumerate() {
+                        spin += (v - if i == j { 1.0 } else { 0.0 }).powi(2);
+                    }
+                }
+                let corner = 0.5 * (self.shot.width as f32).hypot(self.shot.height as f32) / view.focal;
+                let shift = (moved + spin.sqrt() * r) * (1.0 + corner) * view.focal / (c[2] - r).max(view.near);
+                if shift <= 0.25 {
+                    Shift::None
+                } else if shift <= FAST {
+                    Shift::Slides(m)
+                } else {
+                    Shift::Far
+                }
+            })
+            .collect()
+    }
+
+    /// Ambient and direct light at a point of triangle `ti` of part `pi`, emission left out,
+    /// and whether the surface is seen side-on there (where Fresnel swings fastest).
+    #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
+    fn surface(&self, view: &View, xp: &Xform, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
+        let (look, inv_f) = (&frame.look, 1.0 / view.focal);
+        let part = &self.scene.parts[pi];
+        let b0 = 1.0 - b1 - b2;
+        let k = 3 * ti;
+        let lerp3 = |a: V3, b: V3, c: V3| add(add(scale(a, b0), scale(b, b1)), scale(c, b2));
+        let mut n = norm(xp.dir(lerp3(part.nrm[k], part.nrm[k + 1], part.nrm[k + 2])));
+        let lp = lerp3(part.pos[k], part.pos[k + 1], part.pos[k + 2]);
+        let p = xp.point(lp);
+        let v = scale(ray, -1.0);
+        if dot(n, v) < 0.0 {
+            n = scale(n, -1.0);
+        }
+        let mi = part.tri_mat[ti] as usize;
+        let m = &self.scene.mats[mi];
+        let mut surf = light::Surface { base: look.base[mi], metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
+        if let Some(maps) = &m.maps {
+            let uv0 = part.uv[k];
+            let (u1, u2) = (part.uv[k + 1], part.uv[k + 2]);
+            let uv = [
+                uv0[0] * b0 + u1[0] * b1 + u2[0] * b2,
+                uv0[1] * b0 + u1[1] * b1 + u2[1] * b2,
+            ];
+            let dist = math::len(sub(p, view.eye));
+            let texels = part.uv_density[ti] * maps.width() as f32 * dist * inv_f / dot(n, v).max(0.25);
+            let lod = texels.max(1e-6).log2();
+            let got = maps.sample(uv, lod);
+            if let Some(b) = got.base {
+                surf.base = b;
+            }
+            surf.roughness = got.roughness.unwrap_or(surf.roughness);
+            surf.metallic = got.metallic.unwrap_or(surf.metallic);
+            surf.ao = got.ao.unwrap_or(surf.ao);
+            if let Some(c) = got.normal {
+                let tn = [2.0 * c[0] - 1.0, 2.0 * c[1] - 1.0, 2.0 * c[2] - 1.0];
+                let tt = norm(xp.dir(part.tan[ti]));
+                let tt = norm(sub(tt, scale(n, dot(n, tt))));
+                let bt = scale(cross(n, tt), part.tan_w[ti]);
+                n = norm(add(add(scale(tt, tn[0]), scale(bt, tn[1])), scale(n, tn[2].max(0.05))));
+            }
+        }
+        if let Some(pr) = &m.procedural {
+            let (base, nn) = procedural(pr, lp, n, xp, part);
+            if let Some(b) = base {
+                surf.base = b;
+            }
+            n = nn;
+        }
+        let (a, d) = light::shade(&surf, p, n, v, &frame.lights, look.ambient);
+        (a, d, dot(n, v) < GRAZING)
+    }
+
+    /// Colour `t`'s rows: the sky, or each pixel's surface, reused from earlier
+    /// sub-frames where its colour has settled.
+    fn shade(&self, view: &View, mid: &View, s: &Sub, frame: &Frame, t: &mut Target) {
+        let (sky, look) = (&self.scene.sky, &frame.look);
         let (cx, cy) = (view.cx, view.cy);
         let inv_f = 1.0 / view.focal;
-        for i in 0..t.w * t.h {
+        let moves = if self.reuses(frame) { self.to_middle(view, s, frame) } else { Vec::new() };
+        let mut cache = std::mem::take(&mut t.cache);
+        // The part the last pixel showed, and the triangle ids it owns.
+        let (mut pi, mut ids) = (0usize, 0u32..0u32);
+        for i in t.span() {
             let id = t.id[i];
             let (x, y) = ((i % t.w) as f32 + 0.5, (i / t.w) as f32 + 0.5);
-            let ray = norm(add(add(scale(view.right, (x - cx) * inv_f), scale(view.up, (cy - y) * inv_f)), view.fwd));
-            // Distance to what this pixel shows.
-            let mut reach = look.fog.as_ref().map_or(0.0, |g| g.sky_distance);
-            let col = if id == 0 {
-                math::mul(sky.sample(ray), look.tint)
-            } else {
-                let (pi, ti) = self.locate(id);
-                let part = &self.scene.parts[pi];
-                let [b1, b2] = t.bary[i];
-                let b0 = 1.0 - b1 - b2;
-                let k = 3 * ti;
-                let lerp3 = |a: V3, b: V3, c: V3| add(add(scale(a, b0), scale(b, b1)), scale(c, b2));
-                let xp = &xf[pi];
-                let mut n = norm(xp.dir(lerp3(part.nrm[k], part.nrm[k + 1], part.nrm[k + 2])));
-                let p = xp.point(lerp3(part.pos[k], part.pos[k + 1], part.pos[k + 2]));
-                let v = scale(ray, -1.0);
-                if dot(n, v) < 0.0 {
-                    n = scale(n, -1.0);
+            let (dx, dy) = ((x - cx) * inv_f, (cy - y) * inv_f);
+            let ray = || norm(add(add(scale(view.right, dx), scale(view.up, dy)), view.fwd));
+            if id == 0 {
+                let ray = ray();
+                let col = math::mul(sky.sample(ray), look.tint);
+                t.hdr[i] = match &look.fog {
+                    Some(fog) => add(fog.apply(col, view.eye, ray, fog.sky_distance), fog.halo(view.eye, ray, fog.sky_distance, &frame.lights)),
+                    None => col,
+                };
+                continue;
+            }
+            if !ids.contains(&id) {
+                pi = self.locate(id).0;
+                let first = self.tri_base[pi] + 1;
+                ids = first..first + self.scene.parts[pi].tri_mat.len() as u32;
+            }
+            let ti = (id - ids.start) as usize;
+            t.time.samples += 1;
+            let inv_z = t.inv_z[i];
+            // The cell of the middle view this spot sits in, and its depth there.
+            let cell = match moves.get(pi) {
+                None | Some(Shift::Far) => None,
+                Some(Shift::None) => Some((i, inv_z)),
+                Some(Shift::Slides(m)) => {
+                    let z = 1.0 / inv_z;
+                    let q = m.map(|(a, d)| dot(a, [dx * z, dy * z, z]) + d);
+                    let iz = 1.0 / q[2];
+                    let (qx, qy) = (mid.cx + q[0] * mid.focal * iz, mid.cy - q[1] * mid.focal * iz);
+                    let inside = q[2] >= mid.near && qx >= 0.0 && qy >= 0.0 && qx < t.w as f32 && qy < t.h as f32;
+                    inside.then(|| (qy as usize * t.w + qx as usize, iz))
                 }
-                let mi = part.tri_mat[ti] as usize;
-                let m = &self.scene.mats[mi];
-                let mut surf = light::Surface { base: look.base[mi], metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
-                if let Some(maps) = &m.maps {
-                    let uv0 = part.uv[k];
-                    let (u1, u2) = (part.uv[k + 1], part.uv[k + 2]);
-                    let uv = [
-                        uv0[0] * b0 + u1[0] * b1 + u2[0] * b2,
-                        uv0[1] * b0 + u1[1] * b1 + u2[1] * b2,
-                    ];
-                    let dist = math::len(sub(p, view.eye));
-                    let texels = part.uv_density[ti] * maps.width() as f32 * dist * inv_f / dot(n, v).max(0.25);
-                    let lod = texels.max(1e-6).log2();
-                    if let Some(t) = &maps.base {
-                        surf.base = t.sample(uv, lod);
-                    }
-                    if let Some(t) = &maps.roughness {
-                        surf.roughness = t.sample(uv, lod)[0];
-                    }
-                    if let Some(t) = &maps.metallic {
-                        surf.metallic = t.sample(uv, lod)[0];
-                    }
-                    if let Some(t) = &maps.ao {
-                        surf.ao = t.sample(uv, lod)[0];
-                    }
-                    if let Some(t) = &maps.normal {
-                        let c = t.sample(uv, lod);
-                        let tn = [2.0 * c[0] - 1.0, 2.0 * c[1] - 1.0, 2.0 * c[2] - 1.0];
-                        let tt = norm(xp.dir(part.tan[ti]));
-                        let tt = norm(sub(tt, scale(n, dot(n, tt))));
-                        let bt = scale(cross(n, tt), part.tan_w[ti]);
-                        n = norm(add(add(scale(tt, tn[0]), scale(bt, tn[1])), scale(n, tn[2].max(0.05))));
-                    }
-                }
-                if let Some(pr) = &m.procedural {
-                    let lp = lerp3(part.pos[k], part.pos[k + 1], part.pos[k + 2]);
-                    let (base, nn) = procedural(pr, lp, n, xp, part);
-                    if let Some(b) = base {
-                        surf.base = b;
-                    }
-                    n = nn;
-                }
-                reach = math::len(sub(p, view.eye));
-                let open = self.shot.ao.as_ref().map(|ao| (t.ao[i], ao.direct.clamp(0.0, 1.0)));
-                if let Some((a, _)) = open {
-                    surf.ao *= a;
-                }
-                let lit = light::shade(&surf, p, n, v, lights, look.ambient);
-                let lit = open.map_or(lit, |(a, direct)| scale(lit, 1.0 - direct * (1.0 - a)));
-                add(lit, m.emissive)
             };
+            let mats = &self.scene.parts[pi].tri_mat;
+            let found = cell.map(|(c, iz)| {
+                cache.find(c, id, iz, |o| {
+                    ids.contains(&o)
+                        && mats[(o - ids.start) as usize] == mats[ti]
+                        && dot(self.face_n[o as usize - 1], self.face_n[id as usize - 1]) > 0.95
+                })
+            });
+            let (ambient, direct) = match found {
+                Some(reuse::Found::Colour(a, d)) => (a, d),
+                other => {
+                    t.time.shaded += 1;
+                    let (a, d, side_on) = self.surface(view, &s.xf[pi], frame, pi, ti, t.bary[i], ray());
+                    if let Some(reuse::Found::Shade(at)) = other {
+                        cache.put(at, a, d, frame.subs.len(), side_on);
+                    }
+                    (a, d)
+                }
+            };
+            let lit = match &self.shot.ao {
+                Some(ao) => {
+                    let a = t.ao[i];
+                    scale(add(scale(ambient, a), direct), 1.0 - ao.direct.clamp(0.0, 1.0) * (1.0 - a))
+                }
+                None => add(ambient, direct),
+            };
+            let col = add(lit, self.scene.mats[mats[ti] as usize].emissive);
             t.hdr[i] = match &look.fog {
-                Some(fog) => add(fog.apply(col, view.eye, ray, reach), fog.halo(view.eye, ray, reach, lights)),
+                Some(fog) => {
+                    // Distance along the ray to the surface.
+                    let reach = (1.0 + dx * dx + dy * dy).sqrt() / inv_z;
+                    let ray = ray();
+                    add(fog.apply(col, view.eye, ray, reach), fog.halo(view.eye, ray, reach, &frame.lights))
+                }
                 None => col,
             };
         }
-        // Stars: splat each as a point over the background only.
-        for &(d, b) in &sky.stars {
+        t.cache = cache;
+    }
+
+    /// Splat each star as a point, over the background only.
+    fn splat_stars(&self, view: &View, frame: &Frame, t: &mut Target) {
+        // `t` may be a band: a star on its edge still gives it the rows it covers.
+        let (cx, cy, top) = (view.cx, view.cy, t.top as f32);
+        let last_row = (self.shot.height - 1) as f32 - top;
+        for &(d, b) in &frame.stars {
             let z = dot(d, view.fwd);
             if z <= 0.0 {
                 continue;
             }
-            let b = b * look.fog.as_ref().map_or(1.0, |g| g.transmittance(view.eye, d, g.sky_distance));
             let sx = cx + dot(d, view.right) / z * view.focal - 0.5;
             let sy = cy - dot(d, view.up) / z * view.focal - 0.5;
-            if sx < 0.0 || sy < 0.0 || sx >= (t.w - 1) as f32 || sy >= (t.h - 1) as f32 {
+            if sx < 0.0 || sy < -top || sx >= (t.w - 1) as f32 || sy >= last_row {
                 continue;
             }
-            let (x0, y0) = (sx as usize, sy as usize);
+            let (x0, y0) = (sx as usize, sy.floor() as isize);
             let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            if y0 < -1 || y0 >= t.h as isize {
+                continue;
+            }
+            let b = b * frame.look.fog.as_ref().map_or(1.0, |g| g.transmittance(view.eye, d, g.sky_distance));
             for (dx, dy, w) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
-                let i = (y0 + dy) * t.w + x0 + dx;
+                let y = y0 + dy;
+                if y < 0 || y >= t.h as isize {
+                    continue;
+                }
+                let i = y as usize * t.w + x0 + dx;
                 if t.id[i] == 0 {
                     t.hdr[i] = add(t.hdr[i], [b * w; 3]);
                 }
@@ -765,7 +1138,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// HDR to 8-bit sRGB.
-    fn resolve(&self, t: &mut Target, exposure: f32) {
+    fn resolve(&self, t: &mut Canvas, exposure: f32) {
         let post = &self.shot.post;
         post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom);
         for (o, c) in t.rgb.chunks_exact_mut(3).zip(&t.hdr) {
@@ -794,11 +1167,6 @@ pub(crate) mod smallpoly {
                 self.n += 1;
             }
         }
-        pub fn extend(&mut self, cs: [super::Cv; 3]) {
-            for c in cs {
-                self.push(c);
-            }
-        }
         pub fn len(&self) -> usize {
             self.n
         }
@@ -811,6 +1179,16 @@ pub(crate) mod smallpoly {
     }
 }
 
+/// First and last pixel (of `n`) whose centre lies between the least and greatest of
+/// three coordinates; none for the many small triangles that fall between centres.
+#[inline]
+pub(crate) fn centres(a: f32, b: f32, c: f32, n: usize) -> Option<(usize, usize)> {
+    // A hair of slack, so rounding here never drops a pixel the edge tests keep.
+    let lo = (a.min(b).min(c) - 0.501).ceil().max(0.0);
+    let hi = (a.max(b).max(c) - 0.499).floor().min(n as f32 - 1.0);
+    (lo <= hi).then_some((lo as usize, hi as usize))
+}
+
 /// Rasterise one screen triangle (`[x, y, 1/z]`) into the visibility buffer.
 fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: bool) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
@@ -818,19 +1196,14 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
     if area.abs() < 1e-12 || (area > 0.0 && !double_sided) {
         return;
     }
+    let Some((x0, x1)) = centres(p[0][0], p[1][0], p[2][0], t.w) else { return };
+    let Some((y0, y1)) = centres(p[0][1], p[1][1], p[2][1], t.h) else { return };
     let inv_area = 1.0 / area;
-    let x0 = p.iter().map(|v| v[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-    let x1 = (p.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil() as isize).min(t.w as isize - 1);
-    let y0 = p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-    let y1 = (p.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil() as isize).min(t.h as isize - 1);
-    if x1 < x0 as isize || y1 < y0 as isize {
-        return;
-    }
     let edge = |a: [f32; 3], c: [f32; 3], x: f32, y: f32| (c[0] - a[0]) * (y - a[1]) - (c[1] - a[1]) * (x - a[0]);
-    for y in y0..=y1 as usize {
+    for y in y0..=y1 {
         let py = y as f32 + 0.5;
         let row = y * t.w;
-        for x in x0..=x1 as usize {
+        for x in x0..=x1 {
             let px = x as f32 + 0.5;
             let w0 = edge(p[1], p[2], px, py) * inv_area;
             let w1 = edge(p[2], p[0], px, py) * inv_area;
@@ -918,33 +1291,34 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
     // Metres per noise-space unit.
     let unit = if pr.space == "world" { 1.0 } else { (2.0 * part.radius).max(1e-3) };
     let lp = if pr.space == "world" { lp } else { add(scale(sub(lp, part.center), 1.0 / unit), [0.5; 3]) };
-    let height = |q: V3| sky::fbm(scale(q, pr.scale), oct, 3) + 0.5 * sky::fbm(scale(q, pr.detail_scale), oct.min(4), 9);
+    let eps = 0.25 / pr.detail_scale.max(pr.scale);
+    // The coarse noise here and a step along each axis; colour only needs the first.
+    let coarse = if pr.bump > 0.0 {
+        sky::fbm_steps(scale(lp, pr.scale), eps * pr.scale, oct, 3)
+    } else if pr.colors.is_some() {
+        [sky::fbm(scale(lp, pr.scale), oct, 3); 4]
+    } else {
+        return (None, n);
+    };
     let base = pr.colors.map(|[c0, c1]| {
         let t = if pr.pattern == "bands" {
-            let q = scale(lp, pr.scale);
-            let along = q[match pr.axis.as_str() { "x" => 0, "y" => 1, _ => 2 }];
-            let warp = pr.distortion * (2.0 * sky::fbm(q, oct, 3) - 1.0);
+            let along = pr.scale * lp[match pr.axis.as_str() { "x" => 0, "y" => 1, _ => 2 }];
+            let warp = pr.distortion * (2.0 * coarse[0] - 1.0);
             0.5 + 0.5 * (20.0 * along + warp).sin()
         } else {
-            let f = sky::fbm(scale(lp, pr.scale), oct, 3);
-            ((f - 0.3) / 0.4).clamp(0.0, 1.0)
+            ((coarse[0] - 0.3) / 0.4).clamp(0.0, 1.0)
         };
         math::lerp(c0, c1, t)
     });
     if pr.bump <= 0.0 {
         return (base, n);
     }
-    let eps = 0.25 / pr.detail_scale.max(pr.scale);
-    let h0 = height(lp);
-    let g = [
-        (height(add(lp, [eps, 0.0, 0.0])) - h0) / eps,
-        (height(add(lp, [0.0, eps, 0.0])) - h0) / eps,
-        (height(add(lp, [0.0, 0.0, eps])) - h0) / eps,
-    ];
+    let fine = sky::fbm_steps(scale(lp, pr.detail_scale), eps * pr.detail_scale, oct.min(4), 9);
+    let height = |k: usize| coarse[k] + 0.5 * fine[k];
+    let g = [1, 2, 3].map(|k| (height(k) - height(0)) / eps);
     let g = scale(xp.dir(g), 1.0 / unit);
     let tangential = sub(g, scale(n, dot(n, g)));
-    let k = pr.bump;
-    (base, norm(sub(n, scale(tangential, k))))
+    (base, norm(sub(n, scale(tangential, pr.bump))))
 }
 
 /// Call `f(pixel, [b0, b1, b2, 1/z])` for each pixel centre inside a screen triangle
@@ -1030,46 +1404,113 @@ pub fn encode_png(w: usize, h: usize, rgb: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Render `frames` (a subset of the shot's range is fine) to `pattern`, on `threads` workers.
+/// Render `frames` (a subset of the shot's range is fine) to `pattern`, on `threads` threads.
+/// Returns the seconds it took and where they went; `each` hears about every finished frame.
+///
+/// A worker that cannot get memory for its shadow maps hands its frame back and
+/// stops, freeing what it held. What is left over is rendered one frame at a
+/// time, and only then is the failure reported.
 pub fn render_frames(
     shot: &Shot,
     scene: &Scene,
     frames: &[i32],
     pattern: &str,
     threads: usize,
-) -> Result<f64, String> {
-    let r = Renderer::new(shot, scene);
-    let next = AtomicUsize::new(0);
+    each: &(dyn Fn(i32, &Timings) + Sync),
+) -> Result<(f64, Timings), String> {
     let start = Instant::now();
-    let threads = threads.clamp(1, frames.len().max(1));
-    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| -> Result<(), String> {
-                    let mut t = Target::new(shot.width, shot.height);
-                    loop {
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&f) = frames.get(k) else { return Ok(()) };
-                        r.render_into(f, &mut t);
-                        let png = encode_png(t.w, t.h, &t.rgb)?;
-                        let path = frame_path(pattern, f);
-                        std::fs::write(&path, png).map_err(|e| format!("write {}: {e}", path.display()))?;
-                    }
-                })
-            })
-            .collect();
+    let r = Renderer::new(shot, scene);
+    let workers = threads.clamp(1, frames.len().max(1));
+    let inner = (threads / workers).max(1);
+    let queue = std::sync::Mutex::new(frames.iter().rev().copied().collect::<Vec<i32>>());
+    let locked = |e: std::sync::PoisonError<_>| format!("render queue: {e}");
+    let work = |last: bool| -> Result<Timings, String> {
+        let mut t = Canvas::new(shot.width, shot.height, inner);
+        let mut sum = Timings::default();
+        loop {
+            let Some(f) = queue.lock().map_err(locked)?.pop() else { return Ok(sum) };
+            if let Err(e) = r.render_into(f, inner, &mut t) {
+                if last {
+                    return Err(e);
+                }
+                eprintln!("warning: {e}; going on with fewer threads");
+                queue.lock().map_err(locked)?.push(f);
+                return Ok(sum);
+            }
+            let mut clock = Instant::now();
+            let png = encode_png(t.w, t.h, &t.rgb)?;
+            let path = frame_path(pattern, f);
+            // Never leave half a frame behind if the render is stopped.
+            let part = path.with_extension("part");
+            std::fs::write(&part, png).and_then(|()| std::fs::rename(&part, &path)).map_err(|e| format!("write {}: {e}", path.display()))?;
+            t.time.lap(Stage::Png, &mut clock);
+            each(f, &t.time);
+            sum.merge(&std::mem::take(&mut t.time));
+        }
+    };
+    let results: Vec<Result<Timings, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers).map(|_| s.spawn(|| work(false))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("render thread panicked".into()))).collect()
     });
-    results.into_iter().collect::<Result<Vec<()>, String>>()?;
-    Ok(start.elapsed().as_secs_f64())
+    let mut sum = Timings::default();
+    for t in results {
+        sum.merge(&t?);
+    }
+    sum.merge(&work(true)?);
+    Ok((start.elapsed().as_secs_f64(), sum))
 }
 
 /// Render one frame to RGB bytes (for tests and embedding).
 pub fn render_rgb(shot: &Shot, scene: &Scene, f: i32) -> Vec<u8> {
+    render_rgb_on(shot, scene, f, 1)
+}
+
+/// As [`render_rgb`], with the frame split between `threads` threads.
+pub fn render_rgb_on(shot: &Shot, scene: &Scene, f: i32, threads: usize) -> Vec<u8> {
     let r = Renderer::new(shot, scene);
-    let mut t = Target::new(shot.width, shot.height);
-    r.render_into(f, &mut t);
+    let mut t = Canvas::new(shot.width, shot.height, threads);
+    r.render_into(f, threads, &mut t).expect("the shadow maps fit in memory");
     t.rgb
+}
+
+/// How far apart two 8-bit images are.
+#[derive(Debug, Clone, Copy)]
+pub struct Diff {
+    /// Peak signal to noise ratio in dB (infinite when equal).
+    pub psnr: f64,
+    /// Largest difference in any channel of any pixel.
+    pub worst: u8,
+    /// Share of pixels with some channel more than 4 levels off.
+    pub off: f64,
+}
+
+/// Compare two PNGs of the same size.
+pub fn compare_png(a: &Path, b: &Path) -> Result<Diff, String> {
+    let read = |p: &Path| -> Result<(u32, u32, Vec<u8>), String> {
+        let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(p).map_err(|e| format!("read {}: {e}", p.display()))?));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut r = dec.read_info().map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut buf = vec![0; r.output_buffer_size().ok_or("png too large")?];
+        let info = r.next_frame(&mut buf).map_err(|e| format!("{}: {e}", p.display()))?;
+        let ch = info.color_type.samples();
+        let rgb = buf[..info.buffer_size()].chunks_exact(ch).flat_map(|px| if ch < 3 { [px[0]; 3] } else { [px[0], px[1], px[2]] }).collect();
+        Ok((info.width, info.height, rgb))
+    };
+    let ((wa, ha, a), (wb, hb, b)) = (read(a)?, read(b)?);
+    if (wa, ha) != (wb, hb) {
+        return Err(format!("sizes differ: {wa}x{ha} and {wb}x{hb}"));
+    }
+    let (mut sq, mut worst, mut off) = (0u64, 0u8, 0usize);
+    for (pa, pb) in a.chunks_exact(3).zip(b.chunks_exact(3)) {
+        let d = [0, 1, 2].map(|k| pa[k].abs_diff(pb[k]));
+        sq += d.iter().map(|&v| v as u64 * v as u64).sum::<u64>();
+        let m = d[0].max(d[1]).max(d[2]);
+        worst = worst.max(m);
+        off += (m > 4) as usize;
+    }
+    let mse = sq as f64 / a.len().max(1) as f64;
+    let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+    Ok(Diff { psnr, worst, off: off as f64 / (a.len() / 3).max(1) as f64 })
 }
 
 /// Parse a shot file; returns it with the directory its paths are relative to.

@@ -44,6 +44,10 @@ pub struct Shot {
     /// and, with `shutter`, placed at a different time (motion blur). 1 = off.
     #[serde(default = "one_sample")]
     pub samples: usize,
+    /// `adaptive` reuses a surface's colour between sub-frames once it has settled;
+    /// `full` shades every sub-frame of every pixel.
+    #[serde(default = "adaptive")]
+    pub shading: String,
     /// Shutter in frames (Blender's motion blur Shutter); 0 = no motion blur.
     #[serde(default)]
     pub shutter: f32,
@@ -198,6 +202,10 @@ fn shadow_distance() -> f32 {
 
 fn one_sample() -> usize {
     1
+}
+
+fn adaptive() -> String {
+    "adaptive".into()
 }
 
 fn default_fps() -> f32 {
@@ -610,6 +618,9 @@ impl Shot {
         }
         if !(1..=256).contains(&self.samples) || !(0.0..=1.0).contains(&self.shutter) {
             return Err("samples must be in 1..=256 and shutter in 0..=1".into());
+        }
+        if !["adaptive", "full"].contains(&self.shading.as_str()) {
+            return Err("shading is adaptive or full".into());
         }
         if !(16..=8192).contains(&self.shadows.size) {
             return Err("shadows.size must be in 16..=8192".into());

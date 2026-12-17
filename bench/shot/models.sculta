@@ -1,0 +1,14 @@
+# Benchmark scene for `sculta shot` (bench/shot/run.py): every costly feature of the renderer, no outside assets.
+# Displaced procedural rocks, a textured crate, a metal tug with emissive plumes, and a big backdrop planet.
+_r = icosphere(1, subdiv=3) | deform("noise", amount=0.3, scale=1.1, octaves=3, seed=1) | deform("noise", amount=0.12, scale=3.5, octaves=3, seed=2) | smooth(35)
+rock_a = _r | scale(2.2, 1.6, 1.4) | move(-6, 9, 1) | mat("rock", color=(0.32, 0.29, 0.27), roughness=0.95)
+rock_b = _r | rot(30, 60, 10) | scale(1.4, 1.9, 1.2) | move(7, 12, -1.5) | mat("rock", color=(0.32, 0.29, 0.27), roughness=0.95)
+rock_c = _r | rot(-20, 15, 80) | scale(3.0, 2.4, 2.0) | move(1, 22, 3) | mat("rock", color=(0.32, 0.29, 0.27), roughness=0.95)
+crate = box(1.6, 1.6, 1.6) | bevel(all, 0.06) | unwrap(angle=50) | move(-2.4, 4, -0.6)
+  | mat("crate_paint", color=(0.6, 0.5, 0.35), roughness=0.6)
+hull = revolve([(0.0, -3.2), (1.2, -3.1), (1.5, -1.0), (1.4, 1.8), (0.8, 3.0), (0.0, 3.3)], segs=24) | rot(0, 90, 0) | scale(1, 1.1, 0.8)
+  | mat("hull", color=(0.46, 0.22, 0.14), metallic=0.6, roughness=0.35)
+glass = sphere(0.45, segs=24, rings=12, at=(2.7, 0, 0.55)) | mat("glass", color=(0.1, 0.12, 0.14), metallic=0.0, roughness=0.05)
+plume = revolve([(0, 0), (0.7, 0), (0.05, 4), (0, 4)], segs=24) | rot(0, -90, 0) | move(-3.2, 0, 0)
+  | mat("plume", color=(0, 0, 0), emissive=(1.0, 0.55, 0.22), emissive_strength=3, double_sided=true)
+planet = sphere(140, segs=64, rings=32, at=(160, 420, -40)) | smooth(60) | mat("planet", color=(0.55, 0.38, 0.24), roughness=0.9)

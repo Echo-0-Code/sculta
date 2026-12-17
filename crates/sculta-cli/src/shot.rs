@@ -7,6 +7,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut out = None;
     let mut range = None;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut timings = false;
+    let (mut changed, mut draft) = (false, false);
+    let mut compare = None;
     let mut i = 0;
     while i < args.len() {
         let value = |i: usize| args.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", args[i]));
@@ -23,15 +26,29 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 threads = value(i)?.parse().map_err(|_| "--threads takes a number")?;
                 i += 1;
             }
+            "--timings" => timings = true,
+            "--changed" => changed = true,
+            "--draft" => draft = true,
+            "--compare" => {
+                compare = Some(value(i)?);
+                i += 1;
+            }
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
             a => shot_path = Some(a.to_string()),
         }
         i += 1;
     }
-    let shot_path = shot_path.ok_or("usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N]")?;
+    let shot_path = shot_path.ok_or(
+        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--timings] [--compare REF_%04d.png]",
+    )?;
     let out = out.ok_or("--out PATTERN is required, e.g. -o frames/f_%04d.png")?;
     let t0 = Instant::now();
-    let (shot, root) = sculta_cine::read_shot(Path::new(&shot_path))?;
+    let (mut shot, root) = sculta_cine::read_shot(Path::new(&shot_path))?;
+    if draft {
+        // Quick look checks: two sub-frames and coarse shadows.
+        shot.samples = shot.samples.min(2);
+        shot.shadows.size = shot.shadows.size.min(1024);
+    }
     let frames: Vec<i32> = match range.as_deref() {
         None => (shot.frames[0]..=shot.frames[1]).collect(),
         Some(r) => parse_frames(r)?,
@@ -43,7 +60,40 @@ pub fn run(args: &[String]) -> Result<(), String> {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
     }
-    let secs = sculta_cine::render_frames(&shot, &scene, &frames, &out, threads)?;
+    let all = frames.len();
+    let keys_path = sculta_cine::keys::keys_path(&out);
+    let mut keys = std::collections::HashMap::new();
+    let frames = if changed {
+        let r = sculta_cine::Renderer::bare(&shot, &scene);
+        keys = frames.iter().map(|&f| (f, r.frame_key(f))).collect();
+        let old = sculta_cine::keys::read_keys(&keys_path);
+        let todo: Vec<i32> = frames
+            .iter()
+            .copied()
+            .filter(|f| old.get(f) != keys.get(f) || !sculta_cine::frame_path(&out, *f).exists())
+            .collect();
+        println!("--changed: {} of {} frames to render, {} unchanged", todo.len(), all, all - todo.len());
+        todo
+    } else {
+        frames
+    };
+    let log = std::sync::Mutex::new(if changed {
+        Some(std::fs::OpenOptions::new().create(true).append(true).open(&keys_path).map_err(|e| format!("{}: {e}", keys_path.display()))?)
+    } else {
+        None
+    });
+    let (secs, time) = sculta_cine::render_frames(&shot, &scene, &frames, &out, threads, &|f, t| {
+        if timings {
+            println!("frame {f}: {}", t.line(1));
+        }
+        if let (Ok(mut log), Some(k)) = (log.lock(), keys.get(&f)) {
+            if let Some(file) = log.as_mut() {
+                use std::io::Write;
+                // A key goes down only once its frame is on disk, so a stopped render resumes.
+                let _ = writeln!(file, "{f} {k:016x}");
+            }
+        }
+    })?;
     let tris: usize = scene.parts.iter().map(|p| p.tri_mat.len()).sum();
     println!(
         "OK frames={} parts={} tris={} load={:.2}s render={:.2}s ({:.1} ms/frame wall, {} threads)",
@@ -55,6 +105,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         1000.0 * secs / frames.len().max(1) as f64,
         threads
     );
+    if timings && !frames.is_empty() {
+        println!("mean CPU per frame: {}", time.line(frames.len()));
+    }
+    if let Some(reference) = compare {
+        let mut worst: Option<(i32, sculta_cine::Diff)> = None;
+        for &f in &frames {
+            let d = sculta_cine::compare_png(&sculta_cine::frame_path(&out, f), &sculta_cine::frame_path(&reference, f))?;
+            println!("compare frame {f}: psnr={:.1} dB worst={} off>4={:.3}%", d.psnr, d.worst, 100.0 * d.off);
+            if worst.is_none_or(|(_, w)| d.psnr < w.psnr) {
+                worst = Some((f, d));
+            }
+        }
+        if let Some((f, d)) = worst {
+            println!("compare: lowest psnr {:.1} dB at frame {f} (worst pixel {}, {:.3}% off by more than 4)", d.psnr, d.worst, 100.0 * d.off);
+        }
+    }
     Ok(())
 }
 
