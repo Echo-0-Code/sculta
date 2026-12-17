@@ -361,3 +361,18 @@ fn light_settings_are_checked() {
     assert!(bad(r#"{"type": "point", "pos": [0, 0, 5], "angle": 30, "energy": 1}"#).contains("angle"));
     assert!(bad(r#"{"type": "sun", "dir": [0, 0, -1], "range": 3, "energy": 1}"#).contains("range"));
 }
+
+#[test]
+fn spots_cast_shadows_and_lamps_do_when_asked() {
+    // The cube stands on the floor; the light comes from -x, so its shadow falls at +x.
+    let floor = FLOOR.replace(r#""mover": {"loc": [0, 0, -50]}"#, r#""mover": {}"#);
+    let behind = |l: &str| lit(px(&render_rgb(&shot(&floor.replace("LIGHT", l)), &corner_scene(), 1), 160, 112, 60));
+    let spot = r#"{"type": "spot", "pos": [-4, 0, 3], "dir": [1, 0, -0.6], "angle": 90, "energy": 3000}"#;
+    let open = behind(&spot.replace("}", r#", "shadow": false}"#));
+    assert!(open > 60, "unshadowed spot lights the floor behind the cube: {open}");
+    assert!(behind(spot) * 4 < open, "the spot's shadow darkens it: {} vs {open}", behind(spot));
+    let lamp = r#"{"type": "point", "pos": [-4, 0, 3], "energy": 3000}"#;
+    let free = behind(lamp);
+    assert!(free > 60, "point lights stay unshadowed by default: {free}");
+    assert!(behind(&lamp.replace("}", r#", "shadow": true}"#)) * 4 < free);
+}

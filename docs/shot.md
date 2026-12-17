@@ -65,9 +65,10 @@ Numbers that can be keyed (`scale`, `alpha`, `energy`, `exposure`) take `[[frame
 | `world.stars` | `count` point stars, splatted sub-pixel each frame so they do not flicker. |
 | `world.ambient` | Linear ambient light, constant or keyed; defaults to the world's average colour. |
 | `lights[]` | `sun` (`rot` as Blender XYZ Euler degrees shining down local -Z, or `dir`; `energy` is irradiance like Blender's Strength) or `point` (`pos`, optional `group`; `energy` in W). Suns cast PCF shadow-mapped shadows unless `"shadow": false`. `rot`, `dir`, `color` and `energy` may all be keyed (a moving sun, a reddening dusk). |
-| `lights[]` spot | `"type": "spot"`: a point light (`pos`, `energy` in W, optional `group`) that shines only within a cone aimed by `rot` (down local -Z, like a sun) or `dir`. `angle` is the full cone in degrees (Blender's Spot Size, default 45) and `blend` the share of it over which the rim softens (Blender's Blend, default 0.15); both may be keyed. With a `group` the aim turns with it, so a torch can be carried. Spots cast no shadows yet and get no `fog.glow` halo. |
+| `lights[]` spot | `"type": "spot"`: a point light (`pos`, `energy` in W, optional `group`) that shines only within a cone aimed by `rot` (down local -Z, like a sun) or `dir`. `angle` is the full cone in degrees (Blender's Spot Size, default 45) and `blend` the share of it over which the rim softens (Blender's Blend, default 0.15); both may be keyed. With a `group` the aim turns with it, so a torch can be carried. Spots cast shadows from a perspective map over their cone (`"shadow": false` turns it off) and get no `fog.glow` halo. |
 | `lights[].range` | Point and spot lights: metres beyond which the light fades smoothly to nothing (`(1 - (d/range)^4)^2`, as game engines do), constant or keyed. None by default (Blender's behaviour). |
-| `shadows` | Map resolution per sun, and how far from the camera shadows reach. |
+| `lights[].shadow` | Suns and spots cast shadows unless `false`. Point lights cast them only with `true`, from a cube of six perspective maps (about 15 % more frame time per lamp on the Marauders intro). |
+| `shadows` | `size`: map resolution per sun; `distance`: how far from the camera sun shadows reach; `local_size` (1024): resolution per spot and per face of a point light's cube. `--draft` caps them at 1024 and 512. |
 
 Surfaces use Lambert diffuse plus GGX specular from each material's colour, metallic and roughness.
 

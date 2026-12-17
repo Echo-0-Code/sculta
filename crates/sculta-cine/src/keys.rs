@@ -110,19 +110,21 @@ impl Renderer<'_> {
         let corner = 0.5 * (shot.width as f32).hypot(shot.height as f32) / mid.focal;
         let shadow_radius = (reach * reach + (corner * shot.shadows.distance).powi(2)).sqrt();
         let centre = crate::math::add(mid.eye, crate::math::scale(mid.fwd, reach));
-        let suns = lights.iter().any(|l| l.shadow);
+        let suns = lights.iter().any(|l| l.shadow && !l.point);
+        // A lamp's shadows can fall from anything that is not see-through.
+        let lamps = lights.iter().any(|l| l.shadow && l.point);
         for (pi, part) in self.scene.parts.iter().enumerate() {
             let seen = subs.iter().any(|s| s.seen[pi]);
             let casts = suns && look.alpha[pi] >= 0.5 && {
                 let x = &subs[0].xf[pi];
                 // A sun's map covers a column through this sphere, so only the sideways distance counts.
                 let c = crate::math::sub(x.point(part.center), centre);
-                lights.iter().filter(|l| l.shadow).any(|l| {
+                lights.iter().filter(|l| l.shadow && !l.point).any(|l| {
                     let along = crate::math::dot(c, l.vec);
                     (crate::math::dot(c, c) - along * along).max(0.0).sqrt() < shadow_radius + part.radius * x.scale
                 })
             };
-            if !seen && !casts {
+            if !seen && !casts && !(lamps && look.alpha[pi] >= 0.5) {
                 continue;
             }
             h.u64(pi as u64).u64(self.part_hash[pi]).floats(&[look.alpha[pi]]);

@@ -163,9 +163,10 @@ pub struct Light {
     pub color: Track,
     /// Sun: irradiance (Blender's Strength, W/m^2). Point: power in W (Blender's Power). Constant or keyed.
     pub energy: Scalar,
-    /// Suns cast shadow-mapped shadows unless this is false.
-    #[serde(default = "yes")]
-    pub shadow: bool,
+    /// Shadow-mapped shadows. Suns and spots cast them unless this is false;
+    /// point lights only when it is true (a cube of six maps each).
+    #[serde(default)]
+    pub shadow: Option<bool>,
 }
 
 fn sun() -> String {
@@ -180,10 +181,6 @@ fn white() -> V3 {
     [1.0; 3]
 }
 
-fn yes() -> bool {
-    true
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shadows {
@@ -193,12 +190,19 @@ pub struct Shadows {
     /// Shadows cover the view out to this distance from the camera.
     #[serde(default = "shadow_distance")]
     pub distance: f32,
+    /// Shadow map resolution per spot light, and per face of a point light's cube.
+    #[serde(default = "local_shadow_size")]
+    pub local_size: usize,
 }
 
 impl Default for Shadows {
     fn default() -> Self {
-        Shadows { size: shadow_size(), distance: shadow_distance() }
+        Shadows { size: shadow_size(), distance: shadow_distance(), local_size: local_shadow_size() }
     }
+}
+
+fn local_shadow_size() -> usize {
+    1024
 }
 
 fn shadow_size() -> usize {
@@ -639,8 +643,8 @@ impl Shot {
         if !["adaptive", "full"].contains(&self.shading.as_str()) {
             return Err("shading is adaptive or full".into());
         }
-        if !(16..=8192).contains(&self.shadows.size) {
-            return Err("shadows.size must be in 16..=8192".into());
+        if !(16..=8192).contains(&self.shadows.size) || !(16..=8192).contains(&self.shadows.local_size) {
+            return Err("shadows.size and shadows.local_size must be in 16..=8192".into());
         }
         for m in &self.models {
             if let Some(g) = &m.group {
