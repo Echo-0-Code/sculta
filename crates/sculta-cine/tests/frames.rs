@@ -182,3 +182,80 @@ fn keyed_world_and_material_colours_change_over_frames() {
     let (c0, c1) = (px(&a, 64, 32, 24), px(&b, 64, 32, 24));
     assert!(c0[1] > c0[0] && c1[0] > c1[1], "leaf green then autumn: {c0:?} {c1:?}");
 }
+
+/// A floor with a box standing on it, seen from above and in front.
+fn corner_scene() -> Scene {
+    let mut scene = Scene::new();
+    scene.add_mesh("floor", Some("floor".into()), &sculta_core::primitives::make_box(20.0, 20.0, 0.2, 0));
+    scene.add_mesh("cube", Some("mover".into()), &sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0));
+    scene
+}
+
+const CORNER: &str = r#"{
+  "width": 160, "height": 120, "frames": [1, 1],
+  "models": [],
+  "groups": {"floor": {"loc": [0, 0, -1.1]}, "mover": {}},
+  "cameras": [{"start": 1, "lens": 40, "eye": [9, 0, 5], "target": [0, 0, -0.5]}],
+  "world": {"color": [0.5, 0.5, 0.5], "ambient": [0.6, 0.6, 0.6]}
+}"#;
+
+fn mean(rgb: &[u8]) -> f32 {
+    rgb.iter().map(|&v| f32::from(v)).sum::<f32>() / rgb.len() as f32
+}
+
+#[test]
+fn occlusion_darkens_the_crease_and_leaves_open_floor() {
+    let scene = corner_scene();
+    let plain = render_rgb(&shot(CORNER), &scene, 1);
+    let ao = render_rgb(&shot(&CORNER.replacen('{', r#"{"ao": {"radius": 1.0, "strength": 1.0, "samples": 16},"#, 1)), &scene, 1);
+    let darker = plain.iter().zip(&ao).filter(|(p, a)| p.saturating_sub(**a) > 12).count();
+    assert!(darker > 100, "the foot of the box is shaded: {darker}");
+    assert!(plain.iter().zip(&ao).all(|(p, a)| *a <= p.saturating_add(1)), "occlusion never brightens");
+    // Near the bottom edge the floor is far from the box.
+    let open = 3 * (110 * 160 + 80);
+    assert!(plain[open].abs_diff(ao[open]) <= 4, "{} {}", plain[open], ao[open]);
+}
+
+#[test]
+fn fog_takes_over_with_distance_and_thins_with_height() {
+    let scene = corner_scene();
+    let fog = |extra: &str| {
+        let body = format!(r#"{{"fog": {{"color": [1, 1, 1], "density": 0.3{extra}}},"#);
+        render_rgb(&shot(&CORNER.replacen('{', &body, 1)), &scene, 1)
+    };
+    let clear = mean(&render_rgb(&shot(CORNER), &scene, 1));
+    let thick = mean(&fog(""));
+    let high_ground = mean(&fog(r#", "base": -2000, "falloff": 2"#));
+    assert!(thick > clear + 40.0, "{thick} {clear}");
+    assert!((high_ground - clear).abs() < 5.0, "far above the fog the air is clear: {high_ground} {clear}");
+}
+
+#[test]
+fn point_lights_glow_in_fog() {
+    let scene = Scene::new();
+    let lamp = |glow: f32| {
+        let body = format!(
+            r#"{{"fog": {{"color": [0, 0, 0], "density": 0.0, "glow": {glow}}},
+                "lights": [{{"type": "point", "pos": [0, 0, -0.5], "energy": 500}}],"#
+        );
+        render_rgb(&shot(&CORNER.replacen('{', &body, 1)), &scene, 1)
+    };
+    let (dark, lit) = (lamp(0.0), lamp(0.0005));
+    let centre = 3 * (60 * 160 + 80);
+    assert!(lit[centre] > dark[centre], "the air around the lamp lights up");
+    assert!(lit[centre] > lit[0], "brightest toward the lamp");
+}
+
+#[test]
+fn depth_of_field_softens_only_what_is_off_focus() {
+    let scene = corner_scene();
+    let at = |focus: f32, aperture: f32| {
+        let cam = format!(r#""lens": 40, "focus": {focus}, "aperture": {aperture},"#);
+        render_rgb(&shot(&CORNER.replace(r#""lens": 40,"#, &cam)), &scene, 1)
+    };
+    let sharp = render_rgb(&shot(CORNER), &scene, 1);
+    assert_eq!(at(9.0, 0.0), sharp, "a closed lens changes nothing");
+    let diff = |a: &[u8]| sharp.iter().zip(a).map(|(s, a)| u32::from(s.abs_diff(*a))).sum::<u32>();
+    let (near_focus, far_focus) = (diff(&at(9.5, 0.3)), diff(&at(1.0, 0.3)));
+    assert!(far_focus > 2 * near_focus, "{far_focus} {near_focus}");
+}

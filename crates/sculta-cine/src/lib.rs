@@ -5,6 +5,7 @@
 //! per pixel, the nearest triangle and its barycentrics, then shades each pixel
 //! once. Frames render in parallel on all cores.
 
+pub mod atmos;
 pub mod light;
 pub mod math;
 pub mod post;
@@ -344,6 +345,9 @@ struct Target {
     rgb: Vec<u8>,
     shadow_bufs: Vec<Vec<f32>>,
     bloom: Vec<Vec<V3>>,
+    /// Ambient visibility per pixel.
+    ao: Vec<f32>,
+    dof: Vec<V3>,
     accum: Vec<V3>,
     /// Translucent triangles of the current sample: view depth, part, triangle.
     translucent: Vec<(f32, u32, u32)>,
@@ -362,6 +366,8 @@ impl Target {
             rgb: vec![0; w * h * 3],
             shadow_bufs: Vec::new(),
             bloom: Vec::new(),
+            ao: Vec::new(),
+            dof: Vec::new(),
             accum: Vec::new(),
             translucent: Vec::new(),
         }
@@ -387,6 +393,7 @@ pub struct Look {
     pub tint: V3,
     pub ambient: V3,
     pub exposure: f32,
+    fog: Option<atmos::FrameFog>,
 }
 
 pub struct Renderer<'a> {
@@ -442,7 +449,8 @@ impl<'a> Renderer<'a> {
             Some(a) => a.at(f),
             None => math::mul(self.scene.sky.ambient, tint),
         };
-        Look { alpha, base, tint, ambient, exposure: shot.post.exposure.at(f) }
+        let fog = shot.fog.as_ref().map(|g| atmos::FrameFog::new(g, f));
+        Look { alpha, base, tint, ambient, exposure: shot.post.exposure.at(f), fog }
     }
 
     fn part_xforms(&self, f: f32) -> Vec<Xform> {
@@ -488,6 +496,11 @@ impl<'a> Renderer<'a> {
         }
         light::recycle(lights, &mut bufs);
         t.shadow_bufs = bufs;
+        let cam = self.shot.camera_at(f);
+        if let (Some(focus), Some(aperture)) = (&cam.focus, &cam.aperture) {
+            // Depth is the last sub-frame's, within a pixel of the average.
+            atmos::depth_of_field(&mut t.hdr, &t.inv_z, t.w, t.h, view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof);
+        }
         self.resolve(t, look.exposure);
     }
 
@@ -572,6 +585,9 @@ impl<'a> Renderer<'a> {
             }
             t.vs = vs;
         }
+        if let Some(ao) = &self.shot.ao {
+            atmos::occlusion(ao, &t.inv_z, t.w, t.h, &view, jitter[0] * 0.37 + jitter[1] * 0.71, &mut t.ao);
+        }
         self.shade(&view, &xf, lights, look, t);
         self.translucent_pass(&view, &xf, lights, look, t);
     }
@@ -626,7 +642,11 @@ impl<'a> Renderer<'a> {
                     n = scale(n, -1.0);
                 }
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
-                let col = add(light::shade(&surf, p, n, v, lights, sky_ambient), m.emissive);
+                let mut col = add(light::shade(&surf, p, n, v, lights, sky_ambient), m.emissive);
+                if let Some(fog) = &look.fog {
+                    let d = sub(p, view.eye);
+                    col = fog.apply(col, view.eye, norm(d), math::len(d));
+                }
                 hdr[i] = add(scale(hdr[i], 1.0 - a), scale(col, a));
             });
         }
@@ -647,7 +667,9 @@ impl<'a> Renderer<'a> {
             let id = t.id[i];
             let (x, y) = ((i % t.w) as f32 + 0.5, (i / t.w) as f32 + 0.5);
             let ray = norm(add(add(scale(view.right, (x - cx) * inv_f), scale(view.up, (cy - y) * inv_f)), view.fwd));
-            t.hdr[i] = if id == 0 {
+            // Distance to what this pixel shows.
+            let mut reach = look.fog.as_ref().map_or(0.0, |g| g.sky_distance);
+            let col = if id == 0 {
                 math::mul(sky.sample(ray), look.tint)
             } else {
                 let (pi, ti) = self.locate(id);
@@ -705,7 +727,18 @@ impl<'a> Renderer<'a> {
                     }
                     n = nn;
                 }
-                add(light::shade(&surf, p, n, v, lights, look.ambient), m.emissive)
+                reach = math::len(sub(p, view.eye));
+                let open = self.shot.ao.as_ref().map(|ao| (t.ao[i], ao.direct.clamp(0.0, 1.0)));
+                if let Some((a, _)) = open {
+                    surf.ao *= a;
+                }
+                let lit = light::shade(&surf, p, n, v, lights, look.ambient);
+                let lit = open.map_or(lit, |(a, direct)| scale(lit, 1.0 - direct * (1.0 - a)));
+                add(lit, m.emissive)
+            };
+            t.hdr[i] = match &look.fog {
+                Some(fog) => add(fog.apply(col, view.eye, ray, reach), fog.halo(view.eye, ray, reach, lights)),
+                None => col,
             };
         }
         // Stars: splat each as a point over the background only.
@@ -714,6 +747,7 @@ impl<'a> Renderer<'a> {
             if z <= 0.0 {
                 continue;
             }
+            let b = b * look.fog.as_ref().map_or(1.0, |g| g.transmittance(view.eye, d, g.sky_distance));
             let sx = cx + dot(d, view.right) / z * view.focal - 0.5;
             let sy = cy - dot(d, view.up) / z * view.focal - 0.5;
             if sx < 0.0 || sy < 0.0 || sx >= (t.w - 1) as f32 || sy >= (t.h - 1) as f32 {
