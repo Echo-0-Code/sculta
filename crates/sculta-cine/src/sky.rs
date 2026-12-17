@@ -47,6 +47,7 @@ pub fn read_png(path: &Path, linear: bool) -> Result<Image, String> {
     Ok(Image { w, h, px })
 }
 
+#[inline(always)]
 fn hash(mut x: u32) -> u32 {
     x ^= x >> 16;
     x = x.wrapping_mul(0x7feb_352d);
@@ -87,6 +88,124 @@ pub fn fbm(p: V3, octaves: u32, seed: u32) -> f32 {
         q = scale(q, 2.03);
     }
     sum / norm_sum
+}
+
+/// [`fbm`] at `p` and at `p` moved by `d` along each axis in turn (finite
+/// differences for bump mapping), the four evaluated side by side.
+pub fn fbm_steps(p: V3, d: f32, octaves: u32, seed: u32) -> [f32; 4] {
+    let (mut sum, mut amp, mut norm_sum) = ([0.0f32; 4], 1.0f32, 0.0f32);
+    // Lane k is the point stepped along axis k - 1 (lane 0 not at all).
+    let mut q = [[p[0], p[0] + d, p[0], p[0]], [p[1], p[1], p[1] + d, p[1]], [p[2], p[2], p[2], p[2] + d]];
+    #[cfg(target_arch = "x86_64")]
+    let fast = std::arch::is_x86_feature_detected!("avx2");
+    for o in 0..octaves.max(1) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: only called where the CPU has AVX2.
+        let v = if fast { unsafe { avx2::value_noise4(q, seed.wrapping_add(o)) } } else { value_noise4(q, seed.wrapping_add(o)) };
+        #[cfg(not(target_arch = "x86_64"))]
+        let v = value_noise4(q, seed.wrapping_add(o));
+        for k in 0..4 {
+            sum[k] += amp * v[k];
+        }
+        norm_sum += amp;
+        amp *= 0.55;
+        q = q.map(|a| a.map(|v| v * 2.03));
+    }
+    sum.map(|s| s / norm_sum)
+}
+
+/// [`value_noise`] at four points at once (`p[axis][lane]`).
+#[inline(always)]
+fn value_noise4(p: [[f32; 4]; 3], seed: u32) -> [f32; 4] {
+    let salt = seed.wrapping_mul(0x9e37_79b9);
+    let primes = [73_856_093u32, 19_349_663, 83_492_791];
+    let mut t = [[0.0f32; 4]; 3];
+    // Per axis and lane, the hash inputs of the cell's lower and upper lattice lines.
+    let mut h = [[[0u32; 4]; 2]; 3];
+    for a in 0..3 {
+        for k in 0..4 {
+            let f = p[a][k].floor();
+            let u = p[a][k] - f;
+            t[a][k] = u * u * (3.0 - 2.0 * u);
+            let i = f as i32;
+            h[a][0][k] = (i as u32).wrapping_mul(primes[a]);
+            h[a][1][k] = (i.wrapping_add(1) as u32).wrapping_mul(primes[a]);
+        }
+    }
+    let mut acc = [0.0f32; 4];
+    for c in 0..8 {
+        let (dx, dy, dz) = (c & 1, (c >> 1) & 1, (c >> 2) & 1);
+        for k in 0..4 {
+            let v = hash(h[0][dx][k] ^ h[1][dy][k] ^ h[2][dz][k] ^ salt);
+            let v = (v >> 8) as i32 as f32 / (1u32 << 24) as f32;
+            let w = |a: usize, s: usize| if s == 1 { t[a][k] } else { 1.0 - t[a][k] };
+            acc[k] += w(0, dx) * w(1, dy) * w(2, dz) * v;
+        }
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::{
+        __m128, __m128i, __m256i, _mm256_add_ps, _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps, _mm256_mul_ps,
+        _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_set1_ps, _mm256_set_m128, _mm256_set_m128i, _mm256_setzero_ps, _mm256_srli_epi32,
+        _mm256_xor_si256, _mm_add_epi32, _mm_add_ps, _mm_cvtps_epi32, _mm_floor_ps, _mm_loadu_ps, _mm_mul_ps, _mm_mullo_epi32,
+        _mm_set1_epi32, _mm_set1_ps, _mm_storeu_ps, _mm_sub_ps, _mm_xor_si128,
+    };
+
+    /// [`super::hash`] on eight lanes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hash(x: __m256i) -> __m256i {
+        let x = _mm256_xor_si256(x, _mm256_srli_epi32::<16>(x));
+        let x = _mm256_mullo_epi32(x, _mm256_set1_epi32(0x7feb_352d));
+        let x = _mm256_xor_si256(x, _mm256_srli_epi32::<15>(x));
+        let x = _mm256_mullo_epi32(x, _mm256_set1_epi32(0x846c_a68b_u32 as i32));
+        _mm256_xor_si256(x, _mm256_srli_epi32::<16>(x))
+    }
+
+    /// [`super::value_noise4`], eight lattice corners per instruction.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn value_noise4(p: [[f32; 4]; 3], seed: u32) -> [f32; 4] {
+        let primes = [73_856_093, 19_349_663, 83_492_791];
+        let one = _mm_set1_ps(1.0);
+        let mut w: [[__m128; 2]; 3] = [[one; 2]; 3];
+        let mut h: [[__m128i; 2]; 3] = [[_mm_set1_epi32(0); 2]; 3];
+        for a in 0..3 {
+            // SAFETY: `p[a]` is four f32s.
+            let v = unsafe { _mm_loadu_ps(p[a].as_ptr()) };
+            let f = _mm_floor_ps(v);
+            let u = _mm_sub_ps(v, f);
+            let t = _mm_mul_ps(_mm_mul_ps(u, u), _mm_sub_ps(_mm_set1_ps(3.0), _mm_add_ps(u, u)));
+            w[a] = [_mm_sub_ps(one, t), t];
+            let i = _mm_cvtps_epi32(f);
+            let prime = _mm_set1_epi32(primes[a]);
+            h[a] = [_mm_mullo_epi32(i, prime), _mm_mullo_epi32(_mm_add_epi32(i, _mm_set1_epi32(1)), prime)];
+        }
+        // Low half: the corners at x, high half: at x + 1.
+        let hx = _mm256_set_m128i(h[0][1], h[0][0]);
+        let wx = _mm256_set_m128(w[0][1], w[0][0]);
+        let salt = _mm256_set1_epi32(seed.wrapping_mul(0x9e37_79b9) as i32);
+        let unit = _mm256_set1_ps(1.0 / (1u32 << 24) as f32);
+        let mut acc = _mm256_setzero_ps();
+        for dy in 0..2 {
+            for dz in 0..2 {
+                let hyz = _mm_xor_si128(h[1][dy], h[2][dz]);
+                let key = _mm256_xor_si256(_mm256_xor_si256(hx, _mm256_set_m128i(hyz, hyz)), salt);
+                // SAFETY: this function only runs where the CPU has AVX2.
+                let hashed = unsafe { hash(key) };
+                let v = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<8>(hashed)), unit);
+                let wyz = _mm_mul_ps(w[1][dy], w[2][dz]);
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(v, _mm256_mul_ps(wx, _mm256_set_m128(wyz, wyz))));
+            }
+        }
+        let sum = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+        let mut out = [0.0f32; 4];
+        // SAFETY: `out` is four f32s.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), sum) };
+        out
+    }
 }
 
 fn face_dir(face: usize, u: f32, v: f32) -> V3 {
@@ -196,5 +315,23 @@ impl Sky {
         let a = crate::math::lerp(at(x0, y0), at(x0 + 1, y0), tx);
         let b = crate::math::lerp(at(x0, y0 + 1), at(x0 + 1, y0 + 1), tx);
         crate::math::lerp(a, b, ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stepped_noise_matches_one_point_at_a_time() {
+        for i in 0..400 {
+            let p = [0.37, 1.91, -2.77].map(|k| k * i as f32 * 0.31 - 20.0);
+            let (d, oct) = (0.01 + 0.004 * i as f32, 1 + i % 6);
+            let got = fbm_steps(p, d, oct, 9);
+            let plain = [p, add(p, [d, 0.0, 0.0]), add(p, [0.0, d, 0.0]), add(p, [0.0, 0.0, d])].map(|q| fbm(q, oct, 9));
+            for (a, b) in got.iter().zip(plain) {
+                assert!((a - b).abs() < 2e-3, "{a} and {b} at {p:?} step {d}, {oct} octaves");
+            }
+        }
     }
 }

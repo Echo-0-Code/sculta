@@ -70,6 +70,93 @@ impl Mipped {
     }
 }
 
+/// Channels of a [`Packed`] texel, in order.
+const CH: usize = 10;
+
+/// Every map of a material in one mip chain, 16 bits a channel, so one look-up
+/// reads one run of memory instead of five: base colour (3), roughness,
+/// metallic, ambient occlusion, normal (3). Linear values in 0..1.
+pub struct Packed {
+    levels: Vec<(usize, usize, Vec<[u16; CH]>)>,
+}
+
+/// A sampled [`Packed`] texel; maps the material lacks read as `None`.
+pub struct Sample {
+    pub base: Option<V3>,
+    pub roughness: Option<f32>,
+    pub metallic: Option<f32>,
+    pub ao: Option<f32>,
+    pub normal: Option<V3>,
+}
+
+impl Packed {
+    /// Pack `maps` if every map present has the base colour's size.
+    fn new(maps: &PbrMaps) -> Option<Packed> {
+        let base = maps.base.as_ref()?;
+        let all = [&maps.roughness, &maps.metallic, &maps.ao, &maps.normal];
+        let same = |m: &Mipped| m.levels.len() == base.levels.len() && m.levels[0].w == base.levels[0].w && m.levels[0].h == base.levels[0].h;
+        if !all.iter().all(|m| m.as_ref().is_none_or(same)) {
+            return None;
+        }
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+        let levels = base
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(l, img)| {
+                let at = |m: &Option<Mipped>, i: usize| m.as_ref().map_or([0.0; 3], |m| m.levels[l].px[i]);
+                let px = (0..img.px.len())
+                    .map(|i| {
+                        let (b, n) = (img.px[i], at(&maps.normal, i));
+                        [q(b[0]), q(b[1]), q(b[2]), q(at(&maps.roughness, i)[0]), q(at(&maps.metallic, i)[0]), q(at(&maps.ao, i)[0]), q(n[0]), q(n[1]), q(n[2]), 0]
+                    })
+                    .collect();
+                (img.w, img.h, px)
+            })
+            .collect();
+        Some(Packed { levels })
+    }
+
+    fn bilinear(&self, l: usize, u: f32, v: f32, out: &mut [f32; CH], weight: f32) {
+        let (w, h, px) = (&self.levels[l].0, &self.levels[l].1, &self.levels[l].2);
+        let x = (u - u.floor()) * *w as f32 - 0.5;
+        let y = ((1.0 - v) - (1.0 - v).floor()) * *h as f32 - 0.5;
+        let (fx, fy) = (x - x.floor(), y - y.floor());
+        let wrap = |i: f32, n: usize| (i as isize).rem_euclid(n as isize) as usize;
+        let (x0, y0) = (wrap(x.floor(), *w), wrap(y.floor(), *h));
+        let (x1, y1) = ((x0 + 1) % w, (y0 + 1) % h);
+        let k = weight / 65535.0;
+        for (i, wt) in [(y0 * w + x0, (1.0 - fx) * (1.0 - fy)), (y0 * w + x1, fx * (1.0 - fy)), (y1 * w + x0, (1.0 - fx) * fy), (y1 * w + x1, fx * fy)] {
+            let t = &px[i];
+            for c in 0..CH {
+                out[c] += t[c] as f32 * wt * k;
+            }
+        }
+    }
+
+    /// As [`Mipped::sample`], for all the maps at once.
+    pub fn sample(&self, maps: &PbrMaps, uv: [f32; 2], lod: f32) -> Sample {
+        let max = (self.levels.len() - 1) as f32;
+        let lod = lod.clamp(0.0, max);
+        let l0 = lod.floor() as usize;
+        let t = lod - l0 as f32;
+        let mut c = [0.0; CH];
+        if t < 0.05 || l0 + 1 >= self.levels.len() {
+            self.bilinear(l0, uv[0], uv[1], &mut c, 1.0);
+        } else {
+            self.bilinear(l0, uv[0], uv[1], &mut c, 1.0 - t);
+            self.bilinear(l0 + 1, uv[0], uv[1], &mut c, t);
+        }
+        Sample {
+            base: Some([c[0], c[1], c[2]]),
+            roughness: maps.roughness.as_ref().map(|_| c[3]),
+            metallic: maps.metallic.as_ref().map(|_| c[4]),
+            ao: maps.ao.as_ref().map(|_| c[5]),
+            normal: maps.normal.as_ref().map(|_| [c[6], c[7], c[8]]),
+        }
+    }
+}
+
 /// The maps of one material; any may be missing.
 #[derive(Default)]
 pub struct PbrMaps {
@@ -79,6 +166,10 @@ pub struct PbrMaps {
     /// Tangent-space normal map (OpenGL convention, +Y up).
     pub normal: Option<Mipped>,
     pub ao: Option<Mipped>,
+    /// All of the above in one chain, when their sizes match.
+    pub packed: Option<Packed>,
+    /// The image files' contents, hashed.
+    pub hash: u64,
 }
 
 impl PbrMaps {
@@ -97,13 +188,45 @@ impl PbrMaps {
         if base.is_none() {
             return Ok(None);
         }
-        Ok(Some(PbrMaps {
+        let mut maps = PbrMaps {
             base,
             roughness: read("roughness", true)?,
             metallic: read("metallic", true)?,
             normal: read("normal", true)?,
             ao: if with_ao { read("ambientOcclusion", true)? } else { None },
-        }))
+            packed: None,
+            hash: 0,
+        };
+        let mut h = crate::keys::Fnv::default();
+        for ch in ["baseColor", "roughness", "metallic", "normal", "ambientOcclusion"] {
+            h.u64(crate::keys::file_hash(&path(ch)));
+        }
+        maps.hash = h.finish();
+        maps.packed = Packed::new(&maps);
+        if maps.packed.is_some() {
+            // The packed chain holds it all now; keep only the sizes.
+            for m in [&mut maps.base, &mut maps.roughness, &mut maps.metallic, &mut maps.normal, &mut maps.ao].into_iter().flatten() {
+                for l in &mut m.levels {
+                    l.px = Vec::new();
+                }
+            }
+        }
+        Ok(Some(maps))
+    }
+
+    /// Every map at `uv` and mip level `lod`.
+    pub fn sample(&self, uv: [f32; 2], lod: f32) -> Sample {
+        if let Some(p) = &self.packed {
+            return p.sample(self, uv, lod);
+        }
+        let one = |m: &Option<Mipped>| m.as_ref().map(|m| m.sample(uv, lod));
+        Sample {
+            base: one(&self.base),
+            roughness: one(&self.roughness).map(|c| c[0]),
+            metallic: one(&self.metallic).map(|c| c[0]),
+            ao: one(&self.ao).map(|c| c[0]),
+            normal: one(&self.normal),
+        }
     }
 
     pub fn width(&self) -> usize {

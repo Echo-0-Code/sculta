@@ -259,3 +259,61 @@ fn depth_of_field_softens_only_what_is_off_focus() {
     let (near_focus, far_focus) = (diff(&at(9.5, 0.3)), diff(&at(1.0, 0.3)));
     assert!(far_focus > 2 * near_focus, "{far_focus} {near_focus}");
 }
+
+/// The corner scene with sixteen sub-frames, a moving box, a sun with shadows and occlusion.
+fn busy(shading: &str) -> Shot {
+    shot(&CORNER.replacen(
+        '{',
+        &format!(
+            r#"{{"samples": 16, "shutter": 0.5, "shading": "{shading}",
+                "ao": {{"radius": 1.0, "samples": 8}},
+                "lights": [{{"type": "sun", "dir": [-0.4, 0.5, -1], "energy": 4}}],"#
+        ),
+        1,
+    )
+    .replace(r#""mover": {}"#, r#""mover": {"loc": [[0, [0, -0.6, 0]], [2, [0, 0.6, 0]]], "rot": [[0, [0, 0, 0]], [2, [0, 0, 8]]]}"#))
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let mse = a.iter().zip(b).map(|(x, y)| f64::from(x.abs_diff(*y)).powi(2)).sum::<f64>() / a.len() as f64;
+    10.0 * (255.0 * 255.0 / mse.max(1e-12)).log10()
+}
+
+#[test]
+fn shared_shading_matches_full_shading() {
+    let scene = corner_scene();
+    let full = render_rgb(&busy("full"), &scene, 1);
+    let shared = render_rgb(&busy("adaptive"), &scene, 1);
+    let p = psnr(&full, &shared);
+    assert!(p > 45.0, "sharing colours between sub-frames costs {p:.1} dB");
+}
+
+#[test]
+fn a_frame_split_into_bands_matches_one_thread() {
+    let scene = corner_scene();
+    let s = busy("full");
+    let one = render_rgb(&s, &scene, 1);
+    for threads in [2, 5] {
+        assert_eq!(sculta_cine::render_rgb_on(&s, &scene, 1, threads), one, "{threads} threads");
+    }
+}
+
+#[test]
+fn frame_keys_follow_what_the_frame_shows() {
+    let mut scene = corner_scene();
+    scene.add_mesh("faraway", Some("far".into()), &sculta_core::primitives::make_box(1.0, 1.0, 1.0, 0));
+    let with_far = |z: f32| {
+        let mut s = busy("adaptive");
+        let g: sculta_cine::shot::Group = serde_json::from_str(&format!(r#"{{"loc": [-4000, 0, {z}]}}"#)).expect("group parses");
+        s.groups.insert("far".into(), g);
+        s
+    };
+    let key = |s: &Shot, f: i32| sculta_cine::Renderer::bare(s, &scene).frame_key(f);
+    let base = with_far(0.0);
+    assert_eq!(key(&base, 1), key(&with_far(0.0), 1), "the same inputs give the same key");
+    assert_ne!(key(&base, 1), key(&base, 2), "the box moves between frames");
+    assert_eq!(key(&base, 1), key(&with_far(30.0), 1), "a part far out of view and out of shadow range does not count");
+    let mut brighter = with_far(0.0);
+    brighter.lights[0].energy = sculta_cine::shot::Scalar::Const(5.0);
+    assert_ne!(key(&base, 1), key(&brighter, 1), "a light change does");
+}

@@ -127,3 +127,25 @@ pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's defa
 | `cameras[].focus` / `aperture` | Distance in focus and the lens opening's diameter, in metres, both keyable. Blur is capped at 2.5 % of the image height. |
 
 `ao` and focus are screen-space: translucent materials cast no occlusion and are blurred with what is behind them.
+
+## Speed
+
+```bash
+sculta shot intro.json -o frames/f_%04d.png --changed            # only frames whose inputs moved
+sculta shot intro.json -o look/f_%04d.png --frames 240 --draft   # 2 samples, 1024 shadows: look checks
+sculta shot intro.json -o new/f_%04d.png --frames 130,240 --timings --compare old/f_%04d.png
+```
+
+| Option or field | Meaning |
+|---|---|
+| `"shading": "adaptive"` | The default. Every sub-frame still finds its own visible surface (edges and motion blur need that), but a spot's colour is reused once its first sub-frames agree, so most pixels are shaded four or five times instead of `samples` times. Spots are filed by where they sit in the frame's middle view, so moving textures slide rather than smear. Glints, shadow edges, side-on surfaces and parts that move more than a few pixels in the shutter go on being shaded every time. Within noise of `full` against a 64-sample render. |
+| `"shading": "full"` | Shade every sub-frame of every pixel: the exact, slower path. |
+| `--changed` | Keeps a key per frame in `f_keys.txt` beside the frames: the camera over the shutter, the lights, the look, and every part in view or within shadow range, with its mesh, materials and textures. Frames whose key is unchanged and whose file exists are skipped, so a stopped render resumes where it stopped. |
+| `--draft` | `samples` 2 and `shadows.size` at most 1024, without editing the shot file. |
+| `--timings` | CPU time per stage (shadows, raster, ao, shade, stars, translucent, post, png), per frame and on average, with the share of samples shaded and the shadow-map memory. |
+| `--compare PATTERN` | After rendering, compare each frame with the same frame of `PATTERN`: PSNR, the worst pixel, and the share of pixels more than 4 levels off. |
+| `--threads N` | With fewer frames than threads, each frame is split into bands, so a single still uses every core. |
+
+Shadow maps are drawn in 64-texel tiles only where something in view looks them up, so a 4096 map takes a fraction of its 64 MB. A thread that still cannot get memory hands its frame back and stops; the others finish the job.
+
+`bench/shot/run.py` renders a small self-contained scene (displaced procedural rocks, a textured crate, three suns, point lights, stars, plumes, motion blur, occlusion) with `--timings` and compares it with references made by `--reference` in `full` shading.

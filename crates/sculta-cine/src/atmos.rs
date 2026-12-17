@@ -9,9 +9,23 @@ use crate::{srgb_to_linear, View};
 /// Golden angle in radians, for spiral sample patterns.
 const GOLDEN: f32 = 2.399_963;
 
+/// Furthest an occlusion sample lies from its pixel, in an image `h` rows high.
+pub(crate) fn reach_px(h: usize) -> f32 {
+    0.12 * h as f32
+}
+
+/// Which rows of a buffer to work out, and where the buffer sits in the frame.
+pub(crate) struct Rows {
+    pub shade: std::ops::Range<usize>,
+    /// Frame row of the buffer's first row.
+    pub top: usize,
+    pub frame_h: usize,
+}
+
 /// Ambient visibility per pixel (1 = open) from reciprocal view depths.
 /// `seed` turns the sample pattern so sub-frames average its noise away.
-pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, view: &View, seed: f32, out: &mut Vec<f32>) {
+#[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
+pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, view: &View, seed: f32, out: &mut Vec<f32>) {
     out.clear();
     out.resize(w * h, 1.0);
     let n_samples = ao.samples.clamp(1, 64);
@@ -25,8 +39,8 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, view: &View,
         let z = 1.0 / iz;
         Some([(x as f32 + 0.5 - view.cx) * z * inv_f, (view.cy - y as f32 - 0.5) * z * inv_f, z])
     };
-    let max_px = 0.12 * h as f32;
-    for y in 0..h {
+    let max_px = reach_px(rows.frame_h);
+    for y in rows.shade {
         for x in 0..w {
             let Some(p) = pos(x, y) else { continue };
             let reach = (view.focal * ao.radius / p[2]).min(max_px);
@@ -48,7 +62,7 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, view: &View,
                 n = scale(n, -1.0);
             }
             // Interleaved gradient noise.
-            let turn = std::f32::consts::TAU * (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32 + seed).fract()).fract();
+            let turn = std::f32::consts::TAU * (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * (y + rows.top) as f32 + seed).fract()).fract();
             let mut occ = 0.0;
             for k in 0..n_samples {
                 let t = (k as f32 + 0.5) / n_samples as f32;
@@ -73,6 +87,7 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, view: &View,
 }
 
 /// Fog resolved for one frame.
+#[derive(Debug)]
 pub(crate) struct FrameFog {
     pub color: V3,
     pub density: f32,
