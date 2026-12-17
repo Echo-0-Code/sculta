@@ -107,3 +107,23 @@ pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's defa
 | `samples` | Sub-frames per frame, each shifted by a Halton sub-pixel offset (anti-aliasing) and averaged in HDR before bloom and tone mapping. |
 | `shutter` | Spreads the samples over this many frames around each frame (Blender's motion blur Shutter). Shadow maps are built once per frame. |
 | `materials.NAME.alpha` / `fade` | Translucent materials (`alpha < 1`, or a `fade` ramp of alpha along one axis of each part's bounds, 0..1) draw after the opaque scene, sorted back to front and blended over it, both faces. `emissive` (linear) and `emissive_strength` override the glow. |
+
+## Contact shadows, fog and depth of field (step 6)
+
+```json
+"ao": {"radius": 0.7, "strength": 1.0, "samples": 10},
+"fog": {"color": [0.36, 0.43, 0.56], "density": 0.002, "falloff": 32, "start": 8, "glow": 0.0025},
+"cameras": [{"start": 1, "lens": 40, "eye": [0, -4, 2], "target": [0, 0, 2], "focus": [[1, 3.0], [60, 2.0]], "aperture": 0.035}]
+```
+
+| Field | Meaning |
+|---|---|
+| `ao` | Screen-space ambient occlusion from the depth buffer: surfaces within `radius` metres of each other shade each other. `strength` scales it, `samples` is per pixel and sub-frame (default 8), and `direct` (0.3) is the share that also darkens direct light. Ambient light gets all of it. |
+| `fog.color` / `density` | Display sRGB colour and extinction per metre, both keyable. |
+| `fog.falloff` / `base` | Height fog: `density` holds at z = `base` and falls by e every `falloff` metres up. `falloff` 0 (default) is the same at every height. |
+| `fog.start` | Metres of clear air in front of the camera. |
+| `fog.sky_distance` | How far away the background counts as being (1000). Upward rays leave height fog and stay clear; the horizon fills in. |
+| `fog.glow` | Scattering per metre around point lights, keyable: halos round lamps in thick air. Not shadowed; surfaces in front still cut it off. |
+| `cameras[].focus` / `aperture` | Distance in focus and the lens opening's diameter, in metres, both keyable. Blur is capped at 2.5 % of the image height. |
+
+`ao` and focus are screen-space: translucent materials cast no occlusion and are blurred with what is behind them.

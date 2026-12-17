@@ -50,6 +50,12 @@ pub struct Shot {
     /// Bloom, exposure and view transform.
     #[serde(default)]
     pub post: Post,
+    /// Screen-space ambient occlusion: contact shadows where surfaces meet.
+    #[serde(default)]
+    pub ao: Option<Ao>,
+    /// Distance and height fog.
+    #[serde(default)]
+    pub fog: Option<Fog>,
     /// Material overrides by name (applied to every model).
     #[serde(default)]
     pub materials: BTreeMap<String, MatOverride>,
@@ -389,6 +395,65 @@ pub struct CameraCut {
     /// Near and far clip distances.
     #[serde(default = "default_clip")]
     pub clip: [f32; 2],
+    /// Distance in focus, metres, constant or keyed (depth of field).
+    #[serde(default)]
+    pub focus: Option<Scalar>,
+    /// Lens opening's diameter in metres, constant or keyed; 0 or absent = all sharp.
+    #[serde(default)]
+    pub aperture: Option<Scalar>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ao {
+    /// World radius within which surfaces shade each other, metres.
+    #[serde(default = "ao_radius")]
+    pub radius: f32,
+    #[serde(default = "one")]
+    pub strength: f32,
+    /// Depth samples per pixel and sub-frame.
+    #[serde(default = "ao_samples")]
+    pub samples: usize,
+    /// Share of the occlusion that also darkens direct light (ambient always gets all of it).
+    #[serde(default = "ao_direct")]
+    pub direct: f32,
+}
+
+fn ao_radius() -> f32 {
+    0.5
+}
+fn ao_samples() -> usize {
+    8
+}
+fn ao_direct() -> f32 {
+    0.3
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fog {
+    /// Display sRGB, constant or keyed.
+    pub color: Track,
+    /// Extinction per metre at height `base`, constant or keyed.
+    pub density: Scalar,
+    #[serde(default)]
+    pub base: f32,
+    /// Metres of height over which the density falls by e; 0 = the same at every height.
+    #[serde(default)]
+    pub falloff: f32,
+    /// Clear air in front of the camera, metres.
+    #[serde(default)]
+    pub start: f32,
+    /// How far away the background counts as being.
+    #[serde(default = "sky_distance")]
+    pub sky_distance: f32,
+    /// Scattering per metre around point lights: halos in thick air. Constant or keyed.
+    #[serde(default = "zero")]
+    pub glow: Scalar,
+}
+
+fn sky_distance() -> f32 {
+    1000.0
 }
 
 fn default_up() -> V3 {
