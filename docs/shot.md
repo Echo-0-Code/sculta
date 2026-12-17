@@ -148,4 +148,14 @@ sculta shot intro.json -o new/f_%04d.png --frames 130,240 --timings --compare ol
 
 Shadow maps are drawn in 64-texel tiles only where something in view looks them up, so a 4096 map takes a fraction of its 64 MB. A thread that still cannot get memory hands its frame back and stops; the others finish the job.
 
+### A faster build for this machine
+
+On an x86-64 CPU with AVX2 and FMA (Intel Haswell, AMD Excavator or later), build for that level for about 10 % faster renders with the same pixels:
+
+```bash
+cargo build --release -p sculta-cli --config 'build.rustflags=["-C", "target-cpu=x86-64-v3"]'
+```
+
+Measured on an i5-12400F, best of three: the Marauders intro check frames went from 2.63 to 2.31 s CPU per frame (`shade` 1.96 to 1.68 s), `bench/shot` from 533 to 490 ms, and every frame was identical to the default build. The binary will not start on older x86 CPUs, so it is not the default. `lto = "fat"` gave nothing over the default thin LTO.
+
 `bench/shot/run.py` renders a small self-contained scene (displaced procedural rocks, a textured crate, three suns, point lights, stars, plumes, motion blur, occlusion) with `--timings` and compares it with references made by `--reference` in `full` shading.
