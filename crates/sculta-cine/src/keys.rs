@@ -154,7 +154,7 @@ pub(crate) fn part_hash(p: &crate::Part) -> u64 {
 pub(crate) fn mat_hash(m: &crate::Mat) -> u64 {
     let mut h = Fnv::default();
     h.text(&format!("{} {:?} {} {} {} {:?} {} {:?} {:?}", m.name, m.base, m.alpha, m.metallic, m.roughness, m.emissive, m.double_sided, m.procedural, m.fade));
-    h.u64(m.maps.as_ref().map_or(0, |t| t.hash));
+    h.u64(m.maps.as_ref().map_or(0, |t| t.hash)).u64(m.emissive_map.as_ref().map_or(0, |e| e.1));
     h.finish()
 }
 

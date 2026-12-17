@@ -317,3 +317,50 @@ fn frame_keys_follow_what_the_frame_shows() {
     brighter.lights[0].energy = sculta_cine::shot::Scalar::Const(5.0);
     assert_ne!(key(&base, 1), key(&brighter, 1), "a light change does");
 }
+
+/// A 4 x 4 PNG of one colour.
+fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 4, 4);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().expect("png header").write_image_data(&rgb.repeat(16)).expect("png data");
+    out
+}
+
+#[test]
+fn embedded_images_colour_and_light_the_surface() {
+    let tex = |rgb: [u8; 3]| sculta_core::mesh::Texture { name: "t".into(), mime: "image/png", data: solid_png(rgb).into(), sampler: [0; 4] };
+    let scene_with = |f: &dyn Fn(&mut sculta_core::mesh::Material)| {
+        let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+        mesh.materials = vec![sculta_core::mesh::Material { name: "m".into(), color: [1.0, 1.0, 1.0, 1.0], ..Default::default() }];
+        for face in &mut mesh.faces {
+            face.uvs = vec![[0.5, 0.5]; face.verts.len()];
+        }
+        f(&mut mesh.materials[0]);
+        let mut scene = Scene::new();
+        scene.add_mesh("cube", Some("mover".into()), &mesh);
+        scene
+    };
+    let s = shot(SHOT);
+    let at = |scene: &Scene| px(&render_rgb(&s, scene, 1), 64, 32, 24);
+    let plain = at(&scene_with(&|_| {}));
+    let green = at(&scene_with(&|m| m.base_color_tex = Some(tex([40, 220, 40]))));
+    assert!(plain[0].abs_diff(plain[1]) < 8, "plain white cube: {plain:?}");
+    assert!(green[1] > 2 * green[0] && green[1] > 2 * green[2], "base colour image: {green:?}");
+    // Tinted by the colour factor: a red factor over a green image leaves little.
+    let tinted = at(&scene_with(&|m| {
+        m.base_color_tex = Some(tex([40, 220, 40]));
+        m.color = [1.0, 0.2, 0.2, 1.0];
+    }));
+    assert!(tinted[1] < green[1] / 2, "tinted by the factor: {tinted:?} vs {green:?}");
+    // An emissive image glows through the emissive factor, with no light at all.
+    let dark = shot(&SHOT.replace(r#""energy": 3"#, r#""energy": 0"#));
+    let glow = scene_with(&|m| {
+        m.color = [0.0, 0.0, 0.0, 1.0];
+        m.emissive = [1.0, 1.0, 1.0];
+        m.emissive_tex = Some(tex([255, 60, 0]));
+    });
+    let g = px(&render_rgb(&dark, &glow, 1), 64, 32, 24);
+    assert!(g[0] > 150 && g[2] < 40, "emissive image: {g:?}");
+}

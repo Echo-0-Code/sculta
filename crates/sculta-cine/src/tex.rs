@@ -10,6 +10,12 @@ pub struct Mipped {
     levels: Vec<Image>,
 }
 
+impl std::fmt::Debug for Mipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Mipped({}px)", self.width())
+    }
+}
+
 impl Mipped {
     pub fn new(img: Image) -> Mipped {
         let mut levels = vec![img];
@@ -170,6 +176,9 @@ pub struct PbrMaps {
     pub packed: Option<Packed>,
     /// The image files' contents, hashed.
     pub hash: u64,
+    /// The base colour map is multiplied by the material's colour (glTF's rule for
+    /// embedded images); maps from a `textures` folder replace it.
+    pub tinted: bool,
 }
 
 impl PbrMaps {
@@ -196,6 +205,7 @@ impl PbrMaps {
             ao: if with_ao { read("ambientOcclusion", true)? } else { None },
             packed: None,
             hash: 0,
+            tinted: false,
         };
         let mut h = crate::keys::Fnv::default();
         for ch in ["baseColor", "roughness", "metallic", "normal", "ambientOcclusion"] {
@@ -212,6 +222,16 @@ impl PbrMaps {
             }
         }
         Ok(Some(maps))
+    }
+
+    /// A base colour map from a glTF's embedded image (sRGB PNG or JPEG bytes).
+    pub fn embedded(bytes: &[u8]) -> Result<PbrMaps, String> {
+        let mut maps = PbrMaps { base: Some(Mipped::new(crate::sky::decode_image(bytes, false)?)), tinted: true, ..Default::default() };
+        let mut h = crate::keys::Fnv::default();
+        h.bytes(bytes);
+        maps.hash = h.finish();
+        maps.packed = Packed::new(&maps);
+        Ok(maps)
     }
 
     /// Every map at `uv` and mip level `lod`.
