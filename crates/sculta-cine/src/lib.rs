@@ -784,8 +784,9 @@ impl<'a> Renderer<'a> {
             let iz = 1.0 / p[2];
             [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
         };
+        let banded = t.h < self.shot.height;
         for (pi, part) in self.scene.parts.iter().enumerate() {
-            if !s.seen[pi] {
+            if !s.seen[pi] || (banded && !reaches_rows(view, &s.xf[pi], part, t.h)) {
                 continue;
             }
             let x = &s.xf[pi];
@@ -1224,6 +1225,24 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
             t.bary[i] = [sb[1], sb[2]];
         }
     }
+}
+
+/// Whether a part's bounding sphere can cover any of rows `0..h` of `view`
+/// (a band's view, its first row at 0). Spheres crossing the near plane always can.
+fn reaches_rows(view: &View, x: &Xform, part: &Part, h: usize) -> bool {
+    let c = sub(x.point(part.center), view.eye);
+    let r = part.radius * x.scale;
+    let (vy, vz) = (dot(c, view.up), dot(c, view.fwd));
+    if vz - r <= view.near {
+        return true;
+    }
+    // Highest and lowest y/z over the sphere's bounding box (z > 0 throughout).
+    let (top, bottom) = (vy + r, vy - r);
+    let hi = (top / (vz - r)).max(top / (vz + r));
+    let lo = (bottom / (vz - r)).min(bottom / (vz + r));
+    // Screen y grows downwards; one row of slack for pixel-centre rounding.
+    let (y0, y1) = (view.cy - hi * view.focal - 1.0, view.cy - lo * view.focal + 1.0);
+    y1 >= 0.0 && y0 < h as f32
 }
 
 /// Split every triangle into four, `levels` times (corners stay unwelded).
