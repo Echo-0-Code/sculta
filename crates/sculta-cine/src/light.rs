@@ -11,7 +11,49 @@ pub struct FrameLight {
     pub point: bool,
     /// Linear radiance scale (colour x energy).
     pub rgb: V3,
+    /// Spot: the cone it shines in.
+    pub cone: Option<Cone>,
+    /// Point or spot: metres beyond which it gives nothing (0 = no limit).
+    pub range: f32,
     pub shadow: Option<ShadowMap>,
+}
+
+/// A spot light's cone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cone {
+    /// Unit direction the light travels along the cone's axis.
+    pub axis: V3,
+    /// Cosine of the half angle: no light outside it.
+    pub cos_edge: f32,
+    /// How far inside the edge, in cosine, the light takes to reach full strength.
+    pub soft: f32,
+}
+
+impl Cone {
+    /// Share of the light reaching direction `travel` (unit, from the lamp outwards),
+    /// as Cycles masks spot lights: a smoothstep over the softened rim.
+    pub fn mask(&self, travel: V3) -> f32 {
+        let t = dot(travel, self.axis) - self.cos_edge;
+        if t <= 0.0 {
+            0.0
+        } else if t < self.soft {
+            let x = t / self.soft;
+            x * x * (3.0 - 2.0 * x)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Windowed falloff to nothing at `range` metres (1 throughout with no range), on squared distance `r2`.
+#[inline]
+pub fn range_window(range: f32, r2: f32) -> f32 {
+    if range <= 0.0 {
+        return 1.0;
+    }
+    let q = r2 / (range * range);
+    let w = (1.0 - q * q).max(0.0);
+    w * w
 }
 
 /// Depths along a sun's light, on a grid of `size` by `size` texels over the
@@ -61,6 +103,8 @@ pub(crate) struct LightState {
     pub vec: V3,
     pub point: bool,
     pub rgb: V3,
+    pub cone: Option<Cone>,
+    pub range: f32,
     pub shadow: bool,
 }
 
@@ -70,13 +114,25 @@ pub(crate) fn light_state(shot: &Shot, f: f32) -> Vec<LightState> {
         .iter()
         .map(|l| {
             let rgb = scale(l.color.at(f), l.energy.at(f));
-            if l.kind == "point" {
+            let along = || norm(l.dir.as_ref().map_or_else(|| sun_travel(l.rot.as_ref().map_or([0.0; 3], |r| r.at(f))), |d| d.at(f)));
+            if l.kind == "point" || l.kind == "spot" {
+                let x = l.group.as_ref().map(|g| shot.group_xform(g, f));
                 let p = l.pos.as_ref().map_or([0.0; 3], |t| t.at(f));
-                let p = l.group.as_ref().map_or(p, |g| shot.group_xform(g, f).point(p));
-                return LightState { vec: p, point: true, rgb: scale(rgb, 1.0 / (4.0 * std::f32::consts::PI)), shadow: false };
+                let p = x.as_ref().map_or(p, |x| x.point(p));
+                let cone = (l.kind == "spot").then(|| {
+                    let axis = along();
+                    let axis = x.as_ref().map_or(axis, |x| norm(x.dir(axis)));
+                    let half = 0.5 * l.angle.as_ref().map_or(45.0, |a| a.at(f)).clamp(0.0, 180.0);
+                    let cos_edge = half.to_radians().cos();
+                    let blend = l.blend.as_ref().map_or(0.15, |b| b.at(f)).clamp(0.0, 1.0);
+                    Cone { axis, cos_edge, soft: (1.0 - cos_edge) * blend }
+                });
+                let range = l.range.as_ref().map_or(0.0, |r| r.at(f).max(0.0));
+                let rgb = scale(rgb, 1.0 / (4.0 * std::f32::consts::PI));
+                return LightState { vec: p, point: true, rgb, cone, range, shadow: false };
             }
-            let along = norm(l.dir.as_ref().map_or_else(|| sun_travel(l.rot.as_ref().map_or([0.0; 3], |r| r.at(f))), |d| d.at(f)));
-            LightState { vec: scale(along, -1.0), point: false, rgb, shadow: l.shadow && rgb != [0.0; 3] }
+            let along = along();
+            LightState { vec: scale(along, -1.0), point: false, rgb, cone: None, range: 0.0, shadow: l.shadow && rgb != [0.0; 3] }
         })
         .collect()
 }
@@ -89,7 +145,7 @@ pub(crate) fn frame_lights(shot: &Shot, casters: &Casters, f: f32, threads: usiz
         if l.shadow {
             suns.push((out.len(), scale(l.vec, -1.0)));
         }
-        out.push(FrameLight { vec: l.vec, point: l.point, rgb: l.rgb, shadow: None });
+        out.push(FrameLight { vec: l.vec, point: l.point, rgb: l.rgb, cone: l.cone, range: l.range, shadow: None });
     }
     let build = |along: V3| build_shadow(casters, along, shot.shadows.size, shot.shadows.distance);
     let maps: Vec<Result<ShadowMap, String>> = if threads > 1 {
@@ -361,11 +417,22 @@ pub fn shade(s: &Surface, p: V3, n: V3, v: V3, lights: &[FrameLight], ambient: V
         let (ldir, rgb) = if l.point {
             let d = sub(l.vec, p);
             let r2 = dot(d, d).max(1e-4);
-            let rgb = scale(l.rgb, 1.0 / r2);
+            let mut rgb = scale(l.rgb, 1.0 / r2);
             if rgb[0].max(rgb[1]).max(rgb[2]) * peak < FAINT {
                 continue;
             }
-            (scale(d, 1.0 / r2.sqrt()), rgb)
+            let ldir = scale(d, 1.0 / r2.sqrt());
+            let mut k = range_window(l.range, r2);
+            if let Some(c) = &l.cone {
+                k *= c.mask(scale(ldir, -1.0));
+            }
+            if k <= 0.0 {
+                continue;
+            }
+            if k < 1.0 {
+                rgb = scale(rgb, k);
+            }
+            (ldir, rgb)
         } else {
             (l.vec, l.rgb)
         };

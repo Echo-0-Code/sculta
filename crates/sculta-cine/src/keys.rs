@@ -93,7 +93,10 @@ impl Renderer<'_> {
         }
         let lights = light::light_state(shot, f as f32);
         for l in &lights {
-            h.floats(&l.vec).floats(&l.rgb).bytes(&[l.point as u8, l.shadow as u8]);
+            h.floats(&l.vec).floats(&l.rgb).bytes(&[l.point as u8, l.shadow as u8]).floats(&[l.range]);
+            if let Some(c) = &l.cone {
+                h.floats(&c.axis).floats(&[c.cos_edge, c.soft]);
+            }
         }
         h.floats(&look.tint).floats(&look.ambient).floats(&[look.exposure]);
         if let Some(g) = &look.fog {

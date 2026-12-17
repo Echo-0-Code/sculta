@@ -144,7 +144,8 @@ impl FrameFog {
         if self.glow <= 0.0 {
             return out;
         }
-        for l in lights.iter().filter(|l| l.point) {
+        // Round halos are for lamps that shine every way; a spot's beam would need its cone.
+        for l in lights.iter().filter(|l| l.point && l.cone.is_none()) {
             let d = sub(l.vec, eye);
             let along = dot(d, dir);
             let off = (dot(d, d) - along * along).max(0.04).sqrt();

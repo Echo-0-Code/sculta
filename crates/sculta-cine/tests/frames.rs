@@ -317,3 +317,47 @@ fn frame_keys_follow_what_the_frame_shows() {
     brighter.lights[0].energy = sculta_cine::shot::Scalar::Const(5.0);
     assert_ne!(key(&base, 1), key(&brighter, 1), "a light change does");
 }
+
+const FLOOR: &str = r#"{
+  "width": 160, "height": 120, "frames": [1, 1],
+  "models": [],
+  "groups": {"floor": {"loc": [0, 0, -1.1]}, "mover": {"loc": [0, 0, -50]}},
+  "cameras": [{"start": 1, "lens": 40, "eye": [0, 0, 10], "target": [0, 0, -1], "up": [0, 1, 0]}],
+  "lights": [LIGHT]
+}"#;
+
+#[test]
+fn spot_lights_light_only_their_cone() {
+    let spot = r#"{"type": "spot", "pos": [0, 0, 5], "dir": [0, 0, -1], "angle": 40, "blend": 0.2, "energy": 3000}"#;
+    let s = shot(&FLOOR.replace("LIGHT", spot));
+    let rgb = render_rgb(&s, &corner_scene(), 1);
+    // The pool is about 2.2 m across its radius; the image is about 10 m wide.
+    assert!(lit(px(&rgb, 160, 80, 60)) > 150, "under the spot: {:?}", px(&rgb, 160, 80, 60));
+    assert_eq!(lit(px(&rgb, 160, 140, 60)), 0, "outside the cone");
+    // Turned away, it lights nothing on the floor.
+    let away = shot(&FLOOR.replace("LIGHT", &spot.replace(r#""dir": [0, 0, -1]"#, r#""dir": [0, 0, 1]"#)));
+    assert_eq!(lit(px(&render_rgb(&away, &corner_scene(), 1), 160, 80, 60)), 0);
+    // A wider cone reaches further.
+    let wide = shot(&FLOOR.replace("LIGHT", &spot.replace(r#""angle": 40"#, r#""angle": 120"#)));
+    assert!(lit(px(&render_rgb(&wide, &corner_scene(), 1), 160, 140, 60)) > 0);
+}
+
+#[test]
+fn range_cuts_a_lamp_off_smoothly() {
+    let lamp = r#"{"type": "point", "pos": [0, 0, 0], "energy": 400}"#;
+    let free = render_rgb(&shot(&FLOOR.replace("LIGHT", lamp)), &corner_scene(), 1);
+    let ranged = render_rgb(&shot(&FLOOR.replace("LIGHT", &lamp.replace("}", r#", "range": 2.5}"#))), &corner_scene(), 1);
+    // 1 m below the lamp it is almost untouched; 3.5 m out it is dark only with a range.
+    let (near_free, near_ranged) = (lit(px(&free, 160, 80, 60)), lit(px(&ranged, 160, 80, 60)));
+    assert!(near_ranged > 0 && near_ranged * 10 > near_free * 8, "{near_ranged} vs {near_free}");
+    assert!(lit(px(&free, 160, 136, 60)) > 0);
+    assert_eq!(lit(px(&ranged, 160, 136, 60)), 0);
+}
+
+#[test]
+fn light_settings_are_checked() {
+    let bad = |l: &str| serde_json::from_str::<Shot>(&FLOOR.replace("LIGHT", l)).unwrap().validate().unwrap_err();
+    assert!(bad(r#"{"type": "spot", "pos": [0, 0, 5], "energy": 1}"#).contains("spot"));
+    assert!(bad(r#"{"type": "point", "pos": [0, 0, 5], "angle": 30, "energy": 1}"#).contains("angle"));
+    assert!(bad(r#"{"type": "sun", "dir": [0, 0, -1], "range": 3, "energy": 1}"#).contains("range"));
+}
