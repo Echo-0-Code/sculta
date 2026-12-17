@@ -54,6 +54,9 @@ pub struct Part {
     pub pos: Vec<V3>,
     pub nrm: Vec<V3>,
     pub uv: Vec<[f32; 2]>,
+    /// Per corner: linear vertex colour (glTF `COLOR_0`), multiplied into the base
+    /// colour. Empty when the mesh has none.
+    pub col: Vec<V3>,
     /// Per triangle: unit tangent along +U, with the bitangent's handedness in the sign of `tan_w`.
     pub tan: Vec<V3>,
     pub tan_w: Vec<f32>,
@@ -136,12 +139,14 @@ impl Scene {
         }
         let nmat = mesh.materials.len().max(1) as u32;
         let corner = mesh.smooth_angle_deg.map(|_| mesh.compute_corner_normals_flat());
+        let painted = mesh.faces.iter().any(|f| !f.colors.is_empty());
         let mut part = Part {
             name: name.to_string(),
             group,
             pos: Vec::new(),
             nrm: Vec::new(),
             uv: Vec::new(),
+            col: Vec::new(),
             tan: Vec::new(),
             tan_w: Vec::new(),
             uv_density: Vec::new(),
@@ -163,6 +168,11 @@ impl Scene {
                     let n = corner.as_ref().map_or(fnrm, |(all, off)| to_v3(all[off[fi] + ci]));
                     part.nrm.push(n);
                     part.uv.push(if has_uv { f.uvs[ci] } else { [0.0; 2] });
+                    if painted {
+                        // Faces keep display sRGB; shading wants linear. Unpainted faces stay white.
+                        let c = f.colors.get(ci).map_or([1.0; 3], |c| [c[0], c[1], c[2]].map(srgb_to_linear));
+                        part.col.push(c);
+                    }
                 }
                 part.tri_mat.push(mat_base + (f.mat_id as u32).min(nmat - 1));
                 let k = part.pos.len() - 3;
@@ -881,6 +891,7 @@ impl<'a> Renderer<'a> {
             let wn = [norm(x.dir(part.nrm[k])), norm(x.dir(part.nrm[k + 1])), norm(x.dir(part.nrm[k + 2]))];
             let wp = [x.point(part.pos[k]), x.point(part.pos[k + 1]), x.point(part.pos[k + 2])];
             let lp = [part.pos[k], part.pos[k + 1], part.pos[k + 2]];
+            let vcol = (!part.col.is_empty()).then(|| [part.col[k], part.col[k + 1], part.col[k + 2]]);
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
             let sky_ambient = look.ambient;
@@ -899,6 +910,10 @@ impl<'a> Renderer<'a> {
                 if dot(n, v) < 0.0 {
                     n = scale(n, -1.0);
                 }
+                let base = match vcol {
+                    Some(c) => math::mul(base, mix(c)),
+                    None => base,
+                };
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
                 let mut col = add(add(amb, direct), m.emissive);
@@ -1006,6 +1021,9 @@ impl<'a> Renderer<'a> {
                 let bt = scale(cross(n, tt), part.tan_w[ti]);
                 n = norm(add(add(scale(tt, tn[0]), scale(bt, tn[1])), scale(n, tn[2].max(0.05))));
             }
+        }
+        if !part.col.is_empty() {
+            surf.base = math::mul(surf.base, lerp3(part.col[k], part.col[k + 1], part.col[k + 2]));
         }
         if let Some(pr) = &m.procedural {
             let (base, nn) = procedural(pr, lp, n, xp, part);
@@ -1231,6 +1249,8 @@ fn subdivide(part: &mut Part, levels: u32) {
     for _ in 0..levels {
         let n = part.tri_mat.len();
         let (mut pos, mut nrm, mut uv) = (Vec::with_capacity(12 * n), Vec::with_capacity(12 * n), Vec::with_capacity(12 * n));
+        let painted = !part.col.is_empty();
+        let mut col = Vec::with_capacity(if painted { 12 * n } else { 0 });
         let mut per_tri = Vec::with_capacity(4 * n);
         for t in 0..n {
             let k = 3 * t;
@@ -1248,10 +1268,17 @@ fn subdivide(part: &mut Part, levels: u32) {
                 }
                 per_tri.push(t);
             }
+            if painted {
+                let cc = |a: usize| part.col[k + a];
+                let cm = |a: usize, b: usize| math::lerp(part.col[k + a], part.col[k + b], 0.5);
+                let (c01, c12, c20) = (cm(0, 1), cm(1, 2), cm(2, 0));
+                col.extend([cc(0), c01, c20, c01, cc(1), c12, c20, c12, cc(2), c01, c12, c20]);
+            }
         }
         part.pos = pos;
         part.nrm = nrm;
         part.uv = uv;
+        part.col = col;
         part.tri_mat = per_tri.iter().map(|&t| part.tri_mat[t]).collect();
         part.tan = per_tri.iter().map(|&t| part.tan[t]).collect();
         part.tan_w = per_tri.iter().map(|&t| part.tan_w[t]).collect();

@@ -143,7 +143,7 @@ pub(crate) fn part_hash(p: &crate::Part) -> u64 {
     let mut h = Fnv::default();
     h.text(&p.name).text(p.group.as_deref().unwrap_or(""));
     let flat = |v: &[V3]| v.iter().flat_map(|c| c.iter().copied()).collect::<Vec<f32>>();
-    h.floats(&flat(&p.pos)).floats(&flat(&p.nrm)).floats(&p.uv.iter().flat_map(|u| u.iter().copied()).collect::<Vec<f32>>());
+    h.floats(&flat(&p.pos)).floats(&flat(&p.nrm)).floats(&flat(&p.col)).floats(&p.uv.iter().flat_map(|u| u.iter().copied()).collect::<Vec<f32>>());
     for m in &p.tri_mat {
         h.bytes(&m.to_le_bytes());
     }
