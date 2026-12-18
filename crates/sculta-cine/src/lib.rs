@@ -586,6 +586,7 @@ struct Canvas {
     rgb: Vec<u8>,
     bloom: Vec<Vec<V3>>,
     dof: Vec<V3>,
+    flare: Vec<Vec<V3>>,
     time: Timings,
 }
 
@@ -603,6 +604,7 @@ impl Canvas {
             rgb: vec![0; w * h * 3],
             bloom: Vec::new(),
             dof: Vec::new(),
+            flare: Vec::new(),
             time: Timings::default(),
         }
     }
@@ -1390,6 +1392,7 @@ impl<'a> Renderer<'a> {
     fn resolve(&self, t: &mut Canvas, f: i32, exposure: f32) {
         let post = &self.shot.post;
         post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom);
+        post::flare(&mut t.hdr, t.w, t.h, post, &mut t.flare);
         post::lens(&mut t.hdr, t.w, t.h, post, f as f32, &mut t.dof);
         let grain = post::Grain::at(post, f);
         for (i, (o, c)) in t.rgb.chunks_exact_mut(3).zip(&t.hdr).enumerate() {
