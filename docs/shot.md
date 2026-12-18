@@ -18,6 +18,20 @@ Coordinates are Sculta's right-handed Z-up. Keys are `[[frame, [x, y, z]], ...]`
 interpolate linearly and hold outside their range; any vector may be a constant instead.
 Numbers that can be keyed (`scale`, `alpha`, `energy`, `exposure`) take `[[frame, value], ...]` the same way.
 
+A key may say how it travels to the next one, as a third element: `[frame, value, "smooth"]`.
+To ease a whole track, write `{"ease": "smooth", "keys": [...]}`; that sets every key that has no ease of its own.
+
+| Ease | From this key to the next |
+|---|---|
+| `linear` | A straight line (the default). |
+| `smooth` | A curve through the neighbouring keys, like Blender's automatic Bezier handles. Speed carries through a key without a kink, levels off at the first and last keys and at peaks and dips, and never goes past a key. Use it for camera and object moves. |
+| `ease` | Slow out of this key and slow into the next: a stop at each end. |
+| `step` | Hold this key's value until the next key. |
+
+```json
+"eye": {"ease": "smooth", "keys": [[1, [-10, -55, 10]], [90, [5, -48, 7]], [165, [12, -30, 4]]]}
+```
+
 ```json
 {
   "width": 1280, "height": 720, "fps": 30, "frames": [1, 720],
