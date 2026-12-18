@@ -40,6 +40,20 @@ impl Shadow {
         }
     }
 
+    /// Whether light reaches `p` at all, from one depth test (for fog, where
+    /// jitter and sub-frames do the filtering).
+    pub fn reaches(&self, p: V3) -> bool {
+        match self {
+            Shadow::One(m) => m.reaches(p),
+            Shadow::Cube(faces) => {
+                let d = sub(p, faces[0].eye.unwrap_or([0.0; 3]));
+                let a = d.map(f32::abs);
+                let k = if a[0] >= a[1] && a[0] >= a[2] { 0 } else if a[1] >= a[2] { 1 } else { 2 };
+                faces[2 * k + usize::from(d[k] < 0.0)].reaches(p)
+            }
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         match self {
             Shadow::One(m) => m.bytes(),
@@ -418,6 +432,30 @@ impl ShadowMap {
                 let iz = 1.0 / dot(d, self.along).max(NEAR);
                 [(dot(d, self.right) * iz - self.origin[0]) / self.texel, (dot(d, self.up) * iz - self.origin[1]) / self.texel, -iz]
             }
+        }
+    }
+
+    /// One depth test at `p`, with the usual bias.
+    pub fn reaches(&self, p: V3) -> bool {
+        let bias = match self.eye {
+            None => self.texel,
+            Some(e) => {
+                let z = dot(sub(p, e), self.along);
+                if z < NEAR {
+                    return true;
+                }
+                self.texel / z
+            }
+        };
+        let q = self.project(p);
+        if q[0] < 0.0 || q[1] < 0.0 || q[0] >= self.size as f32 || q[1] >= self.size as f32 {
+            return true;
+        }
+        let (x, y) = (q[0] as usize, q[1] as usize);
+        let n = self.size.div_ceil(TILE);
+        match self.tile((y / TILE) * n + x / TILE) {
+            Some(d) => q[2] - bias <= d[(y % TILE) * TILE + x % TILE],
+            None => true,
         }
     }
 

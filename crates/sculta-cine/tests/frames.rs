@@ -378,6 +378,27 @@ fn spots_cast_shadows_and_lamps_do_when_asked() {
 }
 
 #[test]
+fn spot_beams_glow_in_fog_and_shadows_cut_them() {
+    // Seen from the side: a spot shines down past the camera's line of sight, onto nothing.
+    let side = r#"{
+      "width": 96, "height": 64, "frames": [1, 1], "samples": 4,
+      "models": [],
+      "groups": {"floor": {"loc": [0, 0, -200]}, "mover": {"loc": [0, 0, MOVER]}},
+      "cameras": [{"start": 1, "lens": 30, "eye": [0, -15, -2], "target": [0, 0, -2]}],
+      "fog": {"color": [0, 0, 0], "density": 0.0001, "glow": GLOW},
+      "lights": [{"type": "spot", "pos": [0, 0, 6], "dir": [0, 0, -1], "angle": 30, "energy": 20000}]
+    }"#;
+    let render = |glow: &str, mover: &str| render_rgb(&shot(&side.replace("GLOW", glow).replace("MOVER", mover)), &corner_scene(), 1);
+    // The beam's axis crosses the middle of the image, well below the cube when it is far away.
+    let lit_air = lit(px(&render("0.01", "-100"), 96, 48, 40));
+    assert_eq!(lit(px(&render("0", "-100"), 96, 48, 40)), 0, "no glow, no beam");
+    assert!(lit_air > 30, "the beam glows in the air: {lit_air}");
+    // With the cube in the beam above that spot, the air below it is in shadow.
+    let shaded = lit(px(&render("0.01", "2"), 96, 48, 40));
+    assert!(shaded * 2 < lit_air, "the cube's shadow cuts the beam: {shaded} vs {lit_air}");
+}
+
+#[test]
 fn vertex_colours_tint_the_base_colour() {
     let s = shot(SHOT);
     let plain = cube_scene();
