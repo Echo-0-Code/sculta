@@ -48,6 +48,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         // Quick look checks: two sub-frames and coarse shadows.
         shot.samples = shot.samples.min(2);
         shot.shadows.size = shot.shadows.size.min(1024);
+        shot.shadows.local_size = shot.shadows.local_size.min(512);
     }
     let frames: Vec<i32> = match range.as_deref() {
         None => (shot.frames[0]..=shot.frames[1]).collect(),

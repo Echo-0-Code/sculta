@@ -35,10 +35,13 @@ pub struct Mat {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: V3,
+    /// An emissive image (from the glTF) multiplied into `emissive`, with its bytes' hash.
+    pub emissive_map: Option<std::sync::Arc<(tex::Mipped, u64)>>,
     pub double_sided: bool,
     pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
     pub procedural: Option<shot::Procedural>,
     pub fade: Option<shot::Fade>,
+    pub wear: Option<shot::Wear>,
 }
 
 impl Mat {
@@ -48,13 +51,20 @@ impl Mat {
     }
 }
 
+/// An image embedded in a glTF, as its bytes, base colour maps and emissive map, each decoded on first use.
+type Embedded = (std::sync::Arc<[u8]>, Option<std::sync::Arc<tex::PbrMaps>>, Option<std::sync::Arc<(tex::Mipped, u64)>>);
+
 /// A part ready to draw: unwelded corners (3 per triangle) in model space.
+#[derive(Clone)]
 pub struct Part {
     pub name: String,
     pub group: Option<String>,
     pub pos: Vec<V3>,
     pub nrm: Vec<V3>,
     pub uv: Vec<[f32; 2]>,
+    /// Per corner: linear vertex colour (glTF `COLOR_0`), multiplied into the base
+    /// colour. Empty when the mesh has none.
+    pub col: Vec<V3>,
     /// Per triangle: unit tangent along +U, with the bitangent's handedness in the sign of `tan_w`.
     pub tan: Vec<V3>,
     pub tan_w: Vec<f32>,
@@ -106,8 +116,44 @@ impl Scene {
     /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
     pub fn add_mesh(&mut self, name: &str, group: Option<String>, mesh: &PolyMesh) {
         let mat_base = self.mats.len() as u32;
+        // Images the glTF carries, decoded once however many materials share them.
+        let mut decoded: Vec<Embedded> = Vec::new();
+        let mut image = |t: &sculta_core::mesh::Texture, emissive: bool| {
+            let i = match decoded.iter().position(|d| std::sync::Arc::ptr_eq(&d.0, &t.data)) {
+                Some(i) => i,
+                None => {
+                    decoded.push((std::sync::Arc::clone(&t.data), None, None));
+                    decoded.len() - 1
+                }
+            };
+            let d = &mut decoded[i];
+            let failed = |e: String| eprintln!("WARN: {name}: embedded image `{}` skipped: {e}", t.name);
+            if emissive {
+                if d.2.is_none() {
+                    match sky::decode_image(&t.data, false) {
+                        Ok(img) => {
+                            let mut h = keys::Fnv::default();
+                            h.bytes(&t.data);
+                            d.2 = Some(std::sync::Arc::new((tex::Mipped::new(img), h.finish())));
+                        }
+                        Err(e) => failed(e),
+                    }
+                }
+                (None, d.2.clone())
+            } else {
+                if d.1.is_none() {
+                    match tex::PbrMaps::embedded(&t.data) {
+                        Ok(m) => d.1 = Some(std::sync::Arc::new(m)),
+                        Err(e) => failed(e),
+                    }
+                }
+                (d.1.clone(), None)
+            }
+        };
         for m in &mesh.materials {
             let em = m.emissive_strength.max(0.0);
+            let maps = m.base_color_tex.as_ref().and_then(|t| image(t, false).0);
+            let emissive_map = m.emissive_tex.as_ref().and_then(|t| image(t, true).1);
             self.mats.push(Mat {
                 name: m.name.clone(),
                 base: [m.color[0], m.color[1], m.color[2]].map(srgb_to_linear),
@@ -115,10 +161,12 @@ impl Scene {
                 metallic: m.metallic,
                 roughness: m.roughness,
                 emissive: m.emissive.map(|c| srgb_to_linear(c) * em),
+                emissive_map,
                 double_sided: m.double_sided,
-                maps: None,
+                maps,
                 procedural: None,
                 fade: None,
+                wear: None,
             });
         }
         if mesh.materials.is_empty() {
@@ -129,20 +177,24 @@ impl Scene {
                 metallic: 0.0,
                 roughness: 0.6,
                 emissive: [0.0; 3],
+                emissive_map: None,
                 double_sided: false,
                 maps: None,
                 procedural: None,
                 fade: None,
+                wear: None,
             });
         }
         let nmat = mesh.materials.len().max(1) as u32;
         let corner = mesh.smooth_angle_deg.map(|_| mesh.compute_corner_normals_flat());
+        let painted = mesh.faces.iter().any(|f| !f.colors.is_empty());
         let mut part = Part {
             name: name.to_string(),
             group,
             pos: Vec::new(),
             nrm: Vec::new(),
             uv: Vec::new(),
+            col: Vec::new(),
             tan: Vec::new(),
             tan_w: Vec::new(),
             uv_density: Vec::new(),
@@ -164,6 +216,11 @@ impl Scene {
                     let n = corner.as_ref().map_or(fnrm, |(all, off)| to_v3(all[off[fi] + ci]));
                     part.nrm.push(n);
                     part.uv.push(if has_uv { f.uvs[ci] } else { [0.0; 2] });
+                    if painted {
+                        // Faces keep display sRGB; shading wants linear. Unpainted faces stay white.
+                        let c = f.colors.get(ci).map_or([1.0; 3], |c| [c[0], c[1], c[2]].map(srgb_to_linear));
+                        part.col.push(c);
+                    }
                 }
                 part.tri_mat.push(mat_base + (f.mat_id as u32).min(nmat - 1));
                 let k = part.pos.len() - 3;
@@ -235,6 +292,9 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     if let Some(img) = shot.world.as_ref().and_then(|w| w.image.as_ref()) {
         scene.sky_hash = keys::file_hash(&root.join(img));
     }
+    // Texture sets to read, by directory, pattern, material and AO flag, and the materials that use each.
+    type TexKey = (PathBuf, String, String, bool);
+    let mut wanted: Vec<(TexKey, Vec<usize>)> = Vec::new();
     for m in &shot.models {
         let path = root.join(&m.glb);
         let parts = sculta_core::import::read_glb_parts_file(&path, None)
@@ -245,16 +305,26 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         }
         if let Some(t) = &m.textures {
             let dir = root.join(&t.dir);
-            let mut cache: std::collections::BTreeMap<String, Option<std::sync::Arc<tex::PbrMaps>>> = Default::default();
-            for mat in &mut scene.mats[first_mat..] {
+            for (mi, mat) in scene.mats.iter().enumerate().skip(first_mat) {
                 if t.skip.contains(&mat.name) {
                     continue;
                 }
-                if !cache.contains_key(&mat.name) {
-                    let maps = tex::PbrMaps::load(&dir, &t.pattern, &mat.name, t.ao)?.map(std::sync::Arc::new);
-                    cache.insert(mat.name.clone(), maps);
+                let key = (dir.clone(), t.pattern.clone(), mat.name.clone(), t.ao);
+                match wanted.iter_mut().find(|w| w.0 == key) {
+                    Some(w) => w.1.push(mi),
+                    None => wanted.push((key, vec![mi])),
                 }
-                mat.maps = cache[&mat.name].clone();
+            }
+        }
+    }
+    // Decoding and mip-mapping the images is most of the load: spread it over the cores.
+    let loaded = par_map(&wanted, |((dir, pattern, mat, ao), _)| tex::PbrMaps::load(dir, pattern, mat, *ao));
+    for ((_, users), maps) in wanted.iter().zip(loaded) {
+        let maps = maps?.map(std::sync::Arc::new);
+        // Folder maps win over images inside the glTF; without any, those stay.
+        if maps.is_some() {
+            for &mi in users {
+                scene.mats[mi].maps = maps.clone();
             }
         }
     }
@@ -271,19 +341,31 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
             mat.procedural = o.procedural.clone();
             mat.fade = o.fade.clone();
+            mat.wear = o.wear.clone();
             if let Some(a) = o.alpha {
                 mat.alpha = a;
             }
             if let Some(e) = o.emissive {
                 mat.emissive = scale(e, o.emissive_strength.unwrap_or(1.0));
+                mat.emissive_map = None;
             }
         }
     }
-    for part in &mut scene.parts {
-        let Some(pr) = part.tri_mat.first().and_then(|&m| scene.mats[m as usize].procedural.as_ref()) else { continue };
-        if pr.displace > 0.0 {
-            displace(part, pr);
+    let mats = &scene.mats;
+    let displaced = |part: &Part| match part.tri_mat.first().and_then(|&m| mats[m as usize].procedural.as_ref()) {
+        Some(pr) if pr.displace > 0.0 => Some(pr),
+        _ => None,
+    };
+    let jobs: Vec<usize> = (0..scene.parts.len()).filter(|&i| displaced(&scene.parts[i]).is_some()).collect();
+    let done = par_map(&jobs, |&i| {
+        let mut part = scene.parts[i].clone();
+        if let Some(pr) = displaced(&part) {
+            displace(&mut part, pr);
         }
+        part
+    });
+    for (&i, part) in jobs.iter().zip(done) {
+        scene.parts[i] = part;
     }
     scene.parts.retain(|p| {
         !shot.cull.iter().any(|c| {
@@ -291,6 +373,38 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         })
     });
     Ok(scene)
+}
+
+/// UV at barycentric weights `b` of a triangle's three corners.
+fn mix_uv(uv: [[f32; 2]; 3], b: [f32; 3]) -> [f32; 2] {
+    [0, 1].map(|c| uv[0][c] * b[0] + uv[1][c] * b[1] + uv[2][c] * b[2])
+}
+
+/// `f` over `items` on all cores, results in order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut got = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        got.push((i, f(item)));
+                    }
+                    got
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("load worker panicked")).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 /// A camera resolved for one frame.
@@ -727,7 +841,7 @@ impl<'a> Renderer<'a> {
             t.time.merge(&std::mem::take(&mut b.time));
         }
         let mut clock = Instant::now();
-        t.time.shadow_bytes = frame.lights.iter().filter_map(|l| l.shadow.as_ref()).map(light::ShadowMap::bytes).sum();
+        t.time.shadow_bytes = frame.lights.iter().filter_map(|l| l.shadow.as_ref()).map(light::Shadow::bytes).sum();
         drop(frame.lights);
         let cam = self.shot.camera_at(f);
         if let (Some(focus), Some(aperture)) = (&cam.focus, &cam.aperture) {
@@ -787,8 +901,9 @@ impl<'a> Renderer<'a> {
             let iz = 1.0 / p[2];
             [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
         };
+        let banded = t.h < self.shot.height;
         for (pi, part) in self.scene.parts.iter().enumerate() {
-            if !s.seen[pi] {
+            if !s.seen[pi] || (banded && !reaches_rows(view, &s.xf[pi], part, t.h)) {
                 continue;
             }
             let x = &s.xf[pi];
@@ -884,6 +999,8 @@ impl<'a> Renderer<'a> {
             let wn = [norm(x.dir(part.nrm[k])), norm(x.dir(part.nrm[k + 1])), norm(x.dir(part.nrm[k + 2]))];
             let wp = [x.point(part.pos[k]), x.point(part.pos[k + 1]), x.point(part.pos[k + 2])];
             let lp = [part.pos[k], part.pos[k + 1], part.pos[k + 2]];
+            let uvs = [part.uv[k], part.uv[k + 1], part.uv[k + 2]];
+            let vcol = (!part.col.is_empty()).then(|| [part.col[k], part.col[k + 1], part.col[k + 2]]);
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
             let sky_ambient = look.ambient;
@@ -902,9 +1019,17 @@ impl<'a> Renderer<'a> {
                 if dot(n, v) < 0.0 {
                     n = scale(n, -1.0);
                 }
+                let base = match vcol {
+                    Some(c) => math::mul(base, mix(c)),
+                    None => base,
+                };
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
-                let mut col = add(add(amb, direct), m.emissive);
+                let glow = match &m.emissive_map {
+                    Some(em) => math::mul(m.emissive, em.0.sample(mix_uv(uvs, [b[0], b[1], b[2]]), 0.0)),
+                    None => m.emissive,
+                };
+                let mut col = add(add(amb, direct), glow);
                 if let Some(fog) = &look.fog {
                     let d = sub(p, view.eye);
                     col = fog.apply(col, view.eye, norm(d), math::len(d));
@@ -997,7 +1122,7 @@ impl<'a> Renderer<'a> {
             let lod = texels.max(1e-6).log2();
             let got = maps.sample(uv, lod);
             if let Some(b) = got.base {
-                surf.base = b;
+                surf.base = if maps.tinted { math::mul(b, surf.base) } else { b };
             }
             surf.roughness = got.roughness.unwrap_or(surf.roughness);
             surf.metallic = got.metallic.unwrap_or(surf.metallic);
@@ -1010,6 +1135,9 @@ impl<'a> Renderer<'a> {
                 n = norm(add(add(scale(tt, tn[0]), scale(bt, tn[1])), scale(n, tn[2].max(0.05))));
             }
         }
+        if !part.col.is_empty() {
+            surf.base = math::mul(surf.base, lerp3(part.col[k], part.col[k + 1], part.col[k + 2]));
+        }
         if let Some(pr) = &m.procedural {
             let (base, nn) = procedural(pr, lp, n, xp, part);
             if let Some(b) = base {
@@ -1017,11 +1145,32 @@ impl<'a> Renderer<'a> {
             }
             n = nn;
         }
+        if let Some(w) = &m.wear {
+            let c = wear_cover(w, part, lp, p, n);
+            if c > 0.0 {
+                surf.base = math::lerp(surf.base, w.color, c);
+                surf.roughness += (w.roughness.unwrap_or(surf.roughness) - surf.roughness) * c;
+                surf.metallic *= 1.0 - c;
+            }
+        }
         if !self.decals.is_empty() {
             decal::apply(&self.decals, &self.shot.decals, p, n, &mut surf);
         }
         let (a, d) = light::shade(&surf, p, n, v, &frame.lights, look.ambient);
         (a, d, dot(n, v) < GRAZING)
+    }
+
+    /// Light a spot gives off itself: the material's emissive colour, times its
+    /// emissive image where it has one.
+    fn emission(&self, view: &View, xp: &Xform, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
+        let part = &self.scene.parts[pi];
+        let m = &self.scene.mats[part.tri_mat[ti] as usize];
+        let Some(em) = &m.emissive_map else { return m.emissive };
+        let k = 3 * ti;
+        let uv = mix_uv([part.uv[k], part.uv[k + 1], part.uv[k + 2]], [1.0 - b1 - b2, b1, b2]);
+        let p = xp.point(add(add(scale(part.pos[k], 1.0 - b1 - b2), scale(part.pos[k + 1], b1)), scale(part.pos[k + 2], b2)));
+        let texels = part.uv_density[ti] * em.0.width() as f32 * math::len(sub(p, view.eye)) / view.focal;
+        math::mul(m.emissive, em.0.sample(uv, texels.max(1e-6).log2()))
     }
 
     /// Colour `t`'s rows: the sky, or each pixel's surface, reused from earlier
@@ -1095,7 +1244,7 @@ impl<'a> Renderer<'a> {
                 }
                 None => add(ambient, direct),
             };
-            let col = add(lit, self.scene.mats[mats[ti] as usize].emissive);
+            let col = add(lit, self.emission(view, &s.xf[pi], pi, ti, t.bary[i]));
             t.hdr[i] = match &look.fog {
                 Some(fog) => {
                     // Distance along the ray to the surface.
@@ -1232,11 +1381,31 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
     }
 }
 
+/// Whether a part's bounding sphere can cover any of rows `0..h` of `view`
+/// (a band's view, its first row at 0). Spheres crossing the near plane always can.
+fn reaches_rows(view: &View, x: &Xform, part: &Part, h: usize) -> bool {
+    let c = sub(x.point(part.center), view.eye);
+    let r = part.radius * x.scale;
+    let (vy, vz) = (dot(c, view.up), dot(c, view.fwd));
+    if vz - r <= view.near {
+        return true;
+    }
+    // Highest and lowest y/z over the sphere's bounding box (z > 0 throughout).
+    let (top, bottom) = (vy + r, vy - r);
+    let hi = (top / (vz - r)).max(top / (vz + r));
+    let lo = (bottom / (vz - r)).min(bottom / (vz + r));
+    // Screen y grows downwards; one row of slack for pixel-centre rounding.
+    let (y0, y1) = (view.cy - hi * view.focal - 1.0, view.cy - lo * view.focal + 1.0);
+    y1 >= 0.0 && y0 < h as f32
+}
+
 /// Split every triangle into four, `levels` times (corners stay unwelded).
 fn subdivide(part: &mut Part, levels: u32) {
     for _ in 0..levels {
         let n = part.tri_mat.len();
         let (mut pos, mut nrm, mut uv) = (Vec::with_capacity(12 * n), Vec::with_capacity(12 * n), Vec::with_capacity(12 * n));
+        let painted = !part.col.is_empty();
+        let mut col = Vec::with_capacity(if painted { 12 * n } else { 0 });
         let mut per_tri = Vec::with_capacity(4 * n);
         for t in 0..n {
             let k = 3 * t;
@@ -1254,10 +1423,17 @@ fn subdivide(part: &mut Part, levels: u32) {
                 }
                 per_tri.push(t);
             }
+            if painted {
+                let cc = |a: usize| part.col[k + a];
+                let cm = |a: usize, b: usize| math::lerp(part.col[k + a], part.col[k + b], 0.5);
+                let (c01, c12, c20) = (cm(0, 1), cm(1, 2), cm(2, 0));
+                col.extend([cc(0), c01, c20, c01, cc(1), c12, c20, c12, cc(2), c01, c12, c20]);
+            }
         }
         part.pos = pos;
         part.nrm = nrm;
         part.uv = uv;
+        part.col = col;
         part.tri_mat = per_tri.iter().map(|&t| part.tri_mat[t]).collect();
         part.tan = per_tri.iter().map(|&t| part.tan[t]).collect();
         part.tan_w = per_tri.iter().map(|&t| part.tan_w[t]).collect();
@@ -1306,7 +1482,16 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
     } else {
         return (None, n);
     };
+    let cells = pr.pattern == "cells";
+    // Cells: 1 inside a cell, falling to 0 in a crack.
+    let w = pr.crack_width.max(1e-4);
+    let open = |edge: f32| math::smoothstep(0.5 * w, w, edge);
+    let here = if cells { sky::cells(scale(lp, pr.scale), 5) } else { (1.0, 0.0) };
     let base = pr.colors.map(|[c0, c1]| {
+        if cells {
+            let cell = math::lerp(c0, c1, (0.65 * here.1 + 0.35 * ((coarse[0] - 0.3) / 0.4)).clamp(0.0, 1.0));
+            return math::lerp(pr.crack.unwrap_or(scale(c0, 0.25)), cell, open(here.0));
+        }
         let t = if pr.pattern == "bands" {
             let along = pr.scale * lp[match pr.axis.as_str() { "x" => 0, "y" => 1, _ => 2 }];
             let warp = pr.distortion * (2.0 * coarse[0] - 1.0);
@@ -1320,11 +1505,50 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
         return (base, n);
     }
     let fine = sky::fbm_steps(scale(lp, pr.detail_scale), eps * pr.detail_scale, oct.min(4), 9);
-    let height = |k: usize| coarse[k] + 0.5 * fine[k];
+    let grooves: [f32; 4] = if cells && pr.crack_depth > 0.0 {
+        let at = |d: V3| open(sky::cells(scale(add(lp, d), pr.scale), 5).0);
+        [open(here.0), at([eps, 0.0, 0.0]), at([0.0, eps, 0.0]), at([0.0, 0.0, eps])].map(|o| pr.crack_depth * (o - 1.0))
+    } else {
+        [0.0; 4]
+    };
+    let height = |k: usize| coarse[k] + 0.5 * fine[k] + grooves[k];
     let g = [1, 2, 3].map(|k| (height(k) - height(0)) / eps);
     let g = scale(xp.dir(g), 1.0 / unit);
     let tangential = sub(g, scale(n, dot(n, g)));
     (base, norm(sub(n, scale(tangential, pr.bump))))
+}
+
+/// How much wear covers a point, 0..=1: streaks hanging from the top of the
+/// part down its steep faces (from the part-space point `lp`, so they stay on
+/// a moving part) and grime below a world height (from the world point `p`).
+fn wear_cover(w: &shot::Wear, part: &Part, lp: V3, p: V3, n: V3) -> f32 {
+    let mut cover = 0.0f32;
+    if w.streaks > 0.0 {
+        // Streaks need a face to run down: none on floors and roofs.
+        let steep = 1.0 - math::smoothstep(0.55, 0.9, n[2].abs());
+        if steep > 0.0 {
+            let s = w.streak_scale;
+            // Noise stretched twelvefold down the face gives thin runs, each
+            // reaching its own way down from the top of the part.
+            let runs = sky::fbm([lp[0] * s, lp[1] * s, lp[2] * s / 12.0], 3, 21);
+            let reach = 0.3 + 1.4 * sky::fbm([lp[0] * s * 0.5, lp[1] * s * 0.5, 0.0], 2, 22);
+            let drop = (part.hi[2] - lp[2]) / (part.hi[2] - part.lo[2]).max(1e-3);
+            let t = 0.68 - 0.3 * w.streaks;
+            cover = steep * math::smoothstep(t, t + 0.08, runs) * (1.0 - math::smoothstep(0.4 * reach, reach, drop));
+        }
+    }
+    if let Some([full, none]) = w.grime {
+        // The edge wanders by up to half the band either way.
+        let span = none - full;
+        if p[2] < full - 0.5 * span {
+            return w.strength;
+        }
+        if p[2] < none + 0.5 * span {
+            let ragged = (sky::fbm(scale(lp, 2.0), 3, 23) - 0.5) * span;
+            cover = cover.max(math::smoothstep(none, full, p[2] + ragged));
+        }
+    }
+    cover * w.strength
 }
 
 /// Call `f(pixel, [b0, b1, b2, 1/z])` for each pixel centre inside a screen triangle

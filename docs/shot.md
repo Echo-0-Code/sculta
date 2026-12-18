@@ -40,6 +40,7 @@ Numbers that can be keyed (`scale`, `alpha`, `energy`, `exposure`) take `[[frame
 |---|---|
 | `models[].glb` | A `.glb` (for example from `sculta eval --scene --out`); each named node is a part, with its materials and UVs. Paths are relative to `root`, itself relative to the shot file. |
 | `models[].group` | The parts follow this group's transform. |
+| vertex colours | A mesh's `COLOR_0` (for example from `vcolor()`) multiplies the base colour, textured or not, as glTF defines it. A procedural material's `colors` replace the result. Alpha in `COLOR_0` is ignored. |
 | `groups.NAME` | `loc`, `rot` (XYZ Euler degrees, Blender's default order) and an optional `parent` group. |
 | `groups.NAME.scale` | Uniform scale about the group's origin (its pivot), constant or keyed; `0` draws nothing. Grows a model in place: `{"scale": [[1, 0], [60, 1]]}`. Children inherit it. |
 | `groups.NAME.visible` | `true`/`false`, or steps `[[frame, bool], ...]`, each holding until the next. A hidden group draws nothing and casts no shadow. Children inherit it. |
@@ -65,7 +66,10 @@ Numbers that can be keyed (`scale`, `alpha`, `energy`, `exposure`) take `[[frame
 | `world.stars` | `count` point stars, splatted sub-pixel each frame so they do not flicker. |
 | `world.ambient` | Linear ambient light, constant or keyed; defaults to the world's average colour. |
 | `lights[]` | `sun` (`rot` as Blender XYZ Euler degrees shining down local -Z, or `dir`; `energy` is irradiance like Blender's Strength) or `point` (`pos`, optional `group`; `energy` in W). Suns cast PCF shadow-mapped shadows unless `"shadow": false`. `rot`, `dir`, `color` and `energy` may all be keyed (a moving sun, a reddening dusk). |
-| `shadows` | Map resolution per sun, and how far from the camera shadows reach. |
+| `lights[]` spot | `"type": "spot"`: a point light (`pos`, `energy` in W, optional `group`) that shines only within a cone aimed by `rot` (down local -Z, like a sun) or `dir`. `angle` is the full cone in degrees (Blender's Spot Size, default 45) and `blend` the share of it over which the rim softens (Blender's Blend, default 0.15); both may be keyed. With a `group` the aim turns with it, so a torch can be carried. Spots cast shadows from a perspective map over their cone (`"shadow": false` turns it off). With `fog.glow`, a spot shows as a beam: the same scattering as a point light's halo, but only inside the cone and shadowed by its map, so a pillar in the beam leaves a dark shaft. |
+| `lights[].range` | Point and spot lights: metres beyond which the light fades smoothly to nothing (`(1 - (d/range)^4)^2`, as game engines do), constant or keyed. None by default (Blender's behaviour). |
+| `lights[].shadow` | Suns and spots cast shadows unless `false`. Point lights cast them only with `true`, from a cube of six perspective maps (about 15 % more frame time per lamp on the Marauders intro). |
+| `shadows` | `size`: map resolution per sun; `distance`: how far from the camera sun shadows reach; `local_size` (1024): resolution per spot and per face of a point light's cube. `--draft` caps them at 1024 and 512. |
 
 Surfaces use Lambert diffuse plus GGX specular from each material's colour, metallic and roughness.
 
@@ -80,9 +84,12 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 
 | Field | Meaning |
 |---|---|
+| embedded images | Base colour and emissive images inside the `.glb` (PNG or JPEG, as Godot and Blender export them) are used as glTF defines: the base colour image times the material's colour, the emissive image times its emissive colour. Maps from `models[].textures` replace an embedded base colour where they exist; a shot `emissive` replaces the emissive image. |
 | `models[].textures` | PBR maps for the model's materials: `dir/pattern` with `{mat}` and `{channel}` (default `mesh_{mat}_{channel}.png`, TextureCraft's export names). `baseColor` (sRGB), `roughness`, `metallic` and `normal` (tangent space, +Y up) are read; `ambientOcclusion` too with `"ao": true`. Sampled through the faces' UVs (`unwrap()`), with mip maps picked by distance. |
 | `materials.NAME` | Overrides `color`, `roughness`, `metallic` for every material of that name. `color` may be keyed (leaves from green to autumn). |
 | `materials.NAME.procedural` | Two-tone fractal-noise `colors` and a noise `bump`, over the part's bounds scaled to 0..1 (`"space": "object"`, like Blender's Generated coordinates) or per metre (`"world"`). `displace` subdivides the part twice and pushes it out by noise up to that many metres, with smooth normals. `"pattern": "bands"` swaps the noise colours for stripes along `axis` (`x`/`y`/`z`), bent by `distortion`, matching Blender's Wave texture in Bands mode (same `scale` and Distortion in object space), e.g. a gas giant: `{"pattern": "bands", "scale": 1.6, "distortion": 9, "bump": 0, "colors": [[0.3,0.16,0.08],[0.75,0.55,0.36]]}`. |
+| `"pattern": "cells"` | Voronoi cells, `scale` across the part (or per metre in `world` space), for cracked mud or dry lakebeds. Each cell is its own mix of `colors`, shaded by the noise; the borders are `crack` coloured (linear, default a quarter of the first colour) over `crack_width` of a cell (0.05), and sink by `crack_depth` (0.6) in the bump. About four times the cost of `noise`; `crack_depth: 0` saves most of it. Example: `{"pattern": "cells", "space": "world", "scale": 1.2, "colors": [[0.22,0.15,0.09],[0.36,0.26,0.16]], "crack": [0.03,0.02,0.015]}`. |
+| `materials.NAME.wear` | Weathering over the colour, after textures and `procedural`, e.g. rust on painted steel: `{"color": [0.28,0.09,0.03], "streaks": 0.5, "grime": [0, 0.8], "roughness": 0.9}`. `streaks` (0..1, default 0) is how much of a steep face is covered by runs hanging from the top of the part, each reaching its own way down; `streak_scale` is runs per metre across (3). `grime` is `[full, none]` world heights: covered below the first, clean above the second, with a ragged edge. `roughness` is the worn roughness (default the material's), `strength` (0..1, default 1) how far `color` (linear) replaces the surface. Worn areas lose their metal look. Costs about as much as a `noise` pattern where it applies; opaque surfaces only. |
 | `decals` | Soft patches of colour projected onto the opaque surfaces, for oil stains, scorch marks and wet ground: `[{"pos": [2, -1, 0], "radius": [1.2, 0.8], "angle": 30, "color": [0.01,0.01,0.012], "alpha": 0.9, "roughness": 0.1}]`. Each projects along `dir` (default `[0, 0, -1]`, straight down) onto surfaces within `depth` metres of `pos` (0.5) that face it. `radius` is the two half-widths of an ellipse, turned by `angle` degrees about `dir`. `soft` (0.3) is the share of the radius the edge fades over, and `ragged` (0.25) how far noise pushes it in and out; `seed` picks the shape. `color` is linear, `alpha` the opacity at the centre, and `roughness` the surface's under the patch (default its own). Stains hide metal. They apply in order, after `wear`. |
 
 ## Bloom and view transform (step 4)
@@ -124,7 +131,7 @@ pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's defa
 | `fog.falloff` / `base` | Height fog: `density` holds at z = `base` and falls by e every `falloff` metres up. `falloff` 0 (default) is the same at every height. |
 | `fog.start` | Metres of clear air in front of the camera. |
 | `fog.sky_distance` | How far away the background counts as being (1000). Upward rays leave height fog and stay clear; the horizon fills in. |
-| `fog.glow` | Scattering per metre around point lights, keyable: halos round lamps in thick air. Not shadowed; surfaces in front still cut it off. |
+| `fog.glow` | Scattering per metre around point lights, keyable: halos round lamps in thick air, not shadowed; surfaces in front still cut it off. Spot lights scatter only inside their cone, as shadowed beams (16 jittered steps per ray). |
 | `cameras[].focus` / `aperture` | Distance in focus and the lens opening's diameter, in metres, both keyable. Blur is capped at 2.5 % of the image height. |
 
 `ao` and focus are screen-space: translucent materials cast no occlusion and are blurred with what is behind them.
@@ -148,5 +155,15 @@ sculta shot intro.json -o new/f_%04d.png --frames 130,240 --timings --compare ol
 | `--threads N` | With fewer frames than threads, each frame is split into bands, so a single still uses every core. |
 
 Shadow maps are drawn in 64-texel tiles only where something in view looks them up, so a 4096 map takes a fraction of its 64 MB. A thread that still cannot get memory hands its frame back and stops; the others finish the job.
+
+### A faster build for this machine
+
+On an x86-64 CPU with AVX2 and FMA (Intel Haswell, AMD Excavator or later), build for that level for about 10 % faster renders with the same pixels:
+
+```bash
+cargo build --release -p sculta-cli --config 'build.rustflags=["-C", "target-cpu=x86-64-v3"]'
+```
+
+Measured on an i5-12400F, best of three: the Marauders intro check frames went from 2.63 to 2.31 s CPU per frame (`shade` 1.96 to 1.68 s), `bench/shot` from 533 to 490 ms, and every frame was identical to the default build. The binary will not start on older x86 CPUs, so it is not the default. `lto = "fat"` gave nothing over the default thin LTO.
 
 `bench/shot/run.py` renders a small self-contained scene (displaced procedural rocks, a textured crate, three suns, point lights, stars, plumes, motion blur, occlusion) with `--timings` and compares it with references made by `--reference` in `full` shading.
