@@ -952,7 +952,7 @@ impl Scalar {
     pub fn values(&self) -> impl Iterator<Item = f32> + '_ {
         let (one, keys) = match self {
             Scalar::Const(v) => (Some(*v), &[][..]),
-            Scalar::Keys(k) => (None, &k[..]),
+            Scalar::Keys(k) => (None, &k.keys[..]),
         };
         one.into_iter().chain(keys.iter().map(|k| k.1))
     }
