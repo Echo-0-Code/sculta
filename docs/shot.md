@@ -168,4 +168,22 @@ cargo build --release -p sculta-cli --config 'build.rustflags=["-C", "target-cpu
 
 Measured on an i5-12400F, best of three: the Marauders intro check frames went from 2.63 to 2.31 s CPU per frame (`shade` 1.96 to 1.68 s), `bench/shot` from 533 to 490 ms, and every frame was identical to the default build. The binary will not start on older x86 CPUs, so it is not the default. `lto = "fat"` gave nothing over the default thin LTO.
 
+Profile-guided optimisation (PGO) adds more on top, again with identical pixels. `bench/shot/pgo.py` builds an instrumented `sculta`, renders `bench/shot` with it (plus any `--train SHOT.json FRAMES` you give it), and rebuilds with the profile into `target/pgo/release`. It needs `rustup component add llvm-tools` once:
+
+```bash
+python bench/shot/pgo.py --cpu x86-64-v3 --train intro.json 60,180,420
+```
+
+Measured on the same i5-12400F with `--threads 4`, each build against the plain one in the same round, median of four or five rounds; every frame was identical:
+
+| Build | Marauders frames 130/240/330/500 | Frame 214, `"shutter": 1.0` |
+|---|---|---|
+| release | 2.75 s CPU per frame | 3.56 s |
+| PGO, trained on `bench/shot` only | 2.58 s (−6 %) | 2.92 s (−18 %) |
+| PGO, trained on other Marauders frames | about −7 % | about −15 % |
+| x86-64-v3 | about −10 % | about −15 % |
+| PGO + x86-64-v3 | about −13 % | about −19 % |
+
+The bench alone trains the profile as well as the intro did, so `--train` is optional. `bench/shot` itself is too short to show a difference.
+
 `bench/shot/run.py` renders a small self-contained scene (displaced procedural rocks, a textured crate, three suns, point lights, stars, plumes, motion blur, occlusion) with `--timings` and compares it with references made by `--reference` in `full` shading.
