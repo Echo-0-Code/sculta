@@ -782,7 +782,7 @@ impl<'a> Renderer<'a> {
             t.time.merge(&std::mem::take(&mut b.time));
         }
         let mut clock = Instant::now();
-        t.time.shadow_bytes = frame.lights.iter().filter_map(|l| l.shadow.as_ref()).map(light::ShadowMap::bytes).sum();
+        t.time.shadow_bytes = frame.lights.iter().filter_map(|l| l.shadow.as_ref()).map(light::Shadow::bytes).sum();
         drop(frame.lights);
         let cam = self.shot.camera_at(f);
         if let (Some(focus), Some(aperture)) = (&cam.focus, &cam.aperture) {
