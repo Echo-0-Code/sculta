@@ -1185,11 +1185,24 @@ pub struct Post {
     pub grain_size: f32,
     #[serde(default)]
     pub grain_seed: u32,
+    #[serde(default)]
+    pub flare: Option<Flare>,
 }
 
 impl Default for Post {
     fn default() -> Self {
-        Post { view: view_standard(), look: look_none(), exposure: zero(), bloom: None, vignette: zero(), chromatic: zero(), grain: zero(), grain_size: 1.0, grain_seed: 0 }
+        Post {
+            view: view_standard(),
+            look: look_none(),
+            exposure: zero(),
+            bloom: None,
+            flare: None,
+            vignette: zero(),
+            chromatic: zero(),
+            grain: zero(),
+            grain_size: 1.0,
+            grain_seed: 0,
+        }
     }
 }
 
@@ -1217,6 +1230,42 @@ pub struct Bloom {
     pub levels: usize,
     #[serde(default = "white")]
     pub tint: V3,
+}
+
+/// Lens flare from the brightest spots: an anamorphic streak and ghosts.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flare {
+    /// How much light the streak gets, relative to the source.
+    #[serde(default = "flare_strength")]
+    pub strength: f32,
+    /// Scene-linear brightness where the flare starts.
+    #[serde(default = "flare_threshold")]
+    pub threshold: f32,
+    /// Streak half-length as a share of the image width.
+    #[serde(default = "flare_length")]
+    pub length: f32,
+    #[serde(default = "flare_tint")]
+    pub tint: V3,
+    /// Strength of the ghosts mirrored through the image centre (0 for none).
+    #[serde(default = "flare_ghosts")]
+    pub ghosts: f32,
+}
+
+fn flare_strength() -> f32 {
+    0.3
+}
+fn flare_threshold() -> f32 {
+    4.0
+}
+fn flare_length() -> f32 {
+    0.3
+}
+fn flare_tint() -> V3 {
+    [0.55, 0.75, 1.0]
+}
+fn flare_ghosts() -> f32 {
+    0.01
 }
 
 fn bloom_strength() -> f32 {

@@ -1,5 +1,5 @@
-//! HDR post-processing: bloom, lens effects, exposure, view transforms (AgX or
-//! Standard) and film grain.
+//! HDR post-processing: bloom, lens flare and effects, exposure, view transforms
+//! (AgX or Standard) and film grain.
 
 use crate::math::V3;
 use crate::shot::Post;
@@ -289,4 +289,148 @@ fn hash(x: u32, y: u32, seed: u32) -> u32 {
 fn gauss(h: u32) -> f32 {
     let s: u32 = (0..4).map(|k| (h >> (8 * k)) & 0xFF).sum();
     (s as f32 - 510.0) / 147.2
+}
+
+/// Ghosts: (position along the line through the centre, size of its pull, tint).
+const GHOSTS: [(f32, V3); 4] = [(-0.6, [1.0, 0.75, 0.5]), (-0.25, [0.6, 1.0, 0.7]), (0.45, [0.6, 0.7, 1.0]), (1.3, [1.0, 0.6, 0.8])];
+
+/// Add a lens flare: the bright pass, at a quarter of the width and half the
+/// height, smeared sideways into a streak and mirrored through the centre into ghosts.
+pub fn flare(hdr: &mut [V3], w: usize, h: usize, post: &Post, scratch: &mut Vec<Vec<V3>>) {
+    let Some(fl) = &post.flare else { return };
+    if fl.strength <= 0.0 && fl.ghosts <= 0.0 {
+        return;
+    }
+    let (lw, lh) = ((w / 4).max(1), (h / 2).max(1));
+    scratch.resize_with(3, Vec::new);
+    let [bright, streak, ghost] = &mut scratch[..] else { return };
+    bright.clear();
+    bright.resize(lw * lh, [0.0; 3]);
+    for y in 0..lh {
+        for x in 0..lw {
+            let mut acc = [0.0; 3];
+            for dy in 0..2 {
+                for dx in 0..4 {
+                    let c = hdr[(2 * y + dy).min(h - 1) * w + (4 * x + dx).min(w - 1)];
+                    let m = c[0].max(c[1]).max(c[2]);
+                    let k = if m > fl.threshold { (m - fl.threshold) / m } else { 0.0 };
+                    for i in 0..3 {
+                        acc[i] += c[i] * k / 8.0;
+                    }
+                }
+            }
+            bright[y * lw + x] = acc;
+        }
+    }
+    // The streak: a two-sided exponential smear along each row, summing to one.
+    streak.clear();
+    streak.resize(lw * lh, [0.0; 3]);
+    let reach = (fl.length * lw as f32).max(1.0);
+    let decay = (-1.0 / reach).exp();
+    let gain = (1.0 - decay) / (1.0 + decay);
+    for y in 0..lh {
+        let row = y * lw..(y + 1) * lw;
+        let (src, dst) = (&bright[row.clone()], &mut streak[row]);
+        let mut run = [0.0; 3];
+        for (d, s) in dst.iter_mut().zip(src) {
+            run = std::array::from_fn(|i| run[i] * decay + s[i]);
+            *d = run;
+        }
+        run = [0.0; 3];
+        for (d, s) in dst.iter_mut().zip(src).rev() {
+            // `run` includes this pixel once already; take it out of one side.
+            run = std::array::from_fn(|i| run[i] * decay + s[i]);
+            *d = std::array::from_fn(|i| (d[i] + run[i] - s[i]) * gain);
+        }
+    }
+    // Ghosts: the bright pass seen through the centre at a few scales, blurred.
+    ghost.clear();
+    ghost.resize(lw * lh, [0.0; 3]);
+    if fl.ghosts > 0.0 {
+        let (cx, cy) = (0.5 * lw as f32, 0.5 * lh as f32);
+        for y in 0..lh {
+            for x in 0..lw {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let mut acc = [0.0; 3];
+                for &(s, tint) in &GHOSTS {
+                    let (sx, sy) = (cx - dx * s, cy - dy * s);
+                    if sx < 0.0 || sy < 0.0 || sx >= lw as f32 || sy >= lh as f32 {
+                        continue;
+                    }
+                    // Fade ghosts that come from near the frame's edge.
+                    let (ex, ey) = ((sx / cx - 1.0).abs(), (sy / cy - 1.0).abs());
+                    let fade = (1.0 - ex.max(ey)).clamp(0.0, 1.0);
+                    let c = sample(bright, lw, lh, sx, sy);
+                    for i in 0..3 {
+                        acc[i] += c[i] * tint[i] * fade;
+                    }
+                }
+                ghost[y * lw + x] = acc;
+            }
+        }
+        let mut tmp = Vec::new();
+        for _ in 0..2 {
+            blur(ghost, &mut tmp, lw, lh);
+        }
+    }
+    let (sk, gk) = (fl.strength, fl.ghosts);
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = ((x as f32 + 0.5) * 0.25, (y as f32 + 0.5) * 0.5);
+            let s = sample(streak, lw, lh, u, v);
+            let g = if gk > 0.0 { sample(ghost, lw, lh, u, v) } else { [0.0; 3] };
+            let d = &mut hdr[y * w + x];
+            for i in 0..3 {
+                d[i] += s[i] * sk * fl.tint[i] + g[i] * gk;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod flare_tests {
+    use super::flare;
+    use crate::shot::{Flare, Post};
+
+    fn lamp(ghosts: f32) -> (Vec<crate::math::V3>, Vec<crate::math::V3>) {
+        let (w, h) = (160, 120);
+        let mut hdr = vec![[0.0; 3]; w * h];
+        // A 4x2 lamp, so it fills one bright-pass texel exactly.
+        for y in 30..32 {
+            for x in 20..24 {
+                hdr[y * w + x] = [100.0; 3];
+            }
+        }
+        let before = hdr.clone();
+        let post = Post { flare: Some(Flare { strength: 0.5, threshold: 4.0, length: 0.3, tint: [1.0; 3], ghosts }), ..Post::default() };
+        flare(&mut hdr, w, h, &post, &mut Vec::new());
+        (before, hdr)
+    }
+
+    #[test]
+    fn a_flare_streaks_sideways_and_keeps_its_energy() {
+        let (w, h) = (160, 120);
+        let (before, after) = lamp(0.0);
+        let added = |x: usize, y: usize| after[y * w + x][0] - before[y * w + x][0];
+        assert!(added(60, 30) > 0.05, "the streak reaches far along the row: {}", added(60, 30));
+        assert!(added(60, 45) < 1e-6 && added(21, 50) < 1e-6, "but not up or down");
+        assert!(added(10, 30) > added(60, 30), "it fades away from the lamp");
+        // `strength` (half) of the light over the threshold goes into the streak; this
+        // lamp is near the left edge, so about a third of that runs off the image.
+        let total: f32 = (0..w * h).map(|i| after[i][0] - before[i][0]).sum();
+        let source = 8.0 * (100.0 - 4.0);
+        assert!(total > 0.3 * source && total <= 0.5 * source * 1.001, "{total} of {source}");
+    }
+
+    #[test]
+    fn ghosts_mirror_through_the_centre() {
+        let (w, _) = (160, 120);
+        let (_, plain) = lamp(0.0);
+        let (_, ghosted) = lamp(0.5);
+        // A ghost of scale s shows the lamp at c + (c - lamp) / s: for 1.3, the lamp at
+        // (22, 31) mirrored through (80, 60) lands near (124, 82).
+        let gain = |x: usize, y: usize| ghosted[y * w + x][2] - plain[y * w + x][2];
+        assert!(gain(124, 82) > 0.01, "{}", gain(124, 82));
+        assert!(gain(80, 110) < gain(124, 82) * 0.1 && gain(150, 20) < gain(124, 82) * 0.1);
+    }
 }

@@ -117,6 +117,17 @@ Shading runs in linear HDR. `bloom` adds glow around values above `threshold` fr
 pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's default view transform, optional
 `punchy` look); `exposure` is in stops, constant or keyed. Emissive materials (`emissive_strength` above 1) bloom.
 
+`flare` adds a lens flare from what is brighter than `threshold`: a horizontal, anamorphic-style streak and
+ghosts mirrored through the image centre. Every key is optional:
+
+```json
+"flare": {"strength": 0.3, "threshold": 4.0, "length": 0.3, "tint": [0.55, 0.75, 1.0], "ghosts": 0.01}
+```
+
+`strength` is the share of the light over the threshold that goes into the streak; `length` is the streak's
+reach either side as a share of the image width (it fades exponentially); `ghosts` is the ghosts' strength
+(0 for none). It is worked out at a quarter of the width and half the height, after bloom.
+
 Lens and film effects, all off by default and each constant or keyed:
 
 ```json
