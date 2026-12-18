@@ -48,6 +48,7 @@ impl Mat {
 }
 
 /// A part ready to draw: unwelded corners (3 per triangle) in model space.
+#[derive(Clone)]
 pub struct Part {
     pub name: String,
     pub group: Option<String>,
@@ -234,6 +235,9 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     if let Some(img) = shot.world.as_ref().and_then(|w| w.image.as_ref()) {
         scene.sky_hash = keys::file_hash(&root.join(img));
     }
+    // Texture sets to read, by directory, pattern, material and AO flag, and the materials that use each.
+    type TexKey = (PathBuf, String, String, bool);
+    let mut wanted: Vec<(TexKey, Vec<usize>)> = Vec::new();
     for m in &shot.models {
         let path = root.join(&m.glb);
         let parts = sculta_core::import::read_glb_parts_file(&path, None)
@@ -244,17 +248,24 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         }
         if let Some(t) = &m.textures {
             let dir = root.join(&t.dir);
-            let mut cache: std::collections::BTreeMap<String, Option<std::sync::Arc<tex::PbrMaps>>> = Default::default();
-            for mat in &mut scene.mats[first_mat..] {
+            for (mi, mat) in scene.mats.iter().enumerate().skip(first_mat) {
                 if t.skip.contains(&mat.name) {
                     continue;
                 }
-                if !cache.contains_key(&mat.name) {
-                    let maps = tex::PbrMaps::load(&dir, &t.pattern, &mat.name, t.ao)?.map(std::sync::Arc::new);
-                    cache.insert(mat.name.clone(), maps);
+                let key = (dir.clone(), t.pattern.clone(), mat.name.clone(), t.ao);
+                match wanted.iter_mut().find(|w| w.0 == key) {
+                    Some(w) => w.1.push(mi),
+                    None => wanted.push((key, vec![mi])),
                 }
-                mat.maps = cache[&mat.name].clone();
             }
+        }
+    }
+    // Decoding and mip-mapping the images is most of the load: spread it over the cores.
+    let loaded = par_map(&wanted, |((dir, pattern, mat, ao), _)| tex::PbrMaps::load(dir, pattern, mat, *ao));
+    for ((_, users), maps) in wanted.iter().zip(loaded) {
+        let maps = maps?.map(std::sync::Arc::new);
+        for &mi in users {
+            scene.mats[mi].maps = maps.clone();
         }
     }
     for mat in &mut scene.mats {
@@ -278,11 +289,21 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
         }
     }
-    for part in &mut scene.parts {
-        let Some(pr) = part.tri_mat.first().and_then(|&m| scene.mats[m as usize].procedural.as_ref()) else { continue };
-        if pr.displace > 0.0 {
-            displace(part, pr);
+    let mats = &scene.mats;
+    let displaced = |part: &Part| match part.tri_mat.first().and_then(|&m| mats[m as usize].procedural.as_ref()) {
+        Some(pr) if pr.displace > 0.0 => Some(pr),
+        _ => None,
+    };
+    let jobs: Vec<usize> = (0..scene.parts.len()).filter(|&i| displaced(&scene.parts[i]).is_some()).collect();
+    let done = par_map(&jobs, |&i| {
+        let mut part = scene.parts[i].clone();
+        if let Some(pr) = displaced(&part) {
+            displace(&mut part, pr);
         }
+        part
+    });
+    for (&i, part) in jobs.iter().zip(done) {
+        scene.parts[i] = part;
     }
     scene.parts.retain(|p| {
         !shot.cull.iter().any(|c| {
@@ -290,6 +311,33 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         })
     });
     Ok(scene)
+}
+
+/// `f` over `items` on all cores, results in order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut got = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        got.push((i, f(item)));
+                    }
+                    got
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("load worker panicked")).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 /// A camera resolved for one frame.
