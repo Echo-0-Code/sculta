@@ -2,9 +2,9 @@
 //!
 //! Coordinates are Sculta's right-handed Z-up metres. Frame numbers are the
 //! shot's own (Blender-style, usually starting at 1); keys interpolate linearly
-//! and hold their end values outside the keyed range.
+//! unless a key says otherwise ([`Ease`]), and hold their end values outside the keyed range.
 
-use crate::math::{lerp, Xform, V3};
+use crate::math::{Xform, V3};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -615,6 +615,61 @@ pub struct CameraCut {
     /// Lens opening's diameter in metres, constant or keyed; 0 or absent = all sharp.
     #[serde(default)]
     pub aperture: Option<Scalar>,
+    /// Hand-held or impact wobble on top of the keyed camera.
+    #[serde(default)]
+    pub shake: Option<Shake>,
+}
+
+/// Camera shake: smooth noise in time that turns the view and moves the eye.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shake {
+    /// Typical turn in degrees (yaw and pitch; roll gets half), constant or keyed.
+    #[serde(default = "zero")]
+    pub angle: Scalar,
+    /// Typical eye movement in metres, constant or keyed.
+    #[serde(default = "zero")]
+    pub offset: Scalar,
+    /// Wobbles per second.
+    #[serde(default = "shake_speed")]
+    pub speed: f32,
+    #[serde(default)]
+    pub seed: u32,
+}
+
+fn shake_speed() -> f32 {
+    2.0
+}
+
+/// Gradient noise in one dimension, about -1..1, smooth in `t`.
+fn noise1(t: f32, seed: u32) -> f32 {
+    let i = t.floor();
+    let u = t - i;
+    let grad = |k: f32| {
+        let mut h = (k as i32 as u32).wrapping_mul(0x9E37_79B1) ^ seed.wrapping_mul(0x85EB_CA77);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        (h & 0xFFFF) as f32 / 32767.5 - 1.0
+    };
+    let (a, b) = (grad(i) * u, grad(i + 1.0) * (u - 1.0));
+    let s = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    2.0 * (a + (b - a) * s)
+}
+
+impl Shake {
+    /// Yaw, pitch and roll (radians) and the eye's right, up and forward
+    /// offsets (metres) at frame time `f`.
+    pub fn at(&self, f: f32, fps: f32) -> ([f32; 3], [f32; 3]) {
+        let t = f / fps.max(1e-3) * self.speed;
+        // Two octaves per channel, each channel its own seed.
+        let n = |c: u32| {
+            let s = self.seed.wrapping_mul(16).wrapping_add(c);
+            (noise1(t, s) + 0.5 * noise1(2.13 * t + 17.0, s ^ 0x5bd1)) / 1.5
+        };
+        let (a, o) = (self.angle.at(f).to_radians(), self.offset.at(f));
+        ([a * n(0), a * n(1), 0.5 * a * n(2)], [o * n(3), o * n(4), o * n(5)])
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -686,40 +741,201 @@ pub struct Cull {
     pub segments: Vec<[V3; 2]>,
 }
 
-/// A constant vector, or `[[frame, [x, y, z]], ...]` keys.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+/// A constant vector, or `[[frame, [x, y, z]], ...]` keys (see [`Keys`]).
+#[derive(Debug)]
 pub enum Track {
     Const(V3),
-    Keys(Vec<(f32, V3)>),
+    Keys(Keys<V3>),
 }
 
-/// A constant number, or `[[frame, value], ...]` keys (linear, held outside).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+/// A constant number, or `[[frame, value], ...]` keys (see [`Keys`]).
+#[derive(Debug, Clone)]
 pub enum Scalar {
     Const(f32),
-    Keys(Vec<(f32, f32)>),
+    Keys(Keys<f32>),
+}
+
+impl<'de> Deserialize<'de> for Track {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        match serde_json::from_value::<V3>(v.clone()) {
+            Ok(c) => Ok(Track::Const(c)),
+            Err(_) => Keys::from_value(&v, "[x, y, z]").map(Track::Keys).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Scalar {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        match v.as_f64() {
+            Some(c) => Ok(Scalar::Const(c as f32)),
+            None => Keys::from_value(&v, "a number").map(Scalar::Keys).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// How a value travels from one key to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ease {
+    /// A straight line (the default).
+    #[default]
+    Linear,
+    /// A curve through the neighbouring keys, like Blender's automatic Bezier
+    /// handles: flat at the ends and at turning points, and never past a key.
+    Smooth,
+    /// Slow out of this key and slow into the next.
+    Ease,
+    /// Hold this key's value until the next.
+    Step,
+}
+
+impl Ease {
+    fn parse(v: &serde_json::Value) -> Result<Ease, String> {
+        match v.as_str() {
+            Some("linear") => Ok(Ease::Linear),
+            Some("smooth") => Ok(Ease::Smooth),
+            Some("ease") => Ok(Ease::Ease),
+            Some("step") => Ok(Ease::Step),
+            _ => Err(format!("unknown ease {v} (linear, smooth, ease or step)")),
+        }
+    }
+}
+
+/// Keys at frames, held outside their range. Each is `[frame, value]`, or
+/// `[frame, value, "smooth"]` to say how it travels to the next one. The whole
+/// list may be given as `{"ease": "smooth", "keys": [...]}`, which sets the
+/// ease of every key that has none of its own.
+#[derive(Debug, Clone)]
+pub struct Keys<T> {
+    pub keys: Vec<(f32, T, Ease)>,
+}
+
+impl<T: serde::de::DeserializeOwned> Keys<T> {
+    fn from_value(v: &serde_json::Value, what: &str) -> Result<Self, String> {
+        let shape = format!("expected {what}, or keys [[frame, {what}], ...] or {{\"ease\": ..., \"keys\": [...]}}");
+        let (list, ease) = match v {
+            serde_json::Value::Array(list) => (list, Ease::Linear),
+            serde_json::Value::Object(o) => {
+                if let Some(k) = o.keys().find(|k| *k != "ease" && *k != "keys") {
+                    return Err(format!("unknown field `{k}` in keys; {shape}"));
+                }
+                let ease = o.get("ease").map_or(Ok(Ease::Linear), Ease::parse)?;
+                match o.get("keys") {
+                    Some(serde_json::Value::Array(list)) => (list, ease),
+                    _ => return Err(shape),
+                }
+            }
+            _ => return Err(shape),
+        };
+        let keys = list
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let bad = || format!("key {i}: expected [frame, {what}] or [frame, {what}, ease], found {k}");
+                let parts = k.as_array().filter(|p| (2..=3).contains(&p.len())).ok_or_else(bad)?;
+                let f = parts[0].as_f64().ok_or_else(bad)? as f32;
+                let value = serde_json::from_value(parts[1].clone()).map_err(|_| bad())?;
+                let ease = match parts.get(2) {
+                    Some(e) => Ease::parse(e).map_err(|e| format!("key {i}: {e}"))?,
+                    None => ease,
+                };
+                Ok((f, value, ease))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Keys { keys })
+    }
+}
+
+/// A keyable value, worked on one component at a time.
+pub trait Keyed: Copy {
+    fn get(&self, i: usize) -> f32;
+    fn from_fn(f: impl FnMut(usize) -> f32) -> Self;
+    const N: usize;
+}
+
+impl Keyed for f32 {
+    fn get(&self, _: usize) -> f32 {
+        *self
+    }
+    fn from_fn(mut f: impl FnMut(usize) -> f32) -> Self {
+        f(0)
+    }
+    const N: usize = 1;
+}
+
+impl Keyed for V3 {
+    fn get(&self, i: usize) -> f32 {
+        self[i]
+    }
+    fn from_fn(f: impl FnMut(usize) -> f32) -> Self {
+        std::array::from_fn(f)
+    }
+    const N: usize = 3;
+}
+
+impl<T: Keyed> Keys<T> {
+    /// The value at frame `f`; `None` without keys.
+    pub fn at(&self, f: f32) -> Option<T> {
+        let keys = &self.keys;
+        let first = keys.first()?;
+        if f <= first.0 {
+            return Some(first.1);
+        }
+        for (i, w) in keys.windows(2).enumerate() {
+            let (a, b) = (&w[0], &w[1]);
+            if f <= b.0 {
+                let t = if b.0 > a.0 { (f - a.0) / (b.0 - a.0) } else { 1.0 };
+                return Some(match a.2 {
+                    Ease::Linear => T::from_fn(|c| a.1.get(c) + (b.1.get(c) - a.1.get(c)) * t),
+                    Ease::Step => a.1,
+                    Ease::Ease => {
+                        let s = t * t * (3.0 - 2.0 * t);
+                        T::from_fn(|c| a.1.get(c) + (b.1.get(c) - a.1.get(c)) * s)
+                    }
+                    Ease::Smooth => {
+                        let h = b.0 - a.0;
+                        let (ma, mb) = (self.slope(i), self.slope(i + 1));
+                        let (t2, t3) = (t * t, t * t * t);
+                        let (h00, h10, h01, h11) = (2.0 * t3 - 3.0 * t2 + 1.0, t3 - 2.0 * t2 + t, 3.0 * t2 - 2.0 * t3, t3 - t2);
+                        T::from_fn(|c| h00 * a.1.get(c) + h10 * h * ma.get(c) + h01 * b.1.get(c) + h11 * h * mb.get(c))
+                    }
+                });
+            }
+        }
+        keys.last().map(|k| k.1)
+    }
+
+    /// Rate of change at key `i` for a smooth curve, per frame: the slope through its
+    /// neighbours, flat at the ends and where the key is a peak or a dip, and limited
+    /// so that the curve between two keys never goes past either (Fritsch-Carlson).
+    fn slope(&self, i: usize) -> T {
+        let k = &self.keys;
+        let n = k.len();
+        T::from_fn(|c| {
+            if i == 0 || i + 1 >= n {
+                return 0.0;
+            }
+            let (p, q, r) = (&k[i - 1], &k[i], &k[i + 1]);
+            let (h0, h1) = (q.0 - p.0, r.0 - q.0);
+            if h0 <= 0.0 || h1 <= 0.0 {
+                return 0.0;
+            }
+            let (d0, d1) = ((q.1.get(c) - p.1.get(c)) / h0, (r.1.get(c) - q.1.get(c)) / h1);
+            if d0 * d1 <= 0.0 {
+                return 0.0;
+            }
+            let m = (q.1.get(c) - p.1.get(c) + r.1.get(c) - q.1.get(c)) / (h0 + h1);
+            m.clamp(-3.0 * d0.abs().min(d1.abs()), 3.0 * d0.abs().min(d1.abs()))
+        })
+    }
 }
 
 impl Scalar {
     pub fn at(&self, f: f32) -> f32 {
         match self {
             Scalar::Const(v) => *v,
-            Scalar::Keys(keys) => {
-                let Some(first) = keys.first() else { return 0.0 };
-                if f <= first.0 {
-                    return first.1;
-                }
-                for w in keys.windows(2) {
-                    let (a, b) = (&w[0], &w[1]);
-                    if f <= b.0 {
-                        let t = if b.0 > a.0 { (f - a.0) / (b.0 - a.0) } else { 1.0 };
-                        return a.1 + (b.1 - a.1) * t;
-                    }
-                }
-                keys.last().map_or(0.0, |k| k.1)
-            }
+            Scalar::Keys(k) => k.at(f).unwrap_or(0.0),
         }
     }
 
@@ -754,20 +970,7 @@ impl Track {
     pub fn at(&self, f: f32) -> V3 {
         match self {
             Track::Const(v) => *v,
-            Track::Keys(keys) => {
-                let Some(first) = keys.first() else { return [0.0; 3] };
-                if f <= first.0 {
-                    return first.1;
-                }
-                for w in keys.windows(2) {
-                    let (a, b) = (&w[0], &w[1]);
-                    if f <= b.0 {
-                        let t = if b.0 > a.0 { (f - a.0) / (b.0 - a.0) } else { 1.0 };
-                        return lerp(a.1, b.1, t);
-                    }
-                }
-                keys.last().map_or([0.0; 3], |k| k.1)
-            }
+            Track::Keys(k) => k.at(f).unwrap_or([0.0; 3]),
         }
     }
 }
@@ -966,11 +1169,40 @@ pub struct Post {
     pub exposure: Scalar,
     #[serde(default)]
     pub bloom: Option<Bloom>,
+    /// Darkening towards the corners: 0 (none) to 1 (black corners), constant or keyed.
+    #[serde(default = "zero")]
+    pub vignette: Scalar,
+    /// Lateral chromatic aberration: pixels that red and blue part at the image
+    /// corners (red outwards), constant or keyed.
+    #[serde(default = "zero")]
+    pub chromatic: Scalar,
+    /// Film grain: noise of this strength on the 0..1 display scale, strongest
+    /// in the mid-tones and new every frame; constant or keyed.
+    #[serde(default = "zero")]
+    pub grain: Scalar,
+    /// Grain size in pixels.
+    #[serde(default = "one")]
+    pub grain_size: f32,
+    #[serde(default)]
+    pub grain_seed: u32,
+    #[serde(default)]
+    pub flare: Option<Flare>,
 }
 
 impl Default for Post {
     fn default() -> Self {
-        Post { view: view_standard(), look: look_none(), exposure: zero(), bloom: None }
+        Post {
+            view: view_standard(),
+            look: look_none(),
+            exposure: zero(),
+            bloom: None,
+            flare: None,
+            vignette: zero(),
+            chromatic: zero(),
+            grain: zero(),
+            grain_size: 1.0,
+            grain_seed: 0,
+        }
     }
 }
 
@@ -1000,9 +1232,101 @@ pub struct Bloom {
     pub tint: V3,
 }
 
+/// Lens flare from the brightest spots: an anamorphic streak and ghosts.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flare {
+    /// How much light the streak gets, relative to the source.
+    #[serde(default = "flare_strength")]
+    pub strength: f32,
+    /// Scene-linear brightness where the flare starts.
+    #[serde(default = "flare_threshold")]
+    pub threshold: f32,
+    /// Streak half-length as a share of the image width.
+    #[serde(default = "flare_length")]
+    pub length: f32,
+    #[serde(default = "flare_tint")]
+    pub tint: V3,
+    /// Strength of the ghosts mirrored through the image centre (0 for none).
+    #[serde(default = "flare_ghosts")]
+    pub ghosts: f32,
+}
+
+fn flare_strength() -> f32 {
+    0.3
+}
+fn flare_threshold() -> f32 {
+    4.0
+}
+fn flare_length() -> f32 {
+    0.3
+}
+fn flare_tint() -> V3 {
+    [0.55, 0.75, 1.0]
+}
+fn flare_ghosts() -> f32 {
+    0.01
+}
+
 fn bloom_strength() -> f32 {
     0.6
 }
 fn bloom_levels() -> usize {
     6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Scalar, Track};
+
+    fn scalar(json: &str) -> Scalar {
+        serde_json::from_str(json).expect("keys parse")
+    }
+
+    #[test]
+    fn keys_are_linear_unless_told_otherwise() {
+        let s = scalar("[[0, 0], [10, 10], [20, 0]]");
+        assert_eq!(s.at(-5.0), 0.0);
+        assert_eq!(s.at(5.0), 5.0);
+        assert_eq!(s.at(15.0), 5.0);
+        assert_eq!(s.at(30.0), 0.0);
+        let t: Track = serde_json::from_str("[[1, [0, 0, 0]], [3, [2, 4, 6]]]").expect("track parses");
+        assert_eq!(t.at(2.0), [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn smooth_keys_pass_through_level_off_and_never_overshoot() {
+        let s = scalar(r#"{"ease": "smooth", "keys": [[0, 0], [10, 10], [12, 11], [30, 0]]}"#);
+        for (f, v) in [(0.0, 0.0), (10.0, 10.0), (12.0, 11.0), (30.0, 0.0)] {
+            assert!((s.at(f) - v).abs() < 1e-5, "through the key at {f}");
+        }
+        // Flat at the first key: it starts slower than the straight line would.
+        assert!(s.at(1.0) < 1.0 && s.at(1.0) > 0.0);
+        // Rising keys of uneven spacing: the curve rises the whole way and stays between them.
+        let mut last = s.at(0.0);
+        for k in 1..=120 {
+            let v = s.at(k as f32 * 0.1);
+            assert!(v >= last - 1e-5 && v <= 11.0 + 1e-5, "{v} at {}", k as f32 * 0.1);
+            last = v;
+        }
+        // The peak at 12 is flat, and nothing goes past it.
+        assert!((0..=300).all(|k| s.at(k as f32 * 0.1) <= 11.0 + 1e-5));
+        // Through an interior key the speed is continuous (no kink).
+        let speed = |f: f32| (s.at(f + 1e-2) - s.at(f - 1e-2)) / 2e-2;
+        assert!((speed(9.98) - speed(10.02)).abs() < 0.05, "{} vs {}", speed(9.98), speed(10.02));
+    }
+
+    #[test]
+    fn ease_and_step_keys() {
+        let s = scalar(r#"[[0, 0, "ease"], [10, 10, "step"], [20, 0], [30, 10]]"#);
+        assert!((s.at(5.0) - 5.0).abs() < 1e-5, "eased halfway is halfway");
+        assert!((s.at(2.5) - 1.5625).abs() < 1e-5, "and slow out of the key");
+        assert_eq!(s.at(19.0), 10.0, "a step holds until the next key");
+        assert_eq!(s.at(25.0), 5.0, "a key without an ease is linear");
+        // A key's own ease wins over the list's.
+        let s = scalar(r#"{"ease": "step", "keys": [[0, 0, "linear"], [10, 10], [20, 0]]}"#);
+        assert_eq!(s.at(5.0), 5.0);
+        assert_eq!(s.at(15.0), 10.0);
+        assert!(serde_json::from_str::<Scalar>(r#"[[0, 0, "bouncy"], [1, 1]]"#).is_err(), "an unknown ease is an error");
+    }
 }
