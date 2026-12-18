@@ -402,6 +402,46 @@ fn post_split_into_bands_matches_one_thread() {
 }
 
 #[test]
+fn bands_match_one_thread_close_to_the_lens() {
+    // Close up, screen positions are large and steep, so a band that rounds in
+    // its own rows instead of the frame's lands pixels and samples elsewhere.
+    let mut scene = corner_scene();
+    scene.add_mesh("ball", Some("mover".into()), &sculta_core::primitives::make_sphere(1.6, 64, 32, 0));
+    scene.add_mesh("ring", None, &sculta_core::primitives::make_torus(4.0, 0.5, 96, 24, 0));
+    scene.add_mesh("glass", None, &sculta_core::primitives::make_icosphere(0.8, 4, 0));
+    scene.mats.last_mut().expect("glass material").alpha = 0.5;
+    let mut s = busy("full");
+    s.cameras[0].eye = sculta_cine::shot::Track::Const([5.0, 0.0, 1.2]);
+    let one = render_rgb(&s, &scene, 1);
+    for threads in [3, 7] {
+        assert_eq!(sculta_cine::render_rgb_on(&s, &scene, 1, threads), one, "{threads} threads");
+    }
+}
+
+#[test]
+fn bands_match_one_thread_for_stars_and_puffs() {
+    let s = shot(
+        &CORNER
+            .replacen(
+                '{',
+                r#"{"fps": 24, "samples": 4, "shutter": 0.5,
+                    "particles": [{"pos": [2, 0, 0], "frames": [-40, 1], "rate": 3, "life": 60, "wind": [0, 0.4, 0.6],
+                        "spread": 0.8, "size": [0.2, 0.9], "alpha": [0.5, 0.1]}],"#,
+                1,
+            )
+            .replace(r#""eye": [9, 0, 5], "target": [0, 0, -0.5]"#, r#""eye": [6, 0, 0.5], "target": [0, 0, 1.5]"#)
+            .replace(r#""world": {"color": [0.5, 0.5, 0.5],"#, r#""world": {"color": [0.01, 0.01, 0.02], "stars": {"count": 4000, "brightness": 3},"#),
+    );
+    let scene = corner_scene();
+    let one = render_rgb(&s, &scene, 1);
+    for threads in [3, 7] {
+        let b = sculta_cine::render_rgb_on(&s, &scene, 1, threads);
+        let n = one.iter().zip(&b).filter(|(a, b)| a != b).count();
+        assert_eq!(n, 0, "{threads} threads: {n} bytes differ");
+    }
+}
+
+#[test]
 fn frame_keys_follow_what_the_frame_shows() {
     let mut scene = corner_scene();
     scene.add_mesh("faraway", Some("far".into()), &sculta_core::primitives::make_box(1.0, 1.0, 1.0, 0));
