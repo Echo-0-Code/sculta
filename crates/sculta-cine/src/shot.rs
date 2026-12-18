@@ -135,16 +135,25 @@ fn star_brightness() -> f32 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Light {
-    /// `sun` (parallel rays) or `point`.
+    /// `sun` (parallel rays), `point` or `spot` (a point light within a cone).
     #[serde(default = "sun", rename = "type")]
     pub kind: String,
-    /// Sun orientation as XYZ Euler degrees; it shines down its local -Z (as in Blender).
+    /// Sun or spot orientation as XYZ Euler degrees; it shines down its local -Z (as in Blender).
     #[serde(default)]
     pub rot: Option<Track>,
-    /// The direction the sun's light travels; the alternative to `rot`.
+    /// The direction the light travels; the alternative to `rot`.
     #[serde(default)]
     pub dir: Option<Track>,
-    /// Point light position (in `group` space if given).
+    /// Spot: full cone angle in degrees (Blender's Spot Size), constant or keyed.
+    #[serde(default)]
+    pub angle: Option<Scalar>,
+    /// Spot: share of the cone, 0..1, over which the edge softens (Blender's Blend).
+    #[serde(default)]
+    pub blend: Option<Scalar>,
+    /// Point or spot: metres beyond which the light falls smoothly to nothing (none by default).
+    #[serde(default)]
+    pub range: Option<Scalar>,
+    /// Point or spot light position (in `group` space if given; a spot's aim turns with the group).
     #[serde(default)]
     pub pos: Option<Track>,
     #[serde(default)]
@@ -605,7 +614,15 @@ impl Shot {
                 "sun" => return Err("a sun light needs one of rot or dir".into()),
                 "point" if l.pos.is_some() => {}
                 "point" => return Err("a point light needs pos".into()),
-                k => return Err(format!("unknown light type `{k}` (sun, point)")),
+                "spot" if l.pos.is_some() && l.rot.is_some() != l.dir.is_some() => {}
+                "spot" => return Err("a spot light needs pos and one of rot or dir".into()),
+                k => return Err(format!("unknown light type `{k}` (sun, point, spot)")),
+            }
+            if l.kind != "spot" && (l.angle.is_some() || l.blend.is_some()) {
+                return Err("angle and blend are for spot lights".into());
+            }
+            if l.kind == "sun" && l.range.is_some() {
+                return Err("range is for point and spot lights".into());
             }
             if let Some(g) = &l.group {
                 if !self.groups.contains_key(g) {
