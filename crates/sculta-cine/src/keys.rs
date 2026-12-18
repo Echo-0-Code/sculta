@@ -69,6 +69,15 @@ fn global(r: &Renderer) -> u64 {
     );
     let mut h = Fnv::default();
     h.text(&text).u64(r.scene.sky_hash);
+    // A clip poses its parts from the file and the frame: hash both, and the clip.
+    for m in &s.models {
+        if let Some(c) = &m.clip {
+            h.text(&format!("{} {c:?}", m.glb));
+        }
+    }
+    for p in &r.scene.posed {
+        h.u64(p.rig.hash);
+    }
     if !s.particles.is_empty() {
         h.text(&format!("{:?}", s.particles));
     }
@@ -120,7 +129,7 @@ impl Renderer<'_> {
         // A lamp's shadows can fall from anything that is not see-through.
         let lamps = lights.iter().any(|l| l.shadow && l.point);
         for (pi, part) in self.scene.parts.iter().enumerate() {
-            let seen = subs.iter().any(|s| s.seen[pi]);
+            let seen = subs.iter().any(|s| s.seen[pi]) || self.scene.posed.iter().any(|p| p.part == pi);
             let casts = suns && look.alpha[pi] >= 0.5 && {
                 let x = &subs[0].xf[pi];
                 // A sun's map covers a column through this sphere, so only the sideways distance counts.

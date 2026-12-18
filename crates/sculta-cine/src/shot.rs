@@ -187,6 +187,10 @@ fn white() -> V3 {
     [1.0; 3]
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shadows {
@@ -242,6 +246,28 @@ pub struct Model {
     /// PBR image maps for this model's materials.
     #[serde(default)]
     pub textures: Option<Textures>,
+    /// Play one of the model's animations: skinned meshes follow their joints
+    /// and other meshes their nodes, re-posed every frame.
+    #[serde(default)]
+    pub clip: Option<ClipRef>,
+}
+
+/// Which animation in a `.glb` to play, from when and how fast.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipRef {
+    /// The animation's name (default: the first in the file).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The frame its time 0 falls on (default: the shot's first frame).
+    #[serde(default)]
+    pub start: Option<f32>,
+    /// Clip seconds per second of film.
+    #[serde(default = "one")]
+    pub speed: f32,
+    /// Play it again from the start (default), or hold the last pose.
+    #[serde(default = "yes", rename = "loop")]
+    pub looped: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -753,6 +779,11 @@ impl Shot {
         }
         if self.frames[1] < self.frames[0] {
             return Err("frames must be [first, last] with last >= first".into());
+        }
+        for m in &self.models {
+            if m.clip.as_ref().is_some_and(|c| !(c.speed.is_finite() && c.speed > 0.0)) {
+                return Err(format!("model {}: clip speed must be above 0", m.glb));
+            }
         }
         for (name, m) in &self.materials {
             if let Some(pr) = &m.procedural {

@@ -1,0 +1,11 @@
+# Source of bend.glb: sculta eval bend.sculta --rigged --out bend.glb
+base = box(1, 1, 0.2, at=(0, 0, -0.1)) | mat("stone", color=(0.5, 0.5, 0.5))
+arm = box(0.2, 0.2, 2.0, at=(0, 0, 1.0)) | mat("iron", color=(0.8, 0.3, 0.2))
+tip = box(0.3, 0.3, 0.3, at=(0, 0, 2.15)) | pivot("base")
+bone("Root", "", (0, 0, 0), (0, 0, 1))
+bone("Upper", "Root", (0, 0, 1), (0, 0, 2))
+bind("arm", ["Root", "Upper"])
+bind("tip", "Upper")
+key("bend", 0.0, "Upper", (0, 0, 0))
+key("bend", 1.0, "Upper", (90, 0, 0))
+key("bend", 2.0, "Upper", (0, 0, 0))

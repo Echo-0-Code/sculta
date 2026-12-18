@@ -7,6 +7,7 @@ use crate::shot::Decal;
 use crate::sky;
 
 /// A decal's frame, worked out once per render.
+#[derive(Clone)]
 pub struct Placed {
     centre: V3,
     /// Across the patch, scaled so the edge of the ellipse is at 1.

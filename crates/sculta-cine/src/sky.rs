@@ -9,6 +9,7 @@ use std::path::Path;
 /// Cube map face resolution for the baked background.
 const FACE: usize = 512;
 
+#[derive(Clone)]
 pub struct Sky {
     /// Six faces (+X, -X, +Y, -Y, +Z, -Z) of linear RGB.
     faces: Vec<V3>,

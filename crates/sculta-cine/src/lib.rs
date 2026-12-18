@@ -15,6 +15,7 @@ pub mod particles;
 pub mod post;
 mod reuse;
 pub mod shot;
+pub mod skin;
 pub mod sky;
 pub mod tex;
 pub mod timing;
@@ -80,12 +81,16 @@ pub struct Part {
     pub hi: V3,
 }
 
+#[derive(Clone)]
 pub struct Scene {
-    pub parts: Vec<Part>,
+    /// Shared, so a copy of the scene shares every part it does not change.
+    pub parts: Vec<std::sync::Arc<Part>>,
     pub mats: Vec<Mat>,
     pub sky: sky::Sky,
     /// The sky image file's contents, hashed (0 without one).
     pub sky_hash: u64,
+    /// Parts that an animation clip re-poses every frame.
+    pub posed: Vec<skin::Posed>,
 }
 
 pub fn srgb_to_linear(c: f32) -> f32 {
@@ -111,7 +116,7 @@ fn to_v3(p: sculta_core::math::Vec3) -> V3 {
 
 impl Scene {
     pub fn new() -> Self {
-        Scene { parts: Vec::new(), mats: Vec::new(), sky: sky::Sky::flat([0.0; 3]), sky_hash: 0 }
+        Scene { parts: Vec::new(), mats: Vec::new(), sky: sky::Sky::flat([0.0; 3]), sky_hash: 0, posed: Vec::new() }
     }
 
     /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
@@ -245,7 +250,7 @@ impl Scene {
         part.lo = lo;
         part.hi = hi;
         part.radius = math::len(sub(hi, part.center));
-        self.parts.push(part);
+        self.parts.push(std::sync::Arc::new(part));
     }
 }
 
@@ -253,6 +258,28 @@ impl Default for Scene {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Work out a part's tangents and bounds again after its corners moved.
+pub(crate) fn refresh(part: &mut Part) {
+    for (t, c) in part.pos.chunks_exact(3).enumerate() {
+        let n = norm(cross(sub(c[1], c[0]), sub(c[2], c[0])));
+        let (tan, w, d) = tri_tangent(c, &part.uv[3 * t..3 * t + 3], n);
+        part.tan[t] = tan;
+        part.tan_w[t] = w;
+        part.uv_density[t] = d;
+    }
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for p in &part.pos {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    part.center = scale(add(lo, hi), 0.5);
+    part.lo = lo;
+    part.hi = hi;
+    part.radius = math::len(sub(hi, part.center));
 }
 
 /// Tangent along +U, bitangent handedness and UV density of one triangle.
@@ -298,11 +325,18 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     let mut wanted: Vec<(TexKey, Vec<usize>)> = Vec::new();
     for m in &shot.models {
         let path = root.join(&m.glb);
-        let parts = sculta_core::import::read_glb_parts_file(&path, None)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
         let first_mat = scene.mats.len();
-        for (name, mesh) in parts {
-            scene.add_mesh(&name, m.group.clone(), &mesh);
+        if let Some(clip) = &m.clip {
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let start = clip.start.unwrap_or(shot.frames[0] as f32);
+            skin::load(&mut scene, &bytes, clip, start, m.group.clone(), shot.fps, shot.frames[0] as f32)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        } else {
+            let parts = sculta_core::import::read_glb_parts_file(&path, None)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            for (name, mesh) in parts {
+                scene.add_mesh(&name, m.group.clone(), &mesh);
+            }
         }
         if let Some(t) = &m.textures {
             let dir = root.join(&t.dir);
@@ -352,27 +386,48 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
         }
     }
+    let posed: std::collections::HashSet<usize> = scene.posed.iter().map(|p| p.part).collect();
     let mats = &scene.mats;
     let displaced = |part: &Part| match part.tri_mat.first().and_then(|&m| mats[m as usize].procedural.as_ref()) {
         Some(pr) if pr.displace > 0.0 => Some(pr),
         _ => None,
     };
-    let jobs: Vec<usize> = (0..scene.parts.len()).filter(|&i| displaced(&scene.parts[i]).is_some()).collect();
+    // A clip re-poses its parts from their rest corners, so they keep their own mesh.
+    let jobs: Vec<usize> =
+        (0..scene.parts.len()).filter(|&i| !posed.contains(&i) && displaced(&scene.parts[i]).is_some()).collect();
     let done = par_map(&jobs, |&i| {
-        let mut part = scene.parts[i].clone();
+        let mut part = Part::clone(&scene.parts[i]);
         if let Some(pr) = displaced(&part) {
             displace(&mut part, pr);
         }
         part
     });
     for (&i, part) in jobs.iter().zip(done) {
-        scene.parts[i] = part;
+        scene.parts[i] = std::sync::Arc::new(part);
     }
-    scene.parts.retain(|p| {
-        !shot.cull.iter().any(|c| {
-            p.name.starts_with(&c.prefix) && c.segments.iter().any(|s| seg_dist(p.center, s[0], s[1]) < c.radius)
+    let keep: Vec<bool> = scene
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(pi, p)| {
+            posed.contains(&pi)
+                || !shot.cull.iter().any(|c| {
+                    p.name.starts_with(&c.prefix) && c.segments.iter().any(|s| seg_dist(p.center, s[0], s[1]) < c.radius)
+                })
         })
-    });
+        .collect();
+    // Animated parts are never culled, but those before them may be: renumber.
+    let mut new_index = Vec::with_capacity(keep.len());
+    let mut n = 0;
+    for &k in &keep {
+        new_index.push(n);
+        n += usize::from(k);
+    }
+    for p in &mut scene.posed {
+        p.part = new_index[p.part];
+    }
+    let mut k = keep.iter();
+    scene.parts.retain(|_| *k.next().unwrap_or(&true));
     Ok(scene)
 }
 
@@ -619,7 +674,7 @@ impl Welded {
     }
 
     /// Weld every part, on all cores.
-    fn all(parts: &[Part]) -> Vec<Welded> {
+    fn all(parts: &[std::sync::Arc<Part>]) -> Vec<Welded> {
         let next = AtomicUsize::new(0);
         let work = || {
             let mut out = Vec::new();
@@ -644,7 +699,7 @@ pub struct Renderer<'a> {
     pub scene: &'a Scene,
     /// First global triangle index of each part.
     tri_base: Vec<u32>,
-    welded: Vec<Welded>,
+    welded: Vec<std::sync::Arc<Welded>>,
     /// Unit face normal of every triangle, in its part's space.
     face_n: Vec<V3>,
     /// Content hashes for `--changed`.
@@ -657,9 +712,29 @@ impl<'a> Renderer<'a> {
     pub fn new(shot: &'a Shot, scene: &'a Scene) -> Self {
         let face = |c: &[V3]| norm(cross(sub(c[1], c[0]), sub(c[2], c[0])));
         let mut r = Renderer::bare(shot, scene);
-        r.welded = Welded::all(&scene.parts);
+        r.welded = Welded::all(&scene.parts).into_iter().map(std::sync::Arc::new).collect();
         r.face_n = scene.parts.iter().flat_map(|p| p.pos.chunks_exact(3).map(face)).collect();
         r
+    }
+
+    /// A renderer for `scene`, a copy of this renderer's scene with its
+    /// animated parts posed again: only those are welded anew.
+    pub(crate) fn reposed<'b>(&self, scene: &'b Scene) -> Renderer<'b>
+    where
+        'a: 'b,
+    {
+        let face = |c: &[V3]| norm(cross(sub(c[1], c[0]), sub(c[2], c[0])));
+        let (mut welded, mut face_n, mut part_hash) = (self.welded.clone(), self.face_n.clone(), self.part_hash.clone());
+        for p in &scene.posed {
+            let part = &scene.parts[p.part];
+            welded[p.part] = std::sync::Arc::new(Welded::new(&part.pos));
+            let base = self.tri_base[p.part] as usize;
+            for (t, c) in part.pos.chunks_exact(3).enumerate() {
+                face_n[base + t] = face(c);
+            }
+            part_hash[p.part] = keys::part_hash(part);
+        }
+        Renderer { shot: self.shot, scene, tri_base: self.tri_base.clone(), welded, face_n, part_hash, mat_hash: self.mat_hash.clone(), decals: self.decals.clone() }
     }
 
     /// A renderer that can work out frame keys but not draw.
@@ -670,7 +745,7 @@ impl<'a> Renderer<'a> {
             tri_base.push(n);
             n += p.tri_mat.len() as u32;
         }
-        let part_hash = scene.parts.iter().map(keys::part_hash).collect();
+        let part_hash = scene.parts.iter().map(|p| keys::part_hash(p)).collect();
         let mat_hash = scene.mats.iter().map(keys::mat_hash).collect();
         let decals = shot.decals.iter().map(decal::Placed::new).collect();
         Renderer { shot, scene, tri_base, welded: Vec::new(), face_n: Vec::new(), part_hash, mat_hash, decals }
@@ -1734,7 +1809,9 @@ pub fn render_frames(
     each: &(dyn Fn(i32, &Timings) + Sync),
 ) -> Result<(f64, Timings), String> {
     let start = Instant::now();
-    let r = Renderer::new(shot, scene);
+    // With a clip playing, each worker poses its own copy of the scene per frame.
+    let posing = !scene.posed.is_empty();
+    let shared = Renderer::new(shot, scene);
     let workers = threads.clamp(1, frames.len().max(1));
     let inner = (threads / workers).max(1);
     let queue = std::sync::Mutex::new(frames.iter().rev().copied().collect::<Vec<i32>>());
@@ -1742,8 +1819,18 @@ pub fn render_frames(
     let work = |last: bool| -> Result<Timings, String> {
         let mut t = Canvas::new(shot.width, shot.height, inner);
         let mut sum = Timings::default();
+        let mut local = posing.then(|| scene.clone());
         loop {
             let Some(f) = queue.lock().map_err(locked)?.pop() else { return Ok(sum) };
+            let posed_now;
+            let r = match &mut local {
+                Some(s) => {
+                    skin::pose(s, shot.fps, f as f32);
+                    posed_now = shared.reposed(s);
+                    &posed_now
+                }
+                None => &shared,
+            };
             if let Err(e) = r.render_into(f, inner, &mut t) {
                 if last {
                     return Err(e);
@@ -1782,7 +1869,13 @@ pub fn render_rgb(shot: &Shot, scene: &Scene, f: i32) -> Vec<u8> {
 
 /// As [`render_rgb`], with the frame split between `threads` threads.
 pub fn render_rgb_on(shot: &Shot, scene: &Scene, f: i32, threads: usize) -> Vec<u8> {
-    let r = Renderer::new(shot, scene);
+    let mut posed = None;
+    if !scene.posed.is_empty() {
+        let mut s = scene.clone();
+        skin::pose(&mut s, shot.fps, f as f32);
+        posed = Some(s);
+    }
+    let r = Renderer::new(shot, posed.as_ref().unwrap_or(scene));
     let mut t = Canvas::new(shot.width, shot.height, threads);
     r.render_into(f, threads, &mut t).expect("the shadow maps fit in memory");
     t.rgb
