@@ -56,7 +56,7 @@ fn hash(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
-fn hash3(i: i32, j: i32, k: i32, seed: u32) -> f32 {
+pub(crate) fn hash3(i: i32, j: i32, k: i32, seed: u32) -> f32 {
     let h = hash((i as u32).wrapping_mul(73_856_093) ^ (j as u32).wrapping_mul(19_349_663)
         ^ (k as u32).wrapping_mul(83_492_791) ^ seed.wrapping_mul(0x9e37_79b9));
     (h >> 8) as f32 / (1u32 << 24) as f32

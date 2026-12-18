@@ -60,6 +60,9 @@ pub struct Shot {
     /// Distance and height fog.
     #[serde(default)]
     pub fog: Option<Fog>,
+    /// Emitters of soft puffs: smoke, exhaust, dust.
+    #[serde(default)]
+    pub particles: Vec<Emitter>,
     /// Material overrides by name (applied to every model).
     #[serde(default)]
     pub materials: BTreeMap<String, MatOverride>,
@@ -332,6 +335,67 @@ pub struct MatOverride {
     pub fade: Option<Fade>,
 }
 
+/// A seeded particle emitter. Puffs are born `rate` per frame over `frames`,
+/// leave at `velocity` (plus up to `spread` either way on each axis), are pulled
+/// towards `wind` by `drag`, rise by `lift`, swirl by `turbulence`, and change
+/// size, opacity and colour from birth to the end of their `life`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Emitter {
+    /// Where puffs are born, world metres (or in `group`'s space).
+    pub pos: V3,
+    /// A group the emitter rides; each puff starts where it was at its birth.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// First and last frame of births.
+    pub frames: [f32; 2],
+    /// Births per frame.
+    pub rate: f32,
+    /// Frames each puff lives.
+    pub life: f32,
+    /// Starting velocity, metres per second (turns with `group`).
+    #[serde(default)]
+    pub velocity: V3,
+    /// Random extra velocity, up to this many metres per second on each axis.
+    #[serde(default)]
+    pub spread: f32,
+    /// Puffs start up to this far from `pos` on each axis, metres.
+    #[serde(default)]
+    pub radius: f32,
+    /// Air velocity, metres per second, that drag carries puffs towards.
+    #[serde(default)]
+    pub wind: V3,
+    /// How fast puffs take on the wind, per second.
+    #[serde(default = "one")]
+    pub drag: f32,
+    /// Upward acceleration, metres per second squared (negative falls).
+    #[serde(default)]
+    pub lift: f32,
+    /// Swirl, metres per second, growing with age.
+    #[serde(default)]
+    pub turbulence: f32,
+    /// Puff radius at birth and at death, metres.
+    pub size: [f32; 2],
+    /// Opacity at birth and at death.
+    #[serde(default = "emitter_alpha")]
+    pub alpha: [f32; 2],
+    /// Linear colour at birth and at death.
+    #[serde(default = "emitter_color")]
+    pub color: [V3; 2],
+    /// Self-glow: the colour times this is added to the light (fire, sparks).
+    #[serde(default)]
+    pub glow: f32,
+    #[serde(default)]
+    pub seed: u32,
+}
+
+fn emitter_alpha() -> [f32; 2] {
+    [0.5, 0.0]
+}
+fn emitter_color() -> [V3; 2] {
+    [[0.5; 3]; 2]
+}
+
 /// `alpha` goes from `from[1]` at `from[0]` to `to[1]` at `to[0]`, where positions
 /// are 0..1 across the part's bounds on `axis` (`x`, `y` or `z`), held outside.
 #[derive(Debug, Clone, Deserialize)]
@@ -578,6 +642,25 @@ impl Shot {
             if let Some(pr) = &m.procedural {
                 if !matches!(pr.pattern.as_str(), "noise" | "bands") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
                     return Err(format!("material {name}: procedural pattern must be noise|bands and axis x|y|z"));
+                }
+            }
+        }
+        for (i, e) in self.particles.iter().enumerate() {
+            if e.rate <= 0.0 || e.life <= 0.0 || e.frames[1] < e.frames[0] {
+                return Err(format!("particles {i}: rate and life must be above 0 and frames [first, last]"));
+            }
+            if e.rate * e.life > 100_000.0 {
+                return Err(format!("particles {i}: rate x life is over 100000 puffs alive at once"));
+            }
+            if e.size.iter().any(|&s| s < 0.0) || e.size.iter().all(|&s| s <= 0.0) || e.drag < 0.0 {
+                return Err(format!("particles {i}: size must not be negative (nor both 0) and drag at least 0"));
+            }
+            if e.alpha.iter().any(|a| !(0.0..=1.0).contains(a)) {
+                return Err(format!("particles {i}: alpha must be in 0..=1"));
+            }
+            if let Some(g) = &e.group {
+                if !self.groups.contains_key(g) {
+                    return Err(format!("particles {i}: unknown group `{g}`"));
                 }
             }
         }
