@@ -52,7 +52,8 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
         .collect();
     let inv_r2 = 1.0 / (ao.radius * ao.radius);
     let gain = ao.strength * 2.5 / n_samples as f32;
-    let (wf, hf) = (w as f32, h as f32);
+    // Samples land in frame rows, so rounding matches a whole-frame render.
+    let (wf, top, bottom) = (w as f32, rows.top as f32, (rows.top + h) as f32);
     let max_px = reach_px(rows.frame_h);
     for y in rows.shade {
         for x in 0..w {
@@ -79,16 +80,16 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
             let turn = std::f32::consts::TAU * (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * (y + rows.top) as f32 + seed).fract()).fract();
             let (ts, tc) = turn.sin_cos();
             let (ts, tc) = (ts * reach, tc * reach);
-            let (ox, oy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (ox, oy) = (x as f32 + 0.5, (y + rows.top) as f32 + 0.5);
             let mut occ = 0.0;
             for &(c, s) in &spiral {
                 // The spiral's direction turned by `turn` and stretched to `reach`.
                 let sx = ox + c * tc - s * ts;
                 let sy = oy + s * tc + c * ts;
-                if sx < 0.0 || sy < 0.0 || sx >= wf || sy >= hf {
+                if sx < 0.0 || sy < top || sx >= wf || sy >= bottom {
                     continue;
                 }
-                let (qx, qy) = (sx as usize, sy as usize);
+                let (qx, qy) = (sx as usize, sy as usize - rows.top);
                 let iz = inv_z[qy * w + qx];
                 if iz <= 0.0 {
                     continue;
@@ -271,7 +272,7 @@ impl FrameFog {
 /// Blur what is off the focal plane. `focus` is the distance in focus and
 /// `aperture` the lens opening's diameter, both in metres.
 #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-pub(crate) fn depth_of_field(hdr: &mut [V3], inv_z: &[f32], w: usize, h: usize, focal: f32, focus: f32, aperture: f32, scratch: &mut Vec<V3>) {
+pub(crate) fn depth_of_field(hdr: &mut [V3], inv_z: &[f32], w: usize, h: usize, focal: f32, focus: f32, aperture: f32, scratch: &mut Vec<V3>, threads: usize) {
     if aperture <= 0.0 || focus <= 0.0 {
         return;
     }
@@ -296,35 +297,38 @@ pub(crate) fn depth_of_field(hdr: &mut [V3], inv_z: &[f32], w: usize, h: usize, 
         let (s, c) = (k as f32 * GOLDEN).sin_cos();
         (c * r, s * r, r)
     });
-    for y in 0..h {
-        for x in 0..w {
-            let (tx, ty) = (x / tile, y / tile);
-            let mut reach = 0.0f32;
-            for j in ty.saturating_sub(1)..(ty + 2).min(th) {
-                for i in tx.saturating_sub(1)..(tx + 2).min(tw) {
-                    reach = reach.max(peak[j * tw + i]);
+    let (scratch, coc, peak): (&[V3], &[f32], &[f32]) = (scratch, &coc, &peak);
+    crate::post::par_rows(hdr, w, threads, |top, hdr| {
+        for (y, row) in hdr.chunks_exact_mut(w).enumerate().map(|(r, row)| (top + r, row)) {
+            for (x, out) in row.iter_mut().enumerate() {
+                let (tx, ty) = (x / tile, y / tile);
+                let mut reach = 0.0f32;
+                for j in ty.saturating_sub(1)..(ty + 2).min(th) {
+                    for i in tx.saturating_sub(1)..(tx + 2).min(tw) {
+                        reach = reach.max(peak[j * tw + i]);
+                    }
                 }
+                if reach < 0.6 {
+                    continue;
+                }
+                let i = y * w + x;
+                let (mut acc, mut sum) = (scratch[i], 1.0f32);
+                for &(ox, oy, r) in &taps {
+                    let sx = (x as f32 + 0.5 + ox * reach).clamp(0.0, w as f32 - 1.0) as usize;
+                    let sy = (y as f32 + 0.5 + oy * reach).clamp(0.0, h as f32 - 1.0) as usize;
+                    let q = sy * w + sx;
+                    // What lies behind cannot spill further than this pixel's own blur.
+                    let spread = if inv_z[q] < inv_z[i] { coc[q].min(coc[i]) } else { coc[q] };
+                    let weight = (spread - r * reach + 0.5).clamp(0.0, 1.0);
+                    // Samples the disc does not reach count as more of what is there.
+                    let c = lerp(scale(acc, 1.0 / sum), scratch[q], weight);
+                    acc = add(acc, c);
+                    sum += 1.0;
+                }
+                *out = scale(acc, 1.0 / sum);
             }
-            if reach < 0.6 {
-                continue;
-            }
-            let i = y * w + x;
-            let (mut acc, mut sum) = (scratch[i], 1.0f32);
-            for &(ox, oy, r) in &taps {
-                let sx = (x as f32 + 0.5 + ox * reach).clamp(0.0, w as f32 - 1.0) as usize;
-                let sy = (y as f32 + 0.5 + oy * reach).clamp(0.0, h as f32 - 1.0) as usize;
-                let q = sy * w + sx;
-                // What lies behind cannot spill further than this pixel's own blur.
-                let spread = if inv_z[q] < inv_z[i] { coc[q].min(coc[i]) } else { coc[q] };
-                let weight = (spread - r * reach + 0.5).clamp(0.0, 1.0);
-                // Samples the disc does not reach count as more of what is there.
-                let c = lerp(scale(acc, 1.0 / sum), scratch[q], weight);
-                acc = add(acc, c);
-                sum += 1.0;
-            }
-            hdr[i] = scale(acc, 1.0 / sum);
         }
-    }
+    });
 }
 
 #[cfg(test)]

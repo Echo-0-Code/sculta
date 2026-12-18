@@ -497,6 +497,12 @@ pub fn view_at(shot: &Shot, f: i32) -> View {
     view_at_time(shot, f, f as f32, [0.0; 2])
 }
 
+/// `v` turned by `angle` radians about the unit `axis` (Rodrigues).
+fn rotate(v: V3, axis: V3, angle: f32) -> V3 {
+    let (s, c) = angle.sin_cos();
+    add(add(scale(v, c), scale(cross(axis, v), s)), scale(axis, dot(axis, v) * (1.0 - c)))
+}
+
 /// The camera of cut `f` at (possibly fractional) time `ff`, with a sub-pixel `jitter`.
 pub fn view_at_time(shot: &Shot, f: i32, ff: f32, jitter: [f32; 2]) -> View {
     let cam = shot.camera_at(f);
@@ -515,6 +521,18 @@ pub fn view_at_time(shot: &Shot, f: i32, ff: f32, jitter: [f32; 2]) -> View {
     }
     let right = norm(right);
     let up = cross(right, fwd);
+    let (eye, right, up, fwd) = match &cam.shake {
+        Some(s) => {
+            let ([yaw, pitch, roll], o) = s.at(ff, shot.fps);
+            let eye = add(eye, add(add(scale(right, o[0]), scale(up, o[1])), scale(fwd, o[2])));
+            // Yaw about up, then pitch about the turned right, then roll about the turned forward.
+            let (fwd, right) = (rotate(fwd, up, yaw), rotate(right, up, yaw));
+            let (fwd, up) = (rotate(fwd, right, pitch), rotate(up, right, pitch));
+            let (right, up) = (rotate(right, fwd, roll), rotate(up, fwd, roll));
+            (eye, right, up, fwd)
+        }
+        None => (eye, right, up, fwd),
+    };
     let (w, h) = (shot.width as f32, shot.height as f32);
     let focal = match (&cam.lens, &cam.fov_y) {
         (Some(lens), _) => lens.at(ff) / 36.0 * w.max(h),
@@ -551,6 +569,9 @@ struct Target {
     /// Scratch: view-space corners of the part being drawn, and the same projected to `[x, y, 1/z]`.
     vs: Vec<V3>,
     ps: Vec<V3>,
+    /// Per vertex: the `pass` that last put it in `vs` and `ps` (clustered drawing).
+    stamp: Vec<u32>,
+    pass: u32,
     /// Linear HDR colour.
     hdr: Vec<V3>,
     /// Ambient visibility per pixel.
@@ -594,6 +615,7 @@ struct Canvas {
     rgb: Vec<u8>,
     bloom: Vec<Vec<V3>>,
     dof: Vec<V3>,
+    flare: Vec<Vec<V3>>,
     time: Timings,
 }
 
@@ -611,6 +633,7 @@ impl Canvas {
             rgb: vec![0; w * h * 3],
             bloom: Vec::new(),
             dof: Vec::new(),
+            flare: Vec::new(),
             time: Timings::default(),
         }
     }
@@ -644,6 +667,21 @@ pub(crate) struct Sub {
     pub seen: Vec<bool>,
     /// Particles alive at this sub-frame's time.
     pub puffs: Vec<particles::Puff>,
+    /// With a clip playing and the sub-frame off the frame's own time: every part,
+    /// the clip's ones posed at this sub-frame's time.
+    pub bent: Option<Vec<std::sync::Arc<Part>>>,
+    /// Per part (with `bent`): the farthest a corner moved from the frame's pose, model space.
+    pub bend: Vec<f32>,
+}
+
+impl Sub {
+    /// Part `pi` as this sub-frame has it.
+    pub(crate) fn part<'s>(&'s self, scene: &'s Scene, pi: usize) -> &'s Part {
+        match &self.bent {
+            Some(parts) => &parts[pi],
+            None => &scene.parts[pi],
+        }
+    }
 }
 
 /// How far a part is, in a sub-frame, from where the frame's middle view has it.
@@ -654,6 +692,9 @@ enum Shift {
     Slides([(V3, f32); 3]),
     /// So far that light crosses its surface within the shutter: nothing is shared.
     Far,
+    /// A clip bends it: each spot is found again in the frame's pose by its
+    /// triangle and barycentrics, and shares only if it moved at most `FAST` pixels.
+    Bends,
 }
 
 /// Below this cosine between normal and view, a spot is side-on and never shares its colour.
@@ -679,20 +720,56 @@ struct Frame {
 pub(crate) struct Welded {
     pub verts: Vec<V3>,
     pub tris: Vec<[u32; 3]>,
+    /// Runs of `CLUSTER` triangles in order, each with a bounding sphere, so a band
+    /// of rows can skip the runs that cannot reach it.
+    pub clusters: Vec<Cluster>,
+    /// Per vertex: the first corner (index into `Part::pos`) welded into it.
+    pub src: Vec<u32>,
 }
+
+/// Triangles `first..first + CLUSTER` (fewer in the last) of a part, inside a sphere.
+pub(crate) struct Cluster {
+    pub first: u32,
+    pub center: V3,
+    pub radius: f32,
+}
+
+/// Triangles per cluster.
+const CLUSTER: usize = 64;
 
 impl Welded {
     fn new(pos: &[V3]) -> Self {
         let mut seen: std::collections::HashMap<[u32; 3], u32> = std::collections::HashMap::with_capacity(pos.len() / 4);
-        let mut verts = Vec::new();
-        let mut at = |p: V3| {
+        let (mut verts, mut src) = (Vec::new(), Vec::new());
+        let mut at = |k: usize| {
+            let p = pos[k];
             *seen.entry(p.map(f32::to_bits)).or_insert_with(|| {
                 verts.push(p);
+                src.push(k as u32);
                 verts.len() as u32 - 1
             })
         };
-        let tris = pos.chunks_exact(3).map(|c| [at(c[0]), at(c[1]), at(c[2])]).collect();
-        Welded { verts, tris }
+        let tris: Vec<[u32; 3]> = (0..pos.len() / 3).map(|t| [at(3 * t), at(3 * t + 1), at(3 * t + 2)]).collect();
+        let clusters = if tris.len() > CLUSTER {
+            pos.chunks(3 * CLUSTER)
+                .enumerate()
+                .map(|(k, c)| {
+                    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                    for p in c {
+                        for a in 0..3 {
+                            lo[a] = lo[a].min(p[a]);
+                            hi[a] = hi[a].max(p[a]);
+                        }
+                    }
+                    let center = scale(add(lo, hi), 0.5);
+                    let radius = c.iter().map(|&p| math::len(sub(p, center))).fold(0.0, f32::max);
+                    Cluster { first: (k * CLUSTER) as u32, center, radius }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Welded { verts, tris, clusters, src }
     }
 
     /// Weld every part, on all cores.
@@ -728,6 +805,8 @@ pub struct Renderer<'a> {
     part_hash: Vec<u64>,
     mat_hash: Vec<u64>,
     decals: Vec<decal::Placed>,
+    /// Per part: whether any of its triangles is translucent.
+    see_through: Vec<bool>,
 }
 
 impl<'a> Renderer<'a> {
@@ -756,7 +835,17 @@ impl<'a> Renderer<'a> {
             }
             part_hash[p.part] = keys::part_hash(part);
         }
-        Renderer { shot: self.shot, scene, tri_base: self.tri_base.clone(), welded, face_n, part_hash, mat_hash: self.mat_hash.clone(), decals: self.decals.clone() }
+        Renderer {
+            shot: self.shot,
+            scene,
+            tri_base: self.tri_base.clone(),
+            welded,
+            face_n,
+            part_hash,
+            mat_hash: self.mat_hash.clone(),
+            decals: self.decals.clone(),
+            see_through: self.see_through.clone(),
+        }
     }
 
     /// A renderer that can work out frame keys but not draw.
@@ -770,7 +859,8 @@ impl<'a> Renderer<'a> {
         let part_hash = scene.parts.iter().map(|p| keys::part_hash(p)).collect();
         let mat_hash = scene.mats.iter().map(keys::mat_hash).collect();
         let decals = shot.decals.iter().map(decal::Placed::new).collect();
-        Renderer { shot, scene, tri_base, welded: Vec::new(), face_n: Vec::new(), part_hash, mat_hash, decals }
+        let see_through = scene.parts.iter().map(|p| p.tri_mat.iter().any(|&m| scene.mats[m as usize].is_translucent())).collect();
+        Renderer { shot, scene, tri_base, welded: Vec::new(), face_n: Vec::new(), part_hash, mat_hash, decals, see_through }
     }
 
     /// Keyed group opacity, material colours, sky tint, ambient and exposure at frame `f`.
@@ -825,7 +915,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Which parts the camera can see: opaque enough, and their bounding sphere touches the view.
-    fn seen(&self, view: &View, xf: &[Xform], look: &Look) -> Vec<bool> {
+    fn seen(&self, view: &View, xf: &[Xform], look: &Look, bent: Option<&[std::sync::Arc<Part>]>) -> Vec<bool> {
         let tan_x = 0.5 * self.shot.width as f32 / view.focal;
         let tan_y = 0.5 * self.shot.height as f32 / view.focal;
         let sx = (1.0 + tan_x * tan_x).sqrt();
@@ -835,6 +925,7 @@ impl<'a> Renderer<'a> {
             .iter()
             .enumerate()
             .map(|(pi, part)| {
+                let part = bent.map_or(&**part, |b| &*b[pi]);
                 let x = &xf[pi];
                 if look.alpha[pi] <= 1e-4 || x.scale <= 0.0 {
                     return false;
@@ -850,9 +941,26 @@ impl<'a> Renderer<'a> {
     pub(crate) fn sub_frame(&self, f: i32, time: f32, jitter: [f32; 2], look: &Look) -> Sub {
         let view = view_at_time(self.shot, f, time, jitter);
         let xf = self.part_xforms(time);
-        let seen = self.seen(&view, &xf, look);
+        let (bent, bend) = self.bend(time - f as f32, time);
+        let seen = self.seen(&view, &xf, look, bent.as_deref());
         let puffs = if self.shot.particles.is_empty() { Vec::new() } else { particles::at(self.shot, time) };
-        Sub { view, xf, seen, puffs }
+        Sub { view, xf, seen, puffs, bent, bend }
+    }
+
+    /// The scene's clip parts posed `dt` frames off the frame (at frame time `time`),
+    /// and how far each part's corners moved; nothing when no clip plays or `dt` is 0.
+    fn bend(&self, dt: f32, time: f32) -> (Option<Vec<std::sync::Arc<Part>>>, Vec<f32>) {
+        if self.scene.posed.is_empty() || dt == 0.0 {
+            return (None, Vec::new());
+        }
+        let mut parts = self.scene.parts.clone();
+        skin::pose_parts(&self.scene.posed, &mut parts, self.shot.fps, time);
+        let mut bend = vec![0.0f32; parts.len()];
+        for p in &self.scene.posed {
+            let (a, b) = (&self.scene.parts[p.part].pos, &parts[p.part].pos);
+            bend[p.part] = a.iter().zip(b).map(|(&a, &b)| math::len(sub(a, b))).fold(0.0, f32::max);
+        }
+        (Some(parts), bend)
     }
 
     /// Everything the bands of frame `f` share. Lights and shadow maps are
@@ -947,9 +1055,9 @@ impl<'a> Renderer<'a> {
         let cam = self.shot.camera_at(f);
         if let (Some(focus), Some(aperture)) = (&cam.focus, &cam.aperture) {
             // Depth is the last sub-frame's, within a pixel of the average.
-            atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof);
+            atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof, threads);
         }
-        self.resolve(t, frame.look.exposure);
+        self.resolve(t, f, frame.look.exposure, threads);
         t.time.lap(Stage::Post, &mut clock);
         Ok(())
     }
@@ -977,7 +1085,7 @@ impl<'a> Renderer<'a> {
             t.time.lap(Stage::Shade, &mut clock);
             self.splat_stars(view, frame, t);
             t.time.lap(Stage::Stars, &mut clock);
-            self.translucent_pass(view, &s.xf, &frame.lights, &frame.look, t);
+            self.translucent_pass(view, s, &frame.lights, &frame.look, t);
             particle_pass(view, &s.puffs, &frame.lights, &frame.look, t);
             t.time.lap(Stage::Translucent, &mut clock);
             let span = t.span();
@@ -998,13 +1106,15 @@ impl<'a> Renderer<'a> {
         t.inv_z.fill(0.0);
         t.id.fill(0);
         t.translucent.clear();
-        let (cx, cy) = (view.cx, view.cy);
+        // Frame rows, not the band's: rounding then matches a whole-frame render.
+        let (cx, cy) = (view.cx, view.cy + t.top as f32);
         let proj = |p: V3| {
             let iz = 1.0 / p[2];
             [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
         };
         let banded = t.h < self.shot.height;
-        for (pi, part) in self.scene.parts.iter().enumerate() {
+        for pi in 0..self.scene.parts.len() {
+            let part = s.part(self.scene, pi);
             if !s.seen[pi] || (banded && !reaches_rows(view, &s.xf[pi], part, t.h)) {
                 continue;
             }
@@ -1019,50 +1129,55 @@ impl<'a> Renderer<'a> {
             });
             let mut vs = std::mem::take(&mut t.vs);
             let mut ps = std::mem::take(&mut t.ps);
-            vs.clear();
-            vs.extend(geo.verts.iter().map(|&p| axes.map(|(a, d)| dot(a, p) + d)));
-            ps.clear();
-            ps.extend(vs.iter().map(|&p| proj(p)));
             let base = self.tri_base[pi];
-            for (ti, &[a, b, c]) in geo.tris.iter().enumerate() {
-                let (a, b, c) = (a as usize, b as usize, c as usize);
-                let (za, zb, zc) = (vs[a][2], vs[b][2], vs[c][2]);
-                let nearest = za.min(zb).min(zc);
-                if za.max(zb).max(zc) < view.near || nearest > view.far {
-                    continue;
+            let to_view = |p: V3| axes.map(|(a, d)| dot(a, p) + d);
+            // A clip bent within the shutter has moved off the clusters' spheres.
+            let bent = s.bent.is_some() && s.bend[pi] > 0.0;
+            if banded && !bent && !faded && !self.see_through[pi] && !geo.clusters.is_empty() {
+                // Only the clusters that can reach this band's rows, and their corners.
+                let n = geo.verts.len();
+                if vs.len() < n {
+                    vs.resize(n, [0.0; 3]);
+                    ps.resize(n, [0.0; 3]);
+                    t.stamp.resize(n, 0);
                 }
-                let mat = &self.scene.mats[part.tri_mat[ti] as usize];
-                if faded || mat.is_translucent() {
-                    t.translucent.push(((za + zb + zc) / 3.0, pi as u32, ti as u32));
-                    continue;
+                t.pass = t.pass.wrapping_add(1);
+                if t.pass == 0 {
+                    t.stamp.fill(0);
+                    t.pass = 1;
                 }
-                let ds = mat.double_sided;
-                let id = base + ti as u32 + 1;
-                if nearest >= view.near {
-                    raster(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds);
-                    continue;
-                }
-                let cv = [
-                    Cv { p: vs[a], b: [1.0, 0.0, 0.0] },
-                    Cv { p: vs[b], b: [0.0, 1.0, 0.0] },
-                    Cv { p: vs[c], b: [0.0, 0.0, 1.0] },
-                ];
-                // Sutherland-Hodgman against the near plane.
-                let mut poly: smallpoly::Poly = smallpoly::Poly::new();
-                for i in 0..3 {
-                    let (a, b) = (cv[i], cv[(i + 1) % 3]);
-                    let (ina, inb) = (a.p[2] >= view.near, b.p[2] >= view.near);
-                    if ina {
-                        poly.push(a);
+                let pass = t.pass;
+                let mut stamp = std::mem::take(&mut t.stamp);
+                for cl in &geo.clusters {
+                    if !ball_reaches_rows(view, x, cl.center, cl.radius, t.h) {
+                        continue;
                     }
-                    if ina != inb {
-                        let s = (view.near - a.p[2]) / (b.p[2] - a.p[2]);
-                        poly.push(Cv { p: math::lerp(a.p, b.p, s), b: math::lerp(a.b, b.b, s) });
+                    let first = cl.first as usize;
+                    for (ti, tri) in geo.tris.iter().enumerate().skip(first).take(CLUSTER) {
+                        for &v in tri {
+                            let v = v as usize;
+                            if stamp[v] != pass {
+                                stamp[v] = pass;
+                                vs[v] = to_view(geo.verts[v]);
+                                ps[v] = proj(vs[v]);
+                            }
+                        }
+                        self.draw_tri(t, view, part, pi, base, ti, tri, &vs, &ps, faded);
                     }
                 }
-                let p0 = proj(poly[0].p);
-                for k in 1..poly.len().saturating_sub(1) {
-                    raster(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds);
+                t.stamp = stamp;
+            } else {
+                vs.clear();
+                if bent {
+                    // Welded by the frame's pose; each vertex follows its first corner.
+                    vs.extend(geo.src.iter().map(|&k| to_view(part.pos[k as usize])));
+                } else {
+                    vs.extend(geo.verts.iter().map(|&p| to_view(p)));
+                }
+                ps.clear();
+                ps.extend(vs.iter().map(|&p| proj(p)));
+                for (ti, tri) in geo.tris.iter().enumerate() {
+                    self.draw_tri(t, view, part, pi, base, ti, tri, &vs, &ps, faded);
                 }
             }
             t.vs = vs;
@@ -1070,8 +1185,60 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Draw triangle `ti` (corners `tri`, already in view space `vs` and on
+    /// screen `ps`) of part `pi`, or list it for the translucent pass.
+    #[expect(clippy::too_many_arguments, reason = "the inner loop of raster_parts, split out so both of its paths share it")]
+    #[inline]
+    fn draw_tri(&self, t: &mut Target, view: &View, part: &Part, pi: usize, base: u32, ti: usize, &[a, b, c]: &[u32; 3], vs: &[V3], ps: &[V3], faded: bool) {
+        let (a, b, c) = (a as usize, b as usize, c as usize);
+        let (za, zb, zc) = (vs[a][2], vs[b][2], vs[c][2]);
+        let nearest = za.min(zb).min(zc);
+        if za.max(zb).max(zc) < view.near || nearest > view.far {
+            return;
+        }
+        let mat = &self.scene.mats[part.tri_mat[ti] as usize];
+        if faded || mat.is_translucent() {
+            t.translucent.push(((za + zb + zc) / 3.0, pi as u32, ti as u32));
+            return;
+        }
+        let ds = mat.double_sided;
+        let id = base + ti as u32 + 1;
+        if nearest >= view.near {
+            raster(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds);
+            return;
+        }
+        // Frame rows, as in raster_parts.
+        let cy = view.cy + t.top as f32;
+        let proj = |p: V3| {
+            let iz = 1.0 / p[2];
+            [view.cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
+        };
+        let cv = [
+            Cv { p: vs[a], b: [1.0, 0.0, 0.0] },
+            Cv { p: vs[b], b: [0.0, 1.0, 0.0] },
+            Cv { p: vs[c], b: [0.0, 0.0, 1.0] },
+        ];
+        // Sutherland-Hodgman against the near plane.
+        let mut poly: smallpoly::Poly = smallpoly::Poly::new();
+        for i in 0..3 {
+            let (a, b) = (cv[i], cv[(i + 1) % 3]);
+            let (ina, inb) = (a.p[2] >= view.near, b.p[2] >= view.near);
+            if ina {
+                poly.push(a);
+            }
+            if ina != inb {
+                let s = (view.near - a.p[2]) / (b.p[2] - a.p[2]);
+                poly.push(Cv { p: math::lerp(a.p, b.p, s), b: math::lerp(a.b, b.b, s) });
+            }
+        }
+        let p0 = proj(poly[0].p);
+        for k in 1..poly.len().saturating_sub(1) {
+            raster(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds);
+        }
+    }
+
     /// Blend translucent triangles back to front over the shaded opaque image.
-    fn translucent_pass(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], look: &Look, t: &mut Target) {
+    fn translucent_pass(&self, view: &View, s: &Sub, lights: &[light::FrameLight], look: &Look, t: &mut Target) {
         if t.translucent.is_empty() {
             return;
         }
@@ -1079,8 +1246,8 @@ impl<'a> Renderer<'a> {
         list.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         for &(_, pi, ti) in &list {
             let (pi, ti) = (pi as usize, ti as usize);
-            let part = &self.scene.parts[pi];
-            let x = &xf[pi];
+            let part = s.part(self.scene, pi);
+            let x = &s.xf[pi];
             let mi = part.tri_mat[ti] as usize;
             let m = &self.scene.mats[mi];
             let (base, group_a) = (look.base[mi], look.alpha[pi]);
@@ -1093,9 +1260,10 @@ impl<'a> Renderer<'a> {
             if tri.iter().any(|p| p[2] < view.near) {
                 continue;
             }
+            let cy = view.cy + t.top as f32;
             let proj = |c: V3| {
                 let iz = 1.0 / c[2];
-                [view.cx + c[0] * view.focal * iz, view.cy - c[1] * view.focal * iz, iz]
+                [view.cx + c[0] * view.focal * iz, cy - c[1] * view.focal * iz, iz]
             };
             let sp = [proj(tri[0]), proj(tri[1]), proj(tri[2])];
             let wn = [norm(x.dir(part.nrm[k])), norm(x.dir(part.nrm[k + 1])), norm(x.dir(part.nrm[k + 2]))];
@@ -1106,7 +1274,7 @@ impl<'a> Renderer<'a> {
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
             let sky_ambient = look.ambient;
-            raster_each(w, t.h, sp, |i, b| {
+            raster_each(w, t.top, t.h, sp, |i, b| {
                 if b[3] <= inv_z[i] {
                     return;
                 }
@@ -1169,7 +1337,7 @@ impl<'a> Renderer<'a> {
                 let off = sub(add(turn(sub(view.eye, x.t)), y.t), mid.view.eye);
                 let m = [mid.view.right, mid.view.up, mid.view.fwd].map(|a| ([dot(a, axes[0]), dot(a, axes[1]), dot(a, axes[2])], dot(a, off)));
                 // A bound on the shift on screen over the part's bounding sphere.
-                let part = &self.scene.parts[pi];
+                let part = s.part(self.scene, pi);
                 let c = sub(x.point(part.center), view.eye);
                 let c = [dot(c, view.right), dot(c, view.up), dot(c, view.fwd)];
                 let r = part.radius * x.scale;
@@ -1181,7 +1349,12 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 let corner = 0.5 * (self.shot.width as f32).hypot(self.shot.height as f32) / view.focal;
-                let shift = (moved + spin.sqrt() * r) * (1.0 + corner) * view.focal / (c[2] - r).max(view.near);
+                let px = (1.0 + corner) * view.focal / (c[2] - r).max(view.near);
+                // A clip bends the part itself, which no one transform follows.
+                if s.bend.get(pi).is_some_and(|&b| b * x.scale * px > 0.25) {
+                    return Shift::Bends;
+                }
+                let shift = (moved + spin.sqrt() * r) * px;
                 if shift <= 0.25 {
                     Shift::None
                 } else if shift <= FAST {
@@ -1196,9 +1369,9 @@ impl<'a> Renderer<'a> {
     /// Ambient and direct light at a point of triangle `ti` of part `pi`, emission left out,
     /// and whether the surface is seen side-on there (where Fresnel swings fastest).
     #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-    fn surface(&self, view: &View, xp: &Xform, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
+    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
         let (look, inv_f) = (&frame.look, 1.0 / view.focal);
-        let part = &self.scene.parts[pi];
+        let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let b0 = 1.0 - b1 - b2;
         let k = 3 * ti;
         let lerp3 = |a: V3, b: V3, c: V3| add(add(scale(a, b0), scale(b, b1)), scale(c, b2));
@@ -1264,8 +1437,8 @@ impl<'a> Renderer<'a> {
 
     /// Light a spot gives off itself: the material's emissive colour, times its
     /// emissive image where it has one.
-    fn emission(&self, view: &View, xp: &Xform, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
-        let part = &self.scene.parts[pi];
+    fn emission(&self, view: &View, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
+        let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let m = &self.scene.mats[part.tri_mat[ti] as usize];
         let Some(em) = &m.emissive_map else { return m.emissive };
         let k = 3 * ti;
@@ -1319,6 +1492,17 @@ impl<'a> Renderer<'a> {
                     let inside = q[2] >= mid.near && qx >= 0.0 && qy >= 0.0 && qx < t.w as f32 && qy < t.h as f32;
                     inside.then(|| (qy as usize * t.w + qx as usize, iz))
                 }
+                Some(Shift::Bends) => {
+                    let (part, [b1, b2]) = (&self.scene.parts[pi], t.bary[i]);
+                    let k = 3 * ti;
+                    let lp = add(add(scale(part.pos[k], 1.0 - b1 - b2), scale(part.pos[k + 1], b1)), scale(part.pos[k + 2], b2));
+                    let d = sub(frame.mid.xf[pi].point(lp), mid.eye);
+                    let q = [dot(d, mid.right), dot(d, mid.up), dot(d, mid.fwd)];
+                    let iz = 1.0 / q[2];
+                    let (qx, qy) = (mid.cx + q[0] * mid.focal * iz, mid.cy - q[1] * mid.focal * iz);
+                    let inside = q[2] >= mid.near && qx >= 0.0 && qy >= 0.0 && qx < t.w as f32 && qy < t.h as f32;
+                    (inside && (qx - x).hypot(qy - y) <= FAST).then(|| (qy as usize * t.w + qx as usize, iz))
+                }
             };
             let mats = &self.scene.parts[pi].tri_mat;
             let found = cell.map(|(c, iz)| {
@@ -1332,7 +1516,7 @@ impl<'a> Renderer<'a> {
                 Some(reuse::Found::Colour(a, d)) => (a, d),
                 other => {
                     t.time.shaded += 1;
-                    let (a, d, side_on) = self.surface(view, &s.xf[pi], frame, pi, ti, t.bary[i], ray());
+                    let (a, d, side_on) = self.surface(view, s, frame, pi, ti, t.bary[i], ray());
                     if let Some(reuse::Found::Shade(at)) = other {
                         cache.put(at, a, d, frame.subs.len(), side_on);
                     }
@@ -1346,7 +1530,7 @@ impl<'a> Renderer<'a> {
                 }
                 None => add(ambient, direct),
             };
-            let col = add(lit, self.emission(view, &s.xf[pi], pi, ti, t.bary[i]));
+            let col = add(lit, self.emission(view, s, pi, ti, t.bary[i]));
             t.hdr[i] = match &look.fog {
                 Some(fog) => {
                     // Distance along the ray to the surface.
@@ -1363,8 +1547,9 @@ impl<'a> Renderer<'a> {
     /// Splat each star as a point, over the background only.
     fn splat_stars(&self, view: &View, frame: &Frame, t: &mut Target) {
         // `t` may be a band: a star on its edge still gives it the rows it covers.
-        let (cx, cy, top) = (view.cx, view.cy, t.top as f32);
-        let last_row = (self.shot.height - 1) as f32 - top;
+        // Frame rows, so rounding matches a whole-frame render.
+        let (cx, cy, top) = (view.cx, view.cy + t.top as f32, t.top as isize);
+        let last_row = (self.shot.height - 1) as f32;
         for &(d, b) in &frame.stars {
             let z = dot(d, view.fwd);
             if z <= 0.0 {
@@ -1372,11 +1557,12 @@ impl<'a> Renderer<'a> {
             }
             let sx = cx + dot(d, view.right) / z * view.focal - 0.5;
             let sy = cy - dot(d, view.up) / z * view.focal - 0.5;
-            if sx < 0.0 || sy < -top || sx >= (t.w - 1) as f32 || sy >= last_row {
+            if sx < 0.0 || sy < 0.0 || sx >= (t.w - 1) as f32 || sy >= last_row {
                 continue;
             }
             let (x0, y0) = (sx as usize, sy.floor() as isize);
             let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            let y0 = y0 - top;
             if y0 < -1 || y0 >= t.h as isize {
                 continue;
             }
@@ -1395,15 +1581,25 @@ impl<'a> Renderer<'a> {
     }
 
     /// HDR to 8-bit sRGB.
-    fn resolve(&self, t: &mut Canvas, exposure: f32) {
+    fn resolve(&self, t: &mut Canvas, f: i32, exposure: f32, threads: usize) {
         let post = &self.shot.post;
-        post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom);
-        for (o, c) in t.rgb.chunks_exact_mut(3).zip(&t.hdr) {
-            let d = post::to_display(*c, post, exposure);
-            for k in 0..3 {
-                o[k] = (linear_to_srgb(d[k]) * 255.0 + 0.5) as u8;
+        post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom, threads);
+        post::flare(&mut t.hdr, t.w, t.h, post, &mut t.flare);
+        post::lens(&mut t.hdr, t.w, t.h, post, f as f32, &mut t.dof);
+        let grain = post::Grain::at(post, f);
+        let (hdr, w) = (&t.hdr, t.w);
+        post::par_rows(&mut t.rgb, 3 * w, threads, |top, rgb| {
+            for (i, (o, c)) in rgb.chunks_exact_mut(3).zip(&hdr[top * w..]).enumerate() {
+                let d = post::to_display(*c, post, exposure);
+                let mut s = d.map(linear_to_srgb);
+                if let Some(g) = &grain {
+                    s = g.apply(s, i % w, top + i / w);
+                }
+                for k in 0..3 {
+                    o[k] = (s[k] * 255.0 + 0.5) as u8;
+                }
             }
-        }
+        });
     }
 }
 
@@ -1446,7 +1642,8 @@ pub(crate) fn centres(a: f32, b: f32, c: f32, n: usize) -> Option<(usize, usize)
     (lo <= hi).then_some((lo as usize, hi as usize))
 }
 
-/// Rasterise one screen triangle (`[x, y, 1/z]`) into the visibility buffer.
+/// Rasterise one screen triangle (`[x, y, 1/z]`, `y` in frame rows) into the
+/// visibility buffer of `t`'s rows.
 fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: bool) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     // Outward counter-clockwise faces turn clockwise once y points down.
@@ -1454,12 +1651,13 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
         return;
     }
     let Some((x0, x1)) = centres(p[0][0], p[1][0], p[2][0], t.w) else { return };
-    let Some((y0, y1)) = centres(p[0][1], p[1][1], p[2][1], t.h) else { return };
+    let Some((y0, y1)) = centres(p[0][1], p[1][1], p[2][1], t.top + t.h) else { return };
+    let y0 = y0.max(t.top);
     let inv_area = 1.0 / area;
     let edge = |a: [f32; 3], c: [f32; 3], x: f32, y: f32| (c[0] - a[0]) * (y - a[1]) - (c[1] - a[1]) * (x - a[0]);
     for y in y0..=y1 {
         let py = y as f32 + 0.5;
-        let row = y * t.w;
+        let row = (y - t.top) * t.w;
         for x in x0..=x1 {
             let px = x as f32 + 0.5;
             let w0 = edge(p[1], p[2], px, py) * inv_area;
@@ -1486,8 +1684,13 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
 /// Whether a part's bounding sphere can cover any of rows `0..h` of `view`
 /// (a band's view, its first row at 0). Spheres crossing the near plane always can.
 fn reaches_rows(view: &View, x: &Xform, part: &Part, h: usize) -> bool {
-    let c = sub(x.point(part.center), view.eye);
-    let r = part.radius * x.scale;
+    ball_reaches_rows(view, x, part.center, part.radius, h)
+}
+
+/// Whether a ball (model-space `center`, `radius`) under `x` can reach rows `0..h` of `view`.
+fn ball_reaches_rows(view: &View, x: &Xform, center: V3, radius: f32, h: usize) -> bool {
+    let c = sub(x.point(center), view.eye);
+    let r = radius * x.scale;
     let (vy, vz) = (dot(c, view.up), dot(c, view.fwd));
     if vz - r <= view.near {
         return true;
@@ -1641,14 +1844,15 @@ fn particle_pass(view: &View, puffs: &[particles::Puff], lights: &[light::FrameL
     for (z, k) in order {
         let p = &puffs[k];
         let c = to_view(p.pos);
-        let (sx, sy) = (view.cx + c[0] * view.focal / z, view.cy - c[1] * view.focal / z);
+        // Frame rows, so rounding matches a whole-frame render.
+        let (sx, sy) = (view.cx + c[0] * view.focal / z, (view.cy + t.top as f32) - c[1] * view.focal / z);
         let px = p.radius * view.focal / z;
         // Below a pixel or so, draw a pixel-sized disc with the same coverage.
         let (reach, thin) = if px < 0.75 { (0.75, (px / 0.75).powi(2)) } else { (px, 1.0) };
         let x0 = (sx - reach).floor().max(0.0) as usize;
-        let y0 = (sy - reach).floor().max(0.0) as usize;
+        let y0 = ((sy - reach).floor().max(0.0) as usize).max(t.top);
         let x1 = ((sx + reach).ceil() as isize).min(t.w as isize - 1);
-        let y1 = ((sy + reach).ceil() as isize).min(t.h as isize - 1);
+        let y1 = ((sy + reach).ceil() as isize).min((t.top + t.h) as isize - 1);
         if x1 < x0 as isize || y1 < y0 as isize || p.alpha * thin <= 1e-4 {
             continue;
         }
@@ -1666,7 +1870,7 @@ fn particle_pass(view: &View, puffs: &[particles::Puff], lights: &[light::FrameL
                 if d2 >= 1.0 {
                     continue;
                 }
-                let i = y * t.w + x;
+                let i = (y - t.top) * t.w + x;
                 // The share of the puff's depth through this pixel that is in front of the surface.
                 let half = p.radius * (1.0 - d2).sqrt();
                 let behind = if t.inv_z[i] > 0.0 { 1.0 / t.inv_z[i] } else { f32::INFINITY };
@@ -1734,8 +1938,9 @@ fn wear_cover(w: &shot::Wear, part: &Part, lp: V3, p: V3, n: V3) -> f32 {
 }
 
 /// Call `f(pixel, [b0, b1, b2, 1/z])` for each pixel centre inside a screen triangle
-/// (`[x, y, 1/z]`), with perspective-correct barycentrics. Both windings draw.
-fn raster_each(w: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f32; 4])) {
+/// (`[x, y, 1/z]`, `y` in frame rows) on rows `top..top + h`, with perspective-correct
+/// barycentrics; `pixel` counts from row `top`. Both windings draw.
+fn raster_each(w: usize, top: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f32; 4])) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     if area.abs() < 1e-12 {
         return;
@@ -1743,8 +1948,8 @@ fn raster_each(w: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f
     let inv_area = 1.0 / area;
     let x0 = p.iter().map(|v| v[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
     let x1 = (p.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil() as isize).min(w as isize - 1);
-    let y0 = p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-    let y1 = (p.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil() as isize).min(h as isize - 1);
+    let y0 = (p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize).max(top);
+    let y1 = (p.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil() as isize).min((top + h) as isize - 1);
     if x1 < x0 as isize || y1 < y0 as isize {
         return;
     }
@@ -1760,7 +1965,7 @@ fn raster_each(w: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f
                 continue;
             }
             let iz = w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2];
-            f(y * w + x, [w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz, iz]);
+            f((y - top) * w + x, [w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz, iz]);
         }
     }
 }

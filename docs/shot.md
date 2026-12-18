@@ -18,6 +18,20 @@ Coordinates are Sculta's right-handed Z-up. Keys are `[[frame, [x, y, z]], ...]`
 interpolate linearly and hold outside their range; any vector may be a constant instead.
 Numbers that can be keyed (`scale`, `alpha`, `energy`, `exposure`) take `[[frame, value], ...]` the same way.
 
+A key may say how it travels to the next one, as a third element: `[frame, value, "smooth"]`.
+To ease a whole track, write `{"ease": "smooth", "keys": [...]}`; that sets every key that has no ease of its own.
+
+| Ease | From this key to the next |
+|---|---|
+| `linear` | A straight line (the default). |
+| `smooth` | A curve through the neighbouring keys, like Blender's automatic Bezier handles. Speed carries through a key without a kink, levels off at the first and last keys and at peaks and dips, and never goes past a key. Use it for camera and object moves. |
+| `ease` | Slow out of this key and slow into the next: a stop at each end. |
+| `step` | Hold this key's value until the next key. |
+
+```json
+"eye": {"ease": "smooth", "keys": [[1, [-10, -55, 10]], [90, [5, -48, 7]], [165, [12, -30, 4]]]}
+```
+
 ```json
 {
   "width": 1280, "height": 720, "fps": 30, "frames": [1, 720],
@@ -40,13 +54,13 @@ Numbers that can be keyed (`scale`, `alpha`, `energy`, `exposure`) take `[[frame
 |---|---|
 | `models[].glb` | A `.glb` (for example from `sculta eval --scene --out`); each named node is a part, with its materials and UVs. Paths are relative to `root`, itself relative to the shot file. |
 | `models[].group` | The parts follow this group's transform. |
-| `models[].clip` | Play one of the `.glb`'s animations, e.g. `{"name": "Walk", "start": 10, "speed": 1, "loop": true}`. Skinned meshes follow their joints (`JOINTS_0`/`WEIGHTS_0`, up to four per vertex) and other meshes their animated nodes, posed again every frame. That covers `sculta eval --rigged` exports and Blender or Godot characters. `name` defaults to the first animation; `start` is the frame the clip's time 0 falls on (default the shot's first frame); `speed` is clip seconds per film second (1); with `"loop": false` the last pose holds. One part per mesh node, with the material factors (base colour, metallic, roughness, emissive, `doubleSided`, `BLEND` alpha), the base colour and emissive images inside the file, and vertex colours (`COLOR_0`); a `textures` folder still applies by material name and wins over the images inside. Clip parts are never `cull`ed or `displace`d. Motion blur blurs how the group moves, not the pose, which is taken at the frame's own time. |
+| `models[].clip` | Play one of the `.glb`'s animations, e.g. `{"name": "Walk", "start": 10, "speed": 1, "loop": true}`. Skinned meshes follow their joints (`JOINTS_0`/`WEIGHTS_0`, up to four per vertex) and other meshes their animated nodes, posed again every frame. That covers `sculta eval --rigged` exports and Blender or Godot characters. `name` defaults to the first animation; `start` is the frame the clip's time 0 falls on (default the shot's first frame); `speed` is clip seconds per film second (1); with `"loop": false` the last pose holds. One part per mesh node, with the material factors (base colour, metallic, roughness, emissive, `doubleSided`, `BLEND` alpha), the base colour and emissive images inside the file, and vertex colours (`COLOR_0`); a `textures` folder still applies by material name and wins over the images inside. Clip parts are never `cull`ed or `displace`d. Motion blur follows the pose too: each sub-frame poses the clip at its own time, so swinging limbs smear along their arc. Shading is shared between sub-frames by finding each spot again on its triangle in the frame's pose. Shadow maps use the frame's own pose. |
 | vertex colours | A mesh's `COLOR_0` (for example from `vcolor()`) multiplies the base colour, textured or not, as glTF defines it. A procedural material's `colors` replace the result. Alpha in `COLOR_0` is ignored. |
 | `groups.NAME` | `loc`, `rot` (XYZ Euler degrees, Blender's default order) and an optional `parent` group. |
 | `groups.NAME.scale` | Uniform scale about the group's origin (its pivot), constant or keyed; `0` draws nothing. Grows a model in place: `{"scale": [[1, 0], [60, 1]]}`. Children inherit it. |
 | `groups.NAME.visible` | `true`/`false`, or steps `[[frame, bool], ...]`, each holding until the next. A hidden group draws nothing and casts no shadow. Children inherit it. |
 | `groups.NAME.alpha` | Opacity multiplied into every material of the group, constant or keyed, for cross-fades. Below 1 the group draws in the blended pass; below 0.5 it stops casting shadows. Children multiply it in. |
-| `cameras[]` | A cut holds from `start` until the next cut. `lens` is mm on a 36 mm sensor fitted to the longer image side (Blender's Auto fit); `fov_y` (degrees) is the alternative. `target` or `target_group`; `parent` puts `eye` and `target` in a group's space; `up` defaults to `+Z`; `clip` to `[0.1, 2000]`. |
+| `cameras[]` | A cut holds from `start` until the next cut. `lens` is mm on a 36 mm sensor fitted to the longer image side (Blender's Auto fit); `fov_y` (degrees) is the alternative. `target` or `target_group`; `parent` puts `eye` and `target` in a group's space; `up` defaults to `+Z`; `clip` to `[0.1, 2000]`. `shake` adds smooth noise on top of the keyed camera: `{"angle": 0.5, "offset": 0.02, "speed": 2, "seed": 0}`, where `angle` is the typical turn in degrees (roll gets half), `offset` the typical eye movement in metres (both constant or keyed, so a hit can be keyed in and out), and `speed` the wobbles per second. Motion blur sees the shake, because it is smooth within the shutter. |
 | `cull[]` | Drops parts whose name starts with `prefix` and whose bounds centre is within `radius` of a segment, to keep lines of sight clear. |
 | `background` | Display sRGB colour behind everything. |
 
@@ -102,6 +116,29 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 Shading runs in linear HDR. `bloom` adds glow around values above `threshold` from a blurred half-resolution
 pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's default view transform, optional
 `punchy` look); `exposure` is in stops, constant or keyed. Emissive materials (`emissive_strength` above 1) bloom.
+
+`flare` adds a lens flare from what is brighter than `threshold`: a horizontal, anamorphic-style streak and
+ghosts mirrored through the image centre. Every key is optional:
+
+```json
+"flare": {"strength": 0.3, "threshold": 4.0, "length": 0.3, "tint": [0.55, 0.75, 1.0], "ghosts": 0.01}
+```
+
+`strength` is the share of the light over the threshold that goes into the streak; `length` is the streak's
+reach either side as a share of the image width (it fades exponentially); `ghosts` is the ghosts' strength
+(0 for none). It is worked out at a quarter of the width and half the height, after bloom.
+
+Lens and film effects, all off by default and each constant or keyed:
+
+```json
+"post": {"vignette": 0.35, "chromatic": 1.5, "grain": 0.03, "grain_size": 1.3, "grain_seed": 0}
+```
+
+| Key | Effect |
+|---|---|
+| `vignette` | Darkens towards the corners after bloom: 0 is none, 1 is black corners. |
+| `chromatic` | Lateral chromatic aberration: red moves out from the centre and blue moves in, by this many pixels at the corners. Green stays put. |
+| `grain` | Film grain on the 0..1 display scale, strongest in the mid-tones and new every frame. `grain_size` is in pixels (1); `grain_seed` picks another pattern. |
 
 ## Anti-aliasing, motion blur and translucency (step 5)
 
