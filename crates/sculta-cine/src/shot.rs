@@ -589,12 +589,13 @@ pub struct Group {
 #[serde(deny_unknown_fields)]
 pub struct CameraCut {
     pub start: i32,
-    /// Focal length in mm on a 36 mm sensor (fit to the longer image side, as Blender's Auto).
+    /// Focal length in mm on a 36 mm sensor (fit to the longer image side, as
+    /// Blender's Auto), constant or keyed for a zoom.
     #[serde(default)]
-    pub lens: Option<f32>,
-    /// Vertical field of view in degrees; the alternative to `lens`.
+    pub lens: Option<Scalar>,
+    /// Vertical field of view in degrees, constant or keyed; the alternative to `lens`.
     #[serde(default)]
-    pub fov_y: Option<f32>,
+    pub fov_y: Option<Scalar>,
     pub eye: Track,
     /// The point looked at. Without one, `target_group`'s origin.
     #[serde(default)]
@@ -606,6 +607,10 @@ pub struct CameraCut {
     pub parent: Option<String>,
     #[serde(default = "default_up")]
     pub up: V3,
+    /// Degrees the camera turns about its view direction, constant or keyed:
+    /// positive tips its top to the left, so the picture turns clockwise.
+    #[serde(default)]
+    pub roll: Option<Scalar>,
     /// Near and far clip distances.
     #[serde(default = "default_clip")]
     pub clip: [f32; 2],
@@ -942,6 +947,15 @@ impl Scalar {
     pub fn is_keyed(&self) -> bool {
         matches!(self, Scalar::Keys(_))
     }
+
+    /// The constant, or every key's value.
+    pub fn values(&self) -> impl Iterator<Item = f32> + '_ {
+        let (one, keys) = match self {
+            Scalar::Const(v) => (Some(*v), &[][..]),
+            Scalar::Keys(k) => (None, &k.keys[..]),
+        };
+        one.into_iter().chain(keys.iter().map(|k| k.1))
+    }
 }
 
 /// A constant bool, or `[[frame, bool], ...]` steps: each value holds from its frame
@@ -1038,10 +1052,10 @@ impl Shot {
             return Err("a shot needs at least one camera".into());
         }
         for c in &self.cameras {
-            match (c.lens, c.fov_y) {
-                (Some(l), None) if l > 0.0 => {}
-                (None, Some(a)) if a > 0.0 && a < 180.0 => {}
-                _ => return Err(format!("camera at frame {}: give one positive lens or fov_y", c.start)),
+            match (&c.lens, &c.fov_y) {
+                (Some(l), None) if l.values().all(|l| l > 0.0) => {}
+                (None, Some(a)) if a.values().all(|a| a > 0.0 && a < 180.0) => {}
+                _ => return Err(format!("camera at frame {}: give one positive lens or fov_y (below 180)", c.start)),
             }
             if c.target.is_none() && c.target_group.is_none() {
                 return Err(format!("camera at frame {}: give target or target_group", c.start));

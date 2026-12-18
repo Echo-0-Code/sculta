@@ -172,6 +172,8 @@ Lens and film effects, all off by default and each constant or keyed:
 | `fog.sky_distance` | How far away the background counts as being (1000). Upward rays leave height fog and stay clear; the horizon fills in. |
 | `fog.glow` | Scattering per metre around point lights, keyable: halos round lamps in thick air, not shadowed; surfaces in front still cut it off. Spot lights scatter only inside their cone, as shadowed beams (16 jittered steps per ray). |
 | `cameras[].focus` / `aperture` | Distance in focus and the lens opening's diameter, in metres, both keyable. Blur is capped at 2.5 % of the image height. |
+| `cameras[].lens` / `fov_y` keyed | Either takes keys for a zoom within a cut: `"lens": [[1, 24], [90, 85]]`. A dolly zoom keys `lens` against the distance `eye` travels. |
+| `cameras[].roll` | Degrees the camera turns about its view direction, constant or keyed, for a Dutch angle or a bank: positive tips its top left, so the picture turns clockwise. Applied after `up`. |
 
 `ao` and focus are screen-space: translucent materials cast no occlusion and are blurred with what is behind them.
 
