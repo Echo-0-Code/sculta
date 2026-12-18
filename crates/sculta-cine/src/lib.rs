@@ -939,9 +939,9 @@ impl<'a> Renderer<'a> {
         let cam = self.shot.camera_at(f);
         if let (Some(focus), Some(aperture)) = (&cam.focus, &cam.aperture) {
             // Depth is the last sub-frame's, within a pixel of the average.
-            atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof);
+            atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof, threads);
         }
-        self.resolve(t, frame.look.exposure);
+        self.resolve(t, frame.look.exposure, threads);
         t.time.lap(Stage::Post, &mut clock);
         Ok(())
     }
@@ -1387,15 +1387,18 @@ impl<'a> Renderer<'a> {
     }
 
     /// HDR to 8-bit sRGB.
-    fn resolve(&self, t: &mut Canvas, exposure: f32) {
+    fn resolve(&self, t: &mut Canvas, exposure: f32, threads: usize) {
         let post = &self.shot.post;
-        post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom);
-        for (o, c) in t.rgb.chunks_exact_mut(3).zip(&t.hdr) {
-            let d = post::to_display(*c, post, exposure);
-            for k in 0..3 {
-                o[k] = (linear_to_srgb(d[k]) * 255.0 + 0.5) as u8;
+        post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom, threads);
+        let hdr = &t.hdr;
+        post::par_rows(&mut t.rgb, 3 * t.w, threads, |top, rgb| {
+            for (o, c) in rgb.chunks_exact_mut(3).zip(&hdr[top * t.w..]) {
+                let d = post::to_display(*c, post, exposure);
+                for k in 0..3 {
+                    o[k] = (linear_to_srgb(d[k]) * 255.0 + 0.5) as u8;
+                }
             }
-        }
+        });
     }
 }
 
