@@ -408,6 +408,8 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
             maps: None,
             procedural: None,
             fade: None,
+            emissive_map: None,
+            wear: None,
         });
     }
     // Primitives without a material, or a model without any, get the default.
@@ -424,6 +426,8 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
             maps: None,
             procedural: None,
             fade: None,
+            emissive_map: None,
+            wear: None,
         });
     }
     let first = scene.posed.len();
@@ -497,6 +501,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
             pos: Vec::new(),
             nrm: Vec::new(),
             uv,
+            col: Vec::new(),
             tan: vec![[1.0, 0.0, 0.0]; ntri],
             tan_w: vec![1.0; ntri],
             uv_density: vec![0.0; ntri],

@@ -11,7 +11,96 @@ pub struct FrameLight {
     pub point: bool,
     /// Linear radiance scale (colour x energy).
     pub rgb: V3,
-    pub shadow: Option<ShadowMap>,
+    /// Spot: the cone it shines in.
+    pub cone: Option<Cone>,
+    /// Point or spot: metres beyond which it gives nothing (0 = no limit).
+    pub range: f32,
+    pub shadow: Option<Shadow>,
+}
+
+/// Shadow maps of one light.
+pub enum Shadow {
+    /// A sun's orthographic map, or a spot's perspective one.
+    One(ShadowMap),
+    /// A point light's six perspective maps: +X, -X, +Y, -Y, +Z, -Z.
+    Cube(Vec<ShadowMap>),
+}
+
+impl Shadow {
+    /// Fraction of light reaching `p` (normal `n`).
+    pub fn lit(&self, p: V3, n: V3) -> f32 {
+        match self {
+            Shadow::One(m) => m.lit(p, n),
+            Shadow::Cube(faces) => {
+                let d = sub(p, faces[0].eye.unwrap_or([0.0; 3]));
+                let a = d.map(f32::abs);
+                let k = if a[0] >= a[1] && a[0] >= a[2] { 0 } else if a[1] >= a[2] { 1 } else { 2 };
+                faces[2 * k + usize::from(d[k] < 0.0)].lit(p, n)
+            }
+        }
+    }
+
+    /// Whether light reaches `p` at all, from one depth test (for fog, where
+    /// jitter and sub-frames do the filtering).
+    pub fn reaches(&self, p: V3) -> bool {
+        match self {
+            Shadow::One(m) => m.reaches(p),
+            Shadow::Cube(faces) => {
+                let d = sub(p, faces[0].eye.unwrap_or([0.0; 3]));
+                let a = d.map(f32::abs);
+                let k = if a[0] >= a[1] && a[0] >= a[2] { 0 } else if a[1] >= a[2] { 1 } else { 2 };
+                faces[2 * k + usize::from(d[k] < 0.0)].reaches(p)
+            }
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Shadow::One(m) => m.bytes(),
+            Shadow::Cube(faces) => faces.iter().map(ShadowMap::bytes).sum(),
+        }
+    }
+}
+
+/// Nearest distance a perspective shadow map sees, in metres.
+const NEAR: f32 = 0.05;
+
+/// A spot light's cone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cone {
+    /// Unit direction the light travels along the cone's axis.
+    pub axis: V3,
+    /// Cosine of the half angle: no light outside it.
+    pub cos_edge: f32,
+    /// How far inside the edge, in cosine, the light takes to reach full strength.
+    pub soft: f32,
+}
+
+impl Cone {
+    /// Share of the light reaching direction `travel` (unit, from the lamp outwards),
+    /// as Cycles masks spot lights: a smoothstep over the softened rim.
+    pub fn mask(&self, travel: V3) -> f32 {
+        let t = dot(travel, self.axis) - self.cos_edge;
+        if t <= 0.0 {
+            0.0
+        } else if t < self.soft {
+            let x = t / self.soft;
+            x * x * (3.0 - 2.0 * x)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Windowed falloff to nothing at `range` metres (1 throughout with no range), on squared distance `r2`.
+#[inline]
+pub fn range_window(range: f32, r2: f32) -> f32 {
+    if range <= 0.0 {
+        return 1.0;
+    }
+    let q = r2 / (range * range);
+    let w = (1.0 - q * q).max(0.0);
+    w * w
 }
 
 /// Depths along a sun's light, on a grid of `size` by `size` texels over the
@@ -19,6 +108,9 @@ pub struct FrameLight {
 /// look-up first needs them, so memory and time go where something in view is.
 pub struct ShadowMap {
     size: usize,
+    /// Perspective maps: the lamp. Texel coordinates are then in tangent space
+    /// (x / z, y / z) and depth is -1 / z, which is linear across a triangle on screen.
+    eye: Option<V3>,
     right: V3,
     up: V3,
     /// Direction the light travels.
@@ -61,6 +153,8 @@ pub(crate) struct LightState {
     pub vec: V3,
     pub point: bool,
     pub rgb: V3,
+    pub cone: Option<Cone>,
+    pub range: f32,
     pub shadow: bool,
 }
 
@@ -70,13 +164,26 @@ pub(crate) fn light_state(shot: &Shot, f: f32) -> Vec<LightState> {
         .iter()
         .map(|l| {
             let rgb = scale(l.color.at(f), l.energy.at(f));
-            if l.kind == "point" {
+            let along = || norm(l.dir.as_ref().map_or_else(|| sun_travel(l.rot.as_ref().map_or([0.0; 3], |r| r.at(f))), |d| d.at(f)));
+            if l.kind == "point" || l.kind == "spot" {
+                let x = l.group.as_ref().map(|g| shot.group_xform(g, f));
                 let p = l.pos.as_ref().map_or([0.0; 3], |t| t.at(f));
-                let p = l.group.as_ref().map_or(p, |g| shot.group_xform(g, f).point(p));
-                return LightState { vec: p, point: true, rgb: scale(rgb, 1.0 / (4.0 * std::f32::consts::PI)), shadow: false };
+                let p = x.as_ref().map_or(p, |x| x.point(p));
+                let cone = (l.kind == "spot").then(|| {
+                    let axis = along();
+                    let axis = x.as_ref().map_or(axis, |x| norm(x.dir(axis)));
+                    let half = 0.5 * l.angle.as_ref().map_or(45.0, |a| a.at(f)).clamp(0.0, 180.0);
+                    let cos_edge = half.to_radians().cos();
+                    let blend = l.blend.as_ref().map_or(0.15, |b| b.at(f)).clamp(0.0, 1.0);
+                    Cone { axis, cos_edge, soft: (1.0 - cos_edge) * blend }
+                });
+                let range = l.range.as_ref().map_or(0.0, |r| r.at(f).max(0.0));
+                let rgb = scale(rgb, 1.0 / (4.0 * std::f32::consts::PI));
+                let shadow = l.shadow.unwrap_or(cone.is_some()) && rgb != [0.0; 3];
+                return LightState { vec: p, point: true, rgb, cone, range, shadow };
             }
-            let along = norm(l.dir.as_ref().map_or_else(|| sun_travel(l.rot.as_ref().map_or([0.0; 3], |r| r.at(f))), |d| d.at(f)));
-            LightState { vec: scale(along, -1.0), point: false, rgb, shadow: l.shadow && rgb != [0.0; 3] }
+            let along = along();
+            LightState { vec: scale(along, -1.0), point: false, rgb, cone: None, range: 0.0, shadow: l.shadow.unwrap_or(true) && rgb != [0.0; 3] }
         })
         .collect()
 }
@@ -84,26 +191,47 @@ pub(crate) fn light_state(shot: &Shot, f: f32) -> Vec<LightState> {
 /// The shot's lights at frame `f`, with a shadow map per sun, set up on up to `threads` threads.
 pub(crate) fn frame_lights(shot: &Shot, casters: &Casters, f: f32, threads: usize) -> Result<Vec<FrameLight>, String> {
     let mut out = Vec::with_capacity(shot.lights.len());
-    let mut suns = Vec::new();
     for l in light_state(shot, f) {
-        if l.shadow {
-            suns.push((out.len(), scale(l.vec, -1.0)));
-        }
-        out.push(FrameLight { vec: l.vec, point: l.point, rgb: l.rgb, shadow: None });
+        let shadow = l.shadow.then_some(l.cone);
+        out.push((FrameLight { vec: l.vec, point: l.point, rgb: l.rgb, cone: l.cone, range: l.range, shadow: None }, shadow));
     }
-    let build = |along: V3| build_shadow(casters, along, shot.shadows.size, shot.shadows.distance);
-    let maps: Vec<Result<ShadowMap, String>> = if threads > 1 {
+    let (size, local) = (shot.shadows.size, shot.shadows.local_size);
+    let build = |l: &FrameLight, cone: Option<Cone>| -> Result<Shadow, String> {
+        if !l.point {
+            return Ok(Shadow::One(build_shadow(casters, scale(l.vec, -1.0), size, shot.shadows.distance)?));
+        }
+        match cone {
+            Some(c) => {
+                // The cone and a few texels more, so filtering at its rim stays on the map.
+                let half = c.cos_edge.clamp(-1.0, 1.0).acos().min(80f32.to_radians());
+                let tan = half.tan() * (1.0 + 8.0 / local as f32) + 1e-3;
+                Ok(Shadow::One(build_local(casters, l.vec, c.axis, tan, local)?))
+            }
+            None => {
+                // Faces overlap by three texels each side, so filtering never leaves the face it starts on.
+                let tan = 1.0 / (1.0 - 6.0 / local as f32);
+                let axes = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+                let faces = axes.iter().map(|&a| build_local(casters, l.vec, a, tan, local)).collect::<Result<Vec<_>, _>>()?;
+                Ok(Shadow::Cube(faces))
+            }
+        }
+    };
+    let jobs: Vec<usize> = (0..out.len()).filter(|&i| out[i].1.is_some()).collect();
+    let maps: Vec<Result<Shadow, String>> = if threads > 1 {
         std::thread::scope(|s| {
-            let handles: Vec<_> = suns.iter().map(|&(_, along)| s.spawn(move || build(along))).collect();
+            let handles: Vec<_> = jobs.iter().map(|&i| {
+                let (l, cone) = (&out[i].0, out[i].1.flatten());
+                s.spawn(move || build(l, cone))
+            }).collect();
             handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("shadow thread panicked".into()))).collect()
         })
     } else {
-        suns.iter().map(|&(_, along)| build(along)).collect()
+        jobs.iter().map(|&i| build(&out[i].0, out[i].1.flatten())).collect()
     };
-    for (&(i, _), map) in suns.iter().zip(maps) {
-        out[i].shadow = Some(map?);
+    for (&i, map) in jobs.iter().zip(maps) {
+        out[i].0.shadow = Some(map?);
     }
-    Ok(out)
+    Ok(out.into_iter().map(|(l, _)| l).collect())
 }
 
 /// A part's bounds in a shadow map: texel columns and rows, and depth along the light.
@@ -114,10 +242,24 @@ struct Reach {
 }
 
 impl Reach {
-    fn new(map: &ShadowMap, centre: V3, radius: f32, texels: f32) -> Reach {
+    /// Bounds of a sphere, widened by `texels`; `None` if it lies wholly behind a lamp.
+    fn new(map: &ShadowMap, centre: V3, radius: f32, texels: f32) -> Option<Reach> {
         let c = map.project(centre);
-        let r = radius / map.texel + texels;
-        Reach { lo: [c[0] - r, c[1] - r, c[2] - radius], hi: [c[0] + r, c[1] + r, c[2] + radius] }
+        let Some(eye) = map.eye else {
+            let r = radius / map.texel + texels;
+            return Some(Reach { lo: [c[0] - r, c[1] - r, c[2] - radius], hi: [c[0] + r, c[1] + r, c[2] + radius] });
+        };
+        let z = dot(sub(centre, eye), map.along);
+        if z + radius < NEAR {
+            return None;
+        }
+        if z - radius < NEAR {
+            // Around the lamp: anywhere on the map, from the lamp outwards.
+            let inf = f32::INFINITY;
+            return Some(Reach { lo: [-inf, -inf, -inf], hi: [inf, inf, -1.0 / (z + radius)] });
+        }
+        let r = radius / ((z - radius) * map.texel) + texels;
+        Some(Reach { lo: [c[0] - r, c[1] - r, -1.0 / (z - radius)], hi: [c[0] + r, c[1] + r, -1.0 / (z + radius)] })
     }
 
     fn union(self, o: Reach) -> Reach {
@@ -142,20 +284,17 @@ fn build_shadow(c: &Casters, along: V3, size: usize, distance: f32) -> Result<Sh
     // Snap to whole texels so the map does not shimmer as the camera moves.
     let snap = |v: f32| (v / texel).floor() * texel;
     let origin = [snap(dot(centre, right)) - radius, snap(dot(centre, up)) - radius];
-    let n = size.div_ceil(TILE);
-    let mut map = ShadowMap {
-        size,
-        right,
-        up,
-        along,
-        origin,
-        texel,
-        verts: Vec::new(),
-        tris: Vec::new(),
-        start: vec![0; n * n + 1],
-        list: Vec::new(),
-        tiles: (0..n * n).map(|_| std::sync::OnceLock::new()).collect(),
-    };
+    cast(c, ShadowMap::empty(size, None, along, origin, texel))
+}
+
+/// A perspective map from a lamp at `eye` looking along `along`, out to `tan` either side.
+fn build_local(c: &Casters, eye: V3, along: V3, tan: f32, size: usize) -> Result<ShadowMap, String> {
+    cast(c, ShadowMap::empty(size, Some(eye), along, [-tan, -tan], 2.0 * tan / size as f32))
+}
+
+/// Gather the casters that can darken something in view into `map`, binned by tile.
+fn cast(c: &Casters, mut map: ShadowMap) -> Result<ShadowMap, String> {
+    let (size, n) = (map.size, map.size.div_ceil(TILE));
     let parts = &c.scene.parts;
     let opaque = |m: u32| c.scene.mats[m as usize].alpha >= 0.5;
     // Where each part in view can be looked up over the shutter; a look-up spans a few texels.
@@ -164,7 +303,7 @@ fn build_shadow(c: &Casters, along: V3, size: usize, distance: f32) -> Result<Sh
             c.receivers
                 .iter()
                 .filter(|(_, seen)| seen[pi])
-                .map(|(xf, _)| Reach::new(&map, xf[pi].point(parts[pi].center), parts[pi].radius * xf[pi].scale, 5.0))
+                .filter_map(|(xf, _)| Reach::new(&map, xf[pi].point(parts[pi].center), parts[pi].radius * xf[pi].scale, 5.0))
                 .reduce(Reach::union)
         })
         .collect();
@@ -173,15 +312,22 @@ fn build_shadow(c: &Casters, along: V3, size: usize, distance: f32) -> Result<Sh
         if c.alpha[pi] < 0.5 || x.scale <= 0.0 || !part.tri_mat.iter().any(|&m| opaque(m)) {
             continue;
         }
-        let me = Reach::new(&map, x.point(part.center), part.radius * x.scale, 1.0);
+        let Some(me) = Reach::new(&map, x.point(part.center), part.radius * x.scale, 1.0) else { continue };
         if !seen.iter().any(|&r| me.shades(r).is_some()) {
             continue;
         }
         let first = map.verts.len() as u32;
         let geo = &c.welded[pi];
-        let at: Vec<V3> = geo.verts.iter().map(|&p| map.project(x.point(p))).collect();
+        let world: Vec<V3> = geo.verts.iter().map(|&p| x.point(p)).collect();
+        // A perspective map cannot hold corners at or behind the lamp: drop their triangles.
+        let behind: Vec<bool> = match map.eye {
+            Some(e) => world.iter().map(|&p| dot(sub(p, e), map.along) < NEAR).collect(),
+            None => Vec::new(),
+        };
+        let at: Vec<V3> = world.iter().map(|&p| map.project(p)).collect();
         map.verts.extend(at);
-        let tris = geo.tris.iter().enumerate().filter(|(ti, _)| opaque(part.tri_mat[*ti])).map(|(_, t)| t.map(|v| v + first));
+        let keep = |t: &[u32; 3]| behind.is_empty() || !t.iter().any(|&v| behind[v as usize]);
+        let tris = geo.tris.iter().enumerate().filter(|(ti, t)| opaque(part.tri_mat[*ti]) && keep(t)).map(|(_, t)| t.map(|v| v + first));
         map.tris.extend(tris);
     }
     // Bin the triangles by tile: count, then fill.
@@ -223,6 +369,27 @@ fn build_shadow(c: &Casters, along: V3, size: usize, distance: f32) -> Result<Sh
 }
 
 impl ShadowMap {
+    fn empty(size: usize, eye: Option<V3>, along: V3, origin: [f32; 2], texel: f32) -> ShadowMap {
+        let helper = if along[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let right = norm(cross(helper, along));
+        let up = cross(along, right);
+        let n = size.div_ceil(TILE);
+        ShadowMap {
+            size,
+            eye,
+            right,
+            up,
+            along,
+            origin,
+            texel,
+            verts: Vec::new(),
+            tris: Vec::new(),
+            start: vec![0; n * n + 1],
+            list: Vec::new(),
+            tiles: (0..n * n).map(|_| std::sync::OnceLock::new()).collect(),
+        }
+    }
+
     /// Memory held now: casters, bins and the tiles drawn so far.
     pub(crate) fn bytes(&self) -> usize {
         let drawn = self.tiles.iter().filter(|t| t.get().is_some()).count();
@@ -254,21 +421,63 @@ impl ShadowMap {
 
     #[inline]
     fn project(&self, p: V3) -> [f32; 3] {
-        [
-            (dot(p, self.right) - self.origin[0]) / self.texel,
-            (dot(p, self.up) - self.origin[1]) / self.texel,
-            dot(p, self.along),
-        ]
+        match self.eye {
+            None => [
+                (dot(p, self.right) - self.origin[0]) / self.texel,
+                (dot(p, self.up) - self.origin[1]) / self.texel,
+                dot(p, self.along),
+            ],
+            Some(e) => {
+                let d = sub(p, e);
+                let iz = 1.0 / dot(d, self.along).max(NEAR);
+                [(dot(d, self.right) * iz - self.origin[0]) / self.texel, (dot(d, self.up) * iz - self.origin[1]) / self.texel, -iz]
+            }
+        }
+    }
+
+    /// One depth test at `p`, with the usual bias.
+    pub fn reaches(&self, p: V3) -> bool {
+        let bias = match self.eye {
+            None => self.texel,
+            Some(e) => {
+                let z = dot(sub(p, e), self.along);
+                if z < NEAR {
+                    return true;
+                }
+                self.texel / z
+            }
+        };
+        let q = self.project(p);
+        if q[0] < 0.0 || q[1] < 0.0 || q[0] >= self.size as f32 || q[1] >= self.size as f32 {
+            return true;
+        }
+        let (x, y) = (q[0] as usize, q[1] as usize);
+        let n = self.size.div_ceil(TILE);
+        match self.tile((y / TILE) * n + x / TILE) {
+            Some(d) => q[2] - bias <= d[(y % TILE) * TILE + x % TILE],
+            None => true,
+        }
     }
 
     /// Fraction of light reaching `p` (normal `n`), 3x3 percentage-closer filtered.
     pub fn lit(&self, p: V3, n: V3) -> f32 {
-        let q = self.project(add(p, scale(n, 1.5 * self.texel)));
+        // A texel's width at `p` in metres, and the depth bias of one texel.
+        let (width, bias) = match self.eye {
+            None => (self.texel, self.texel),
+            Some(e) => {
+                let z = dot(sub(p, e), self.along);
+                if z < NEAR {
+                    return 1.0;
+                }
+                // Depth is -1 / z, so a step of `texel * z` metres is `texel / z` in depth.
+                (self.texel * z, self.texel / z)
+            }
+        };
+        let q = self.project(add(p, scale(n, 1.5 * width)));
         let (x, y) = (q[0] - 0.5, q[1] - 0.5);
         if x < 0.0 || y < 0.0 || x >= (self.size - 1) as f32 || y >= (self.size - 1) as f32 {
             return 1.0;
         }
-        let bias = self.texel * 1.0;
         let (x0, y0) = (x as usize, y as usize);
         let (fx, fy) = (x - x0 as f32, y - y0 as f32);
         let s = self.size;
@@ -361,11 +570,22 @@ pub fn shade(s: &Surface, p: V3, n: V3, v: V3, lights: &[FrameLight], ambient: V
         let (ldir, rgb) = if l.point {
             let d = sub(l.vec, p);
             let r2 = dot(d, d).max(1e-4);
-            let rgb = scale(l.rgb, 1.0 / r2);
+            let mut rgb = scale(l.rgb, 1.0 / r2);
             if rgb[0].max(rgb[1]).max(rgb[2]) * peak < FAINT {
                 continue;
             }
-            (scale(d, 1.0 / r2.sqrt()), rgb)
+            let ldir = scale(d, 1.0 / r2.sqrt());
+            let mut k = range_window(l.range, r2);
+            if let Some(c) = &l.cone {
+                k *= c.mask(scale(ldir, -1.0));
+            }
+            if k <= 0.0 {
+                continue;
+            }
+            if k < 1.0 {
+                rgb = scale(rgb, k);
+            }
+            (ldir, rgb)
         } else {
             (l.vec, l.rgb)
         };
