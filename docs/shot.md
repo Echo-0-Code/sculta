@@ -117,6 +117,18 @@ Shading runs in linear HDR. `bloom` adds glow around values above `threshold` fr
 pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's default view transform, optional
 `punchy` look); `exposure` is in stops, constant or keyed. Emissive materials (`emissive_strength` above 1) bloom.
 
+Lens and film effects, all off by default and each constant or keyed:
+
+```json
+"post": {"vignette": 0.35, "chromatic": 1.5, "grain": 0.03, "grain_size": 1.3, "grain_seed": 0}
+```
+
+| Key | Effect |
+|---|---|
+| `vignette` | Darkens towards the corners after bloom: 0 is none, 1 is black corners. |
+| `chromatic` | Lateral chromatic aberration: red moves out from the centre and blue moves in, by this many pixels at the corners. Green stays put. |
+| `grain` | Film grain on the 0..1 display scale, strongest in the mid-tones and new every frame. `grain_size` is in pixels (1); `grain_seed` picks another pattern. |
+
 ## Anti-aliasing, motion blur and translucency (step 5)
 
 ```json

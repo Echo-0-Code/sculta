@@ -1114,11 +1114,27 @@ pub struct Post {
     pub exposure: Scalar,
     #[serde(default)]
     pub bloom: Option<Bloom>,
+    /// Darkening towards the corners: 0 (none) to 1 (black corners), constant or keyed.
+    #[serde(default = "zero")]
+    pub vignette: Scalar,
+    /// Lateral chromatic aberration: pixels that red and blue part at the image
+    /// corners (red outwards), constant or keyed.
+    #[serde(default = "zero")]
+    pub chromatic: Scalar,
+    /// Film grain: noise of this strength on the 0..1 display scale, strongest
+    /// in the mid-tones and new every frame; constant or keyed.
+    #[serde(default = "zero")]
+    pub grain: Scalar,
+    /// Grain size in pixels.
+    #[serde(default = "one")]
+    pub grain_size: f32,
+    #[serde(default)]
+    pub grain_seed: u32,
 }
 
 impl Default for Post {
     fn default() -> Self {
-        Post { view: view_standard(), look: look_none(), exposure: zero(), bloom: None }
+        Post { view: view_standard(), look: look_none(), exposure: zero(), bloom: None, vignette: zero(), chromatic: zero(), grain: zero(), grain_size: 1.0, grain_seed: 0 }
     }
 }
 
