@@ -40,6 +40,7 @@ Numbers that can be keyed (`scale`, `alpha`, `energy`, `exposure`) take `[[frame
 |---|---|
 | `models[].glb` | A `.glb` (for example from `sculta eval --scene --out`); each named node is a part, with its materials and UVs. Paths are relative to `root`, itself relative to the shot file. |
 | `models[].group` | The parts follow this group's transform. |
+| vertex colours | A mesh's `COLOR_0` (for example from `vcolor()`) multiplies the base colour, textured or not, as glTF defines it. A procedural material's `colors` replace the result. Alpha in `COLOR_0` is ignored. |
 | `groups.NAME` | `loc`, `rot` (XYZ Euler degrees, Blender's default order) and an optional `parent` group. |
 | `groups.NAME.scale` | Uniform scale about the group's origin (its pivot), constant or keyed; `0` draws nothing. Grows a model in place: `{"scale": [[1, 0], [60, 1]]}`. Children inherit it. |
 | `groups.NAME.visible` | `true`/`false`, or steps `[[frame, bool], ...]`, each holding until the next. A hidden group draws nothing and casts no shadow. Children inherit it. |
