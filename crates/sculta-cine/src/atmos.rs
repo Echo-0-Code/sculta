@@ -30,6 +30,9 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
     out.resize(w * h, 1.0);
     let n_samples = ao.samples.clamp(1, 64);
     let inv_f = 1.0 / view.focal;
+    // View-space x and y per unit depth of each column and row.
+    let col: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5 - view.cx) * inv_f).collect();
+    let row: Vec<f32> = (0..h).map(|y| (view.cy - y as f32 - 0.5) * inv_f).collect();
     // View-space position (x right, y up, z forward) of a covered pixel.
     let pos = |x: usize, y: usize| -> Option<V3> {
         let iz = inv_z[y * w + x];
@@ -37,8 +40,19 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
             return None;
         }
         let z = 1.0 / iz;
-        Some([(x as f32 + 0.5 - view.cx) * z * inv_f, (view.cy - y as f32 - 0.5) * z * inv_f, z])
+        Some([col[x] * z, row[y] * z, z])
     };
+    // The spiral before each pixel turns it: direction and distance (0..1) of sample k.
+    let spiral: Vec<(f32, f32)> = (0..n_samples)
+        .map(|k| {
+            let (s, c) = (k as f32 * GOLDEN).sin_cos();
+            let r = ((k as f32 + 0.5) / n_samples as f32).sqrt();
+            (c * r, s * r)
+        })
+        .collect();
+    let inv_r2 = 1.0 / (ao.radius * ao.radius);
+    let gain = ao.strength * 2.5 / n_samples as f32;
+    let (wf, hf) = (w as f32, h as f32);
     let max_px = reach_px(rows.frame_h);
     for y in rows.shade {
         for x in 0..w {
@@ -63,25 +77,32 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
             }
             // Interleaved gradient noise.
             let turn = std::f32::consts::TAU * (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * (y + rows.top) as f32 + seed).fract()).fract();
+            let (ts, tc) = turn.sin_cos();
+            let (ts, tc) = (ts * reach, tc * reach);
+            let (ox, oy) = (x as f32 + 0.5, y as f32 + 0.5);
             let mut occ = 0.0;
-            for k in 0..n_samples {
-                let t = (k as f32 + 0.5) / n_samples as f32;
-                let (s, c) = (turn + k as f32 * GOLDEN).sin_cos();
-                let sx = x as f32 + 0.5 + c * t.sqrt() * reach;
-                let sy = y as f32 + 0.5 + s * t.sqrt() * reach;
-                if sx < 0.0 || sy < 0.0 || sx >= w as f32 || sy >= h as f32 {
+            for &(c, s) in &spiral {
+                // The spiral's direction turned by `turn` and stretched to `reach`.
+                let sx = ox + c * tc - s * ts;
+                let sy = oy + s * tc + c * ts;
+                if sx < 0.0 || sy < 0.0 || sx >= wf || sy >= hf {
                     continue;
                 }
-                let Some(q) = pos(sx as usize, sy as usize) else { continue };
-                let v = sub(q, p);
+                let (qx, qy) = (sx as usize, sy as usize);
+                let iz = inv_z[qy * w + qx];
+                if iz <= 0.0 {
+                    continue;
+                }
+                let z = 1.0 / iz;
+                let v = [col[qx] * z - p[0], row[qy] * z - p[1], z - p[2]];
                 let d2 = dot(v, v);
                 if d2 < 1e-10 {
                     continue;
                 }
                 let above = (dot(n, v) / d2.sqrt() - 0.08).max(0.0);
-                occ += above * (1.0 - d2 / (ao.radius * ao.radius)).max(0.0);
+                occ += above * (1.0 - d2 * inv_r2).max(0.0);
             }
-            out[y * w + x] = (1.0 - ao.strength * 2.5 * occ / n_samples as f32).clamp(0.0, 1.0);
+            out[y * w + x] = (1.0 - gain * occ).clamp(0.0, 1.0);
         }
     }
 }
