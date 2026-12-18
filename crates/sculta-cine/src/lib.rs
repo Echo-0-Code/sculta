@@ -34,6 +34,8 @@ pub struct Mat {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: V3,
+    /// An emissive image (from the glTF) multiplied into `emissive`, with its bytes' hash.
+    pub emissive_map: Option<std::sync::Arc<(tex::Mipped, u64)>>,
     pub double_sided: bool,
     pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
     pub procedural: Option<shot::Procedural>,
@@ -46,6 +48,9 @@ impl Mat {
         self.alpha < 0.995 || self.fade.is_some()
     }
 }
+
+/// An image embedded in a glTF, as its bytes, base colour maps and emissive map, each decoded on first use.
+type Embedded = (std::sync::Arc<[u8]>, Option<std::sync::Arc<tex::PbrMaps>>, Option<std::sync::Arc<(tex::Mipped, u64)>>);
 
 /// A part ready to draw: unwelded corners (3 per triangle) in model space.
 #[derive(Clone)]
@@ -109,8 +114,44 @@ impl Scene {
     /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
     pub fn add_mesh(&mut self, name: &str, group: Option<String>, mesh: &PolyMesh) {
         let mat_base = self.mats.len() as u32;
+        // Images the glTF carries, decoded once however many materials share them.
+        let mut decoded: Vec<Embedded> = Vec::new();
+        let mut image = |t: &sculta_core::mesh::Texture, emissive: bool| {
+            let i = match decoded.iter().position(|d| std::sync::Arc::ptr_eq(&d.0, &t.data)) {
+                Some(i) => i,
+                None => {
+                    decoded.push((std::sync::Arc::clone(&t.data), None, None));
+                    decoded.len() - 1
+                }
+            };
+            let d = &mut decoded[i];
+            let failed = |e: String| eprintln!("WARN: {name}: embedded image `{}` skipped: {e}", t.name);
+            if emissive {
+                if d.2.is_none() {
+                    match sky::decode_image(&t.data, false) {
+                        Ok(img) => {
+                            let mut h = keys::Fnv::default();
+                            h.bytes(&t.data);
+                            d.2 = Some(std::sync::Arc::new((tex::Mipped::new(img), h.finish())));
+                        }
+                        Err(e) => failed(e),
+                    }
+                }
+                (None, d.2.clone())
+            } else {
+                if d.1.is_none() {
+                    match tex::PbrMaps::embedded(&t.data) {
+                        Ok(m) => d.1 = Some(std::sync::Arc::new(m)),
+                        Err(e) => failed(e),
+                    }
+                }
+                (d.1.clone(), None)
+            }
+        };
         for m in &mesh.materials {
             let em = m.emissive_strength.max(0.0);
+            let maps = m.base_color_tex.as_ref().and_then(|t| image(t, false).0);
+            let emissive_map = m.emissive_tex.as_ref().and_then(|t| image(t, true).1);
             self.mats.push(Mat {
                 name: m.name.clone(),
                 base: [m.color[0], m.color[1], m.color[2]].map(srgb_to_linear),
@@ -118,8 +159,9 @@ impl Scene {
                 metallic: m.metallic,
                 roughness: m.roughness,
                 emissive: m.emissive.map(|c| srgb_to_linear(c) * em),
+                emissive_map,
                 double_sided: m.double_sided,
-                maps: None,
+                maps,
                 procedural: None,
                 fade: None,
             });
@@ -132,6 +174,7 @@ impl Scene {
                 metallic: 0.0,
                 roughness: 0.6,
                 emissive: [0.0; 3],
+                emissive_map: None,
                 double_sided: false,
                 maps: None,
                 procedural: None,
@@ -274,8 +317,11 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     let loaded = par_map(&wanted, |((dir, pattern, mat, ao), _)| tex::PbrMaps::load(dir, pattern, mat, *ao));
     for ((_, users), maps) in wanted.iter().zip(loaded) {
         let maps = maps?.map(std::sync::Arc::new);
-        for &mi in users {
-            scene.mats[mi].maps = maps.clone();
+        // Folder maps win over images inside the glTF; without any, those stay.
+        if maps.is_some() {
+            for &mi in users {
+                scene.mats[mi].maps = maps.clone();
+            }
         }
     }
     for mat in &mut scene.mats {
@@ -296,6 +342,7 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
             if let Some(e) = o.emissive {
                 mat.emissive = scale(e, o.emissive_strength.unwrap_or(1.0));
+                mat.emissive_map = None;
             }
         }
     }
@@ -321,6 +368,11 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         })
     });
     Ok(scene)
+}
+
+/// UV at barycentric weights `b` of a triangle's three corners.
+fn mix_uv(uv: [[f32; 2]; 3], b: [f32; 3]) -> [f32; 2] {
+    [0, 1].map(|c| uv[0][c] * b[0] + uv[1][c] * b[1] + uv[2][c] * b[2])
 }
 
 /// `f` over `items` on all cores, results in order.
@@ -940,6 +992,7 @@ impl<'a> Renderer<'a> {
             let wn = [norm(x.dir(part.nrm[k])), norm(x.dir(part.nrm[k + 1])), norm(x.dir(part.nrm[k + 2]))];
             let wp = [x.point(part.pos[k]), x.point(part.pos[k + 1]), x.point(part.pos[k + 2])];
             let lp = [part.pos[k], part.pos[k + 1], part.pos[k + 2]];
+            let uvs = [part.uv[k], part.uv[k + 1], part.uv[k + 2]];
             let vcol = (!part.col.is_empty()).then(|| [part.col[k], part.col[k + 1], part.col[k + 2]]);
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
@@ -965,7 +1018,11 @@ impl<'a> Renderer<'a> {
                 };
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
-                let mut col = add(add(amb, direct), m.emissive);
+                let glow = match &m.emissive_map {
+                    Some(em) => math::mul(m.emissive, em.0.sample(mix_uv(uvs, [b[0], b[1], b[2]]), 0.0)),
+                    None => m.emissive,
+                };
+                let mut col = add(add(amb, direct), glow);
                 if let Some(fog) = &look.fog {
                     let d = sub(p, view.eye);
                     col = fog.apply(col, view.eye, norm(d), math::len(d));
@@ -1058,7 +1115,7 @@ impl<'a> Renderer<'a> {
             let lod = texels.max(1e-6).log2();
             let got = maps.sample(uv, lod);
             if let Some(b) = got.base {
-                surf.base = b;
+                surf.base = if maps.tinted { math::mul(b, surf.base) } else { b };
             }
             surf.roughness = got.roughness.unwrap_or(surf.roughness);
             surf.metallic = got.metallic.unwrap_or(surf.metallic);
@@ -1083,6 +1140,19 @@ impl<'a> Renderer<'a> {
         }
         let (a, d) = light::shade(&surf, p, n, v, &frame.lights, look.ambient);
         (a, d, dot(n, v) < GRAZING)
+    }
+
+    /// Light a spot gives off itself: the material's emissive colour, times its
+    /// emissive image where it has one.
+    fn emission(&self, view: &View, xp: &Xform, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
+        let part = &self.scene.parts[pi];
+        let m = &self.scene.mats[part.tri_mat[ti] as usize];
+        let Some(em) = &m.emissive_map else { return m.emissive };
+        let k = 3 * ti;
+        let uv = mix_uv([part.uv[k], part.uv[k + 1], part.uv[k + 2]], [1.0 - b1 - b2, b1, b2]);
+        let p = xp.point(add(add(scale(part.pos[k], 1.0 - b1 - b2), scale(part.pos[k + 1], b1)), scale(part.pos[k + 2], b2)));
+        let texels = part.uv_density[ti] * em.0.width() as f32 * math::len(sub(p, view.eye)) / view.focal;
+        math::mul(m.emissive, em.0.sample(uv, texels.max(1e-6).log2()))
     }
 
     /// Colour `t`'s rows: the sky, or each pixel's surface, reused from earlier
@@ -1156,7 +1226,7 @@ impl<'a> Renderer<'a> {
                 }
                 None => add(ambient, direct),
             };
-            let col = add(lit, self.scene.mats[mats[ti] as usize].emissive);
+            let col = add(lit, self.emission(view, &s.xf[pi], pi, ti, t.bary[i]));
             t.hdr[i] = match &look.fog {
                 Some(fog) => {
                     // Distance along the ray to the surface.
