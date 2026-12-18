@@ -186,6 +186,7 @@ dependencies = [
 name = "sculta-cine"
 version = "0.4.6"
 dependencies = [
+ "image",
  "png",
  "sculta-core",
  "serde",

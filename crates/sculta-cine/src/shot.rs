@@ -63,6 +63,9 @@ pub struct Shot {
     /// Emitters of soft puffs: smoke, exhaust, dust.
     #[serde(default)]
     pub particles: Vec<Emitter>,
+    /// Soft patches projected onto the opaque surfaces (oil stains, scorch marks).
+    #[serde(default)]
+    pub decals: Vec<Decal>,
     /// Material overrides by name (applied to every model).
     #[serde(default)]
     pub materials: BTreeMap<String, MatOverride>,
@@ -138,16 +141,25 @@ fn star_brightness() -> f32 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Light {
-    /// `sun` (parallel rays) or `point`.
+    /// `sun` (parallel rays), `point` or `spot` (a point light within a cone).
     #[serde(default = "sun", rename = "type")]
     pub kind: String,
-    /// Sun orientation as XYZ Euler degrees; it shines down its local -Z (as in Blender).
+    /// Sun or spot orientation as XYZ Euler degrees; it shines down its local -Z (as in Blender).
     #[serde(default)]
     pub rot: Option<Track>,
-    /// The direction the sun's light travels; the alternative to `rot`.
+    /// The direction the light travels; the alternative to `rot`.
     #[serde(default)]
     pub dir: Option<Track>,
-    /// Point light position (in `group` space if given).
+    /// Spot: full cone angle in degrees (Blender's Spot Size), constant or keyed.
+    #[serde(default)]
+    pub angle: Option<Scalar>,
+    /// Spot: share of the cone, 0..1, over which the edge softens (Blender's Blend).
+    #[serde(default)]
+    pub blend: Option<Scalar>,
+    /// Point or spot: metres beyond which the light falls smoothly to nothing (none by default).
+    #[serde(default)]
+    pub range: Option<Scalar>,
+    /// Point or spot light position (in `group` space if given; a spot's aim turns with the group).
     #[serde(default)]
     pub pos: Option<Track>,
     #[serde(default)]
@@ -157,9 +169,10 @@ pub struct Light {
     pub color: Track,
     /// Sun: irradiance (Blender's Strength, W/m^2). Point: power in W (Blender's Power). Constant or keyed.
     pub energy: Scalar,
-    /// Suns cast shadow-mapped shadows unless this is false.
-    #[serde(default = "yes")]
-    pub shadow: bool,
+    /// Shadow-mapped shadows. Suns and spots cast them unless this is false;
+    /// point lights only when it is true (a cube of six maps each).
+    #[serde(default)]
+    pub shadow: Option<bool>,
 }
 
 fn sun() -> String {
@@ -174,10 +187,6 @@ fn white() -> V3 {
     [1.0; 3]
 }
 
-fn yes() -> bool {
-    true
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shadows {
@@ -187,12 +196,19 @@ pub struct Shadows {
     /// Shadows cover the view out to this distance from the camera.
     #[serde(default = "shadow_distance")]
     pub distance: f32,
+    /// Shadow map resolution per spot light, and per face of a point light's cube.
+    #[serde(default = "local_shadow_size")]
+    pub local_size: usize,
 }
 
 impl Default for Shadows {
     fn default() -> Self {
-        Shadows { size: shadow_size(), distance: shadow_distance() }
+        Shadows { size: shadow_size(), distance: shadow_distance(), local_size: local_shadow_size() }
     }
+}
+
+fn local_shadow_size() -> usize {
+    1024
 }
 
 fn shadow_size() -> usize {
@@ -274,16 +290,33 @@ pub struct Procedural {
     /// (applied once at load; a rough stand-in for Blender's Displace modifier).
     #[serde(default)]
     pub displace: f32,
-    /// `noise` (two-tone fBm) or `bands`: stripes along `axis` warped by noise,
-    /// like Blender's Wave texture in Bands mode (`scale` matches its Scale).
+    /// `noise` (two-tone fBm), `bands`: stripes along `axis` warped by noise,
+    /// like Blender's Wave texture in Bands mode (`scale` matches its Scale), or
+    /// `cells`: Voronoi cells, each its own mix of `colors`, with cracks between them.
     #[serde(default = "proc_pattern")]
     pub pattern: String,
+    /// Cells: linear colour of the cracks (default: a quarter of the first colour).
+    #[serde(default)]
+    pub crack: Option<V3>,
+    /// Cells: crack width as a share of a cell.
+    #[serde(default = "crack_width")]
+    pub crack_width: f32,
+    /// Cells: how deep the cracks are in the bump (0 = flat), on the scale of the noise.
+    #[serde(default = "crack_depth")]
+    pub crack_depth: f32,
     /// Band axis: `x`, `y` or `z`.
     #[serde(default = "proc_axis")]
     pub axis: String,
     /// How far noise bends the bands (Blender's Distortion).
     #[serde(default)]
     pub distortion: f32,
+}
+
+fn crack_width() -> f32 {
+    0.05
+}
+fn crack_depth() -> f32 {
+    0.6
 }
 
 fn proc_pattern() -> String {
@@ -333,6 +366,89 @@ pub struct MatOverride {
     /// Alpha that ramps along one axis of each part's bounds (draws blended).
     #[serde(default)]
     pub fade: Option<Fade>,
+    /// Weathering laid over the colour: streaks and grime.
+    #[serde(default)]
+    pub wear: Option<Wear>,
+}
+
+/// Weathering over a material's colour, after its textures and procedural:
+/// streaks running down steep faces and grime rising from the ground, both
+/// broken up by noise. Worn areas lose their metal look.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wear {
+    /// Linear colour of the wear (rust, soot, mud).
+    pub color: V3,
+    /// How much of a steep face the streaks cover, 0..=1 (0 = none).
+    #[serde(default)]
+    pub streaks: f32,
+    /// Streaks per metre across a face.
+    #[serde(default = "wear_streak_scale")]
+    pub streak_scale: f32,
+    /// World heights `[full, none]`: grime covers all below the first and
+    /// nothing above the second, with a ragged edge between.
+    #[serde(default)]
+    pub grime: Option<[f32; 2]>,
+    /// Roughness where worn (default: the material's own).
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    /// How far the worn colour replaces the surface's, 0..=1.
+    #[serde(default = "one")]
+    pub strength: f32,
+}
+
+fn wear_streak_scale() -> f32 {
+    3.0
+}
+
+/// A patch of colour projected along `dir` onto the opaque surfaces within
+/// `depth` of `pos` that face it, with a soft, ragged elliptical edge.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decal {
+    /// Centre, world metres.
+    pub pos: V3,
+    /// Half-widths across the patch, metres.
+    pub radius: [f32; 2],
+    /// The way it projects (default straight down).
+    #[serde(default = "decal_dir")]
+    pub dir: V3,
+    /// Turn about `dir`, degrees.
+    #[serde(default)]
+    pub angle: f32,
+    /// How far in front of and behind `pos` it reaches, metres.
+    #[serde(default = "decal_depth")]
+    pub depth: f32,
+    /// Linear colour.
+    pub color: V3,
+    /// Opacity at the centre, 0..=1.
+    #[serde(default = "one")]
+    pub alpha: f32,
+    /// Share of the radius over which the edge fades, 0..=1.
+    #[serde(default = "decal_soft")]
+    pub soft: f32,
+    /// How far noise pushes the edge in and out, as a share of the radius.
+    #[serde(default = "decal_ragged")]
+    pub ragged: f32,
+    /// Roughness under the patch (default: the surface's own); oil is low.
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    /// Picks the edge shape.
+    #[serde(default)]
+    pub seed: u32,
+}
+
+fn decal_dir() -> V3 {
+    [0.0, 0.0, -1.0]
+}
+fn decal_depth() -> f32 {
+    0.5
+}
+fn decal_soft() -> f32 {
+    0.3
+}
+fn decal_ragged() -> f32 {
+    0.25
 }
 
 /// A seeded particle emitter. Puffs are born `rate` per frame over `frames`,
@@ -640,9 +756,29 @@ impl Shot {
         }
         for (name, m) in &self.materials {
             if let Some(pr) = &m.procedural {
-                if !matches!(pr.pattern.as_str(), "noise" | "bands") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
-                    return Err(format!("material {name}: procedural pattern must be noise|bands and axis x|y|z"));
+                if !matches!(pr.pattern.as_str(), "noise" | "bands" | "cells") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
+                    return Err(format!("material {name}: procedural pattern must be noise|bands|cells and axis x|y|z"));
                 }
+                if !(0.0..=0.5).contains(&pr.crack_width) || pr.crack_depth < 0.0 {
+                    return Err(format!("material {name}: crack_width must be in 0..=0.5 and crack_depth at least 0"));
+                }
+            }
+            if let Some(w) = &m.wear {
+                if !(0.0..=1.0).contains(&w.streaks) || !(0.0..=1.0).contains(&w.strength) || w.streak_scale <= 0.0 {
+                    return Err(format!("material {name}: wear streaks and strength must be in 0..=1 and streak_scale above 0"));
+                }
+                if w.grime.is_some_and(|[full, none]| full >= none) {
+                    return Err(format!("material {name}: wear grime is [full, none] heights with full below none"));
+                }
+            }
+        }
+        for (i, d) in self.decals.iter().enumerate() {
+            let unit = |v: f32| (0.0..=1.0).contains(&v);
+            if d.radius.iter().any(|&r| r <= 0.0) || d.depth <= 0.0 || crate::math::len(d.dir) < 1e-6 {
+                return Err(format!("decal {i}: radius and depth must be above 0 and dir not zero"));
+            }
+            if !unit(d.alpha) || !unit(d.soft) || !unit(d.ragged) {
+                return Err(format!("decal {i}: alpha, soft and ragged must be in 0..=1"));
             }
         }
         for (i, e) in self.particles.iter().enumerate() {
@@ -688,7 +824,15 @@ impl Shot {
                 "sun" => return Err("a sun light needs one of rot or dir".into()),
                 "point" if l.pos.is_some() => {}
                 "point" => return Err("a point light needs pos".into()),
-                k => return Err(format!("unknown light type `{k}` (sun, point)")),
+                "spot" if l.pos.is_some() && l.rot.is_some() != l.dir.is_some() => {}
+                "spot" => return Err("a spot light needs pos and one of rot or dir".into()),
+                k => return Err(format!("unknown light type `{k}` (sun, point, spot)")),
+            }
+            if l.kind != "spot" && (l.angle.is_some() || l.blend.is_some()) {
+                return Err("angle and blend are for spot lights".into());
+            }
+            if l.kind == "sun" && l.range.is_some() {
+                return Err("range is for point and spot lights".into());
             }
             if let Some(g) = &l.group {
                 if !self.groups.contains_key(g) {
@@ -705,8 +849,8 @@ impl Shot {
         if !["adaptive", "full"].contains(&self.shading.as_str()) {
             return Err("shading is adaptive or full".into());
         }
-        if !(16..=8192).contains(&self.shadows.size) {
-            return Err("shadows.size must be in 16..=8192".into());
+        if !(16..=8192).contains(&self.shadows.size) || !(16..=8192).contains(&self.shadows.local_size) {
+            return Err("shadows.size and shadows.local_size must be in 16..=8192".into());
         }
         for m in &self.models {
             if let Some(g) = &m.group {

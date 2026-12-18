@@ -372,3 +372,226 @@ fn particles_hide_behind_surfaces_and_ride_their_group() {
         assert!((x - k as f32).abs() < 1e-3, "puff {k} at {x}");
     }
 }
+
+#[test]
+fn decals_stain_the_surfaces_they_face_within_reach() {
+    let scene = corner_scene();
+    let render = |decals: &str| render_rgb(&shot(&CORNER.replacen('{', &format!(r#"{{"decals": [{decals}],"#), 1)), &scene, 1);
+    let clean = render("");
+    let darker = |rgb: &[u8]| rgb.chunks(3).zip(clean.chunks(3)).filter(|(a, b)| lit([a[0], a[1], a[2]]) + 30 < lit([b[0], b[1], b[2]])).count();
+    // Centred on the box top: it reaches the floor 2 m below only when deep enough.
+    let stain = |depth: f32, dir: &str| render(&format!(r#"{{"pos": [0, 0, 1], "radius": [3, 3], "depth": {depth}, "dir": {dir}, "color": [0, 0, 0]}}"#));
+    let top = darker(&stain(0.5, "[0, 0, -1]"));
+    let both = darker(&stain(3.0, "[0, 0, -1]"));
+    assert!(top > 50, "the box top is stained: {top}");
+    assert!(both > 3 * top, "a deeper decal reaches the floor too: {both} vs {top}");
+    assert_eq!(darker(&stain(3.0, "[0, 0, 1]")), 0, "surfaces facing away are left alone");
+    let bad: Shot = serde_json::from_str(&CORNER.replacen('{', r#"{"decals": [{"pos": [0, 0, 0], "radius": [0, 1], "color": [0, 0, 0]}],"#, 1))
+        .expect("shot parses");
+    assert!(bad.validate().is_err(), "a decal needs a size");
+}
+
+#[test]
+fn wear_streaks_walls_and_grimes_the_ground() {
+    let render = |wear: &str| {
+        let mut scene = corner_scene();
+        for m in &mut scene.mats {
+            m.wear = serde_json::from_str(wear).expect("wear parses");
+        }
+        let lit = CORNER.replacen('{', r#"{"lights": [{"type": "sun", "dir": [-1, 0.3, -0.6], "energy": 3}],"#, 1);
+        render_rgb(&shot(&lit), &scene, 1)
+    };
+    let red = |rgb: &[u8], (rows, cols): (std::ops::Range<usize>, std::ops::Range<usize>)| {
+        let mut n = 0;
+        for y in rows {
+            for x in cols.clone() {
+                let [r, _, b] = px(rgb, 160, x, y);
+                n += usize::from(i32::from(r) - i32::from(b) > 30);
+            }
+        }
+        n
+    };
+    let clean = render("null");
+    let streaks = render(r#"{"color": [0.3, 0.08, 0.02], "streaks": 0.6, "streak_scale": 4}"#);
+    let grime = render(r#"{"color": [0.3, 0.08, 0.02], "grime": [-1.2, -0.6]}"#);
+    // The box's sunlit side, its flat top and the open floor near the bottom edge.
+    let (side, top, floor) = (|| (50..75, 60..100), || (35..40, 68..92), || (100..120, 0..160));
+    assert_eq!(red(&clean, side()) + red(&clean, floor()), 0);
+    assert!(red(&streaks, side()) > 40, "streaks run down the side");
+    assert_eq!(red(&streaks, top()), 0, "flat tops stay clean");
+    assert_eq!(red(&streaks, floor()), 0, "and so does the floor");
+    assert!(red(&grime, floor()) > 500, "grime covers the low floor");
+    assert_eq!(red(&grime, top()), 0, "but not the box top, above it");
+    let bad: Shot = serde_json::from_str(&CORNER.replacen('{', r#"{"materials": {"default": {"wear": {"color": [0, 0, 0], "grime": [1, 0]}}},"#, 1))
+        .expect("shot parses");
+    assert!(bad.validate().is_err(), "grime heights must rise");
+}
+
+#[test]
+fn cells_pattern_draws_dark_cracks_between_cells() {
+    // Every material gets the pattern; the bottom rows see only floor.
+    let floor = |pattern: &str| {
+        let mut scene = corner_scene();
+        let pr = format!(
+            r#"{{"pattern": "{pattern}", "space": "world", "scale": 1, "bump": 0,
+                "colors": [[0.5, 0.5, 0.5], [0.6, 0.6, 0.6]], "crack": [0, 0, 0], "crack_width": 0.08}}"#
+        );
+        for m in &mut scene.mats {
+            m.procedural = Some(serde_json::from_str(&pr).expect("procedural parses"));
+        }
+        render_rgb(&shot(CORNER), &scene, 1)
+    };
+    // The open floor along the bottom rows, well clear of the box.
+    let dark = |rgb: &[u8]| {
+        let rows = &rgb[3 * 90 * 160..];
+        rows.chunks(3).filter(|p| lit([p[0], p[1], p[2]]) < 150).count() as f32 / (rows.len() / 3) as f32
+    };
+    let cells = dark(&floor("cells"));
+    assert!(cells > 0.03 && cells < 0.4, "cracks cover part of the floor: {cells}");
+    assert_eq!(dark(&floor("noise")), 0.0, "plain noise has no cracks");
+}
+
+/// A 4 x 4 PNG of one colour.
+fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 4, 4);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().expect("png header").write_image_data(&rgb.repeat(16)).expect("png data");
+    out
+}
+
+#[test]
+fn embedded_images_colour_and_light_the_surface() {
+    let tex = |rgb: [u8; 3]| sculta_core::mesh::Texture { name: "t".into(), mime: "image/png", data: solid_png(rgb).into(), sampler: [0; 4] };
+    let scene_with = |f: &dyn Fn(&mut sculta_core::mesh::Material)| {
+        let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+        mesh.materials = vec![sculta_core::mesh::Material { name: "m".into(), color: [1.0, 1.0, 1.0, 1.0], ..Default::default() }];
+        for face in &mut mesh.faces {
+            face.uvs = vec![[0.5, 0.5]; face.verts.len()];
+        }
+        f(&mut mesh.materials[0]);
+        let mut scene = Scene::new();
+        scene.add_mesh("cube", Some("mover".into()), &mesh);
+        scene
+    };
+    let s = shot(SHOT);
+    let at = |scene: &Scene| px(&render_rgb(&s, scene, 1), 64, 32, 24);
+    let plain = at(&scene_with(&|_| {}));
+    let green = at(&scene_with(&|m| m.base_color_tex = Some(tex([40, 220, 40]))));
+    assert!(plain[0].abs_diff(plain[1]) < 8, "plain white cube: {plain:?}");
+    assert!(green[1] > 2 * green[0] && green[1] > 2 * green[2], "base colour image: {green:?}");
+    // Tinted by the colour factor: a red factor over a green image leaves little.
+    let tinted = at(&scene_with(&|m| {
+        m.base_color_tex = Some(tex([40, 220, 40]));
+        m.color = [1.0, 0.2, 0.2, 1.0];
+    }));
+    assert!(tinted[1] < green[1] / 2, "tinted by the factor: {tinted:?} vs {green:?}");
+    // An emissive image glows through the emissive factor, with no light at all.
+    let dark = shot(&SHOT.replace(r#""energy": 3"#, r#""energy": 0"#));
+    let glow = scene_with(&|m| {
+        m.color = [0.0, 0.0, 0.0, 1.0];
+        m.emissive = [1.0, 1.0, 1.0];
+        m.emissive_tex = Some(tex([255, 60, 0]));
+    });
+    let g = px(&render_rgb(&dark, &glow, 1), 64, 32, 24);
+    assert!(g[0] > 150 && g[2] < 40, "emissive image: {g:?}");
+}
+
+const FLOOR: &str = r#"{
+  "width": 160, "height": 120, "frames": [1, 1],
+  "models": [],
+  "groups": {"floor": {"loc": [0, 0, -1.1]}, "mover": {"loc": [0, 0, -50]}},
+  "cameras": [{"start": 1, "lens": 40, "eye": [0, 0, 10], "target": [0, 0, -1], "up": [0, 1, 0]}],
+  "lights": [LIGHT]
+}"#;
+
+#[test]
+fn spot_lights_light_only_their_cone() {
+    let spot = r#"{"type": "spot", "pos": [0, 0, 5], "dir": [0, 0, -1], "angle": 40, "blend": 0.2, "energy": 3000}"#;
+    let s = shot(&FLOOR.replace("LIGHT", spot));
+    let rgb = render_rgb(&s, &corner_scene(), 1);
+    // The pool is about 2.2 m across its radius; the image is about 10 m wide.
+    assert!(lit(px(&rgb, 160, 80, 60)) > 150, "under the spot: {:?}", px(&rgb, 160, 80, 60));
+    assert_eq!(lit(px(&rgb, 160, 140, 60)), 0, "outside the cone");
+    // Turned away, it lights nothing on the floor.
+    let away = shot(&FLOOR.replace("LIGHT", &spot.replace(r#""dir": [0, 0, -1]"#, r#""dir": [0, 0, 1]"#)));
+    assert_eq!(lit(px(&render_rgb(&away, &corner_scene(), 1), 160, 80, 60)), 0);
+    // A wider cone reaches further.
+    let wide = shot(&FLOOR.replace("LIGHT", &spot.replace(r#""angle": 40"#, r#""angle": 120"#)));
+    assert!(lit(px(&render_rgb(&wide, &corner_scene(), 1), 160, 140, 60)) > 0);
+}
+
+#[test]
+fn range_cuts_a_lamp_off_smoothly() {
+    let lamp = r#"{"type": "point", "pos": [0, 0, 0], "energy": 400}"#;
+    let free = render_rgb(&shot(&FLOOR.replace("LIGHT", lamp)), &corner_scene(), 1);
+    let ranged = render_rgb(&shot(&FLOOR.replace("LIGHT", &lamp.replace("}", r#", "range": 2.5}"#))), &corner_scene(), 1);
+    // 1 m below the lamp it is almost untouched; 3.5 m out it is dark only with a range.
+    let (near_free, near_ranged) = (lit(px(&free, 160, 80, 60)), lit(px(&ranged, 160, 80, 60)));
+    assert!(near_ranged > 0 && near_ranged * 10 > near_free * 8, "{near_ranged} vs {near_free}");
+    assert!(lit(px(&free, 160, 136, 60)) > 0);
+    assert_eq!(lit(px(&ranged, 160, 136, 60)), 0);
+}
+
+#[test]
+fn light_settings_are_checked() {
+    let bad = |l: &str| serde_json::from_str::<Shot>(&FLOOR.replace("LIGHT", l)).unwrap().validate().unwrap_err();
+    assert!(bad(r#"{"type": "spot", "pos": [0, 0, 5], "energy": 1}"#).contains("spot"));
+    assert!(bad(r#"{"type": "point", "pos": [0, 0, 5], "angle": 30, "energy": 1}"#).contains("angle"));
+    assert!(bad(r#"{"type": "sun", "dir": [0, 0, -1], "range": 3, "energy": 1}"#).contains("range"));
+}
+
+#[test]
+fn spots_cast_shadows_and_lamps_do_when_asked() {
+    // The cube stands on the floor; the light comes from -x, so its shadow falls at +x.
+    let floor = FLOOR.replace(r#""mover": {"loc": [0, 0, -50]}"#, r#""mover": {}"#);
+    let behind = |l: &str| lit(px(&render_rgb(&shot(&floor.replace("LIGHT", l)), &corner_scene(), 1), 160, 112, 60));
+    let spot = r#"{"type": "spot", "pos": [-4, 0, 3], "dir": [1, 0, -0.6], "angle": 90, "energy": 3000}"#;
+    let open = behind(&spot.replace("}", r#", "shadow": false}"#));
+    assert!(open > 60, "unshadowed spot lights the floor behind the cube: {open}");
+    assert!(behind(spot) * 4 < open, "the spot's shadow darkens it: {} vs {open}", behind(spot));
+    let lamp = r#"{"type": "point", "pos": [-4, 0, 3], "energy": 3000}"#;
+    let free = behind(lamp);
+    assert!(free > 60, "point lights stay unshadowed by default: {free}");
+    assert!(behind(&lamp.replace("}", r#", "shadow": true}"#)) * 4 < free);
+}
+
+#[test]
+fn spot_beams_glow_in_fog_and_shadows_cut_them() {
+    // Seen from the side: a spot shines down past the camera's line of sight, onto nothing.
+    let side = r#"{
+      "width": 96, "height": 64, "frames": [1, 1], "samples": 4,
+      "models": [],
+      "groups": {"floor": {"loc": [0, 0, -200]}, "mover": {"loc": [0, 0, MOVER]}},
+      "cameras": [{"start": 1, "lens": 30, "eye": [0, -15, -2], "target": [0, 0, -2]}],
+      "fog": {"color": [0, 0, 0], "density": 0.0001, "glow": GLOW},
+      "lights": [{"type": "spot", "pos": [0, 0, 6], "dir": [0, 0, -1], "angle": 30, "energy": 20000}]
+    }"#;
+    let render = |glow: &str, mover: &str| render_rgb(&shot(&side.replace("GLOW", glow).replace("MOVER", mover)), &corner_scene(), 1);
+    // The beam's axis crosses the middle of the image, well below the cube when it is far away.
+    let lit_air = lit(px(&render("0.01", "-100"), 96, 48, 40));
+    assert_eq!(lit(px(&render("0", "-100"), 96, 48, 40)), 0, "no glow, no beam");
+    assert!(lit_air > 30, "the beam glows in the air: {lit_air}");
+    // With the cube in the beam above that spot, the air below it is in shadow.
+    let shaded = lit(px(&render("0.01", "2"), 96, 48, 40));
+    assert!(shaded * 2 < lit_air, "the cube's shadow cuts the beam: {shaded} vs {lit_air}");
+}
+
+#[test]
+fn vertex_colours_tint_the_base_colour() {
+    let s = shot(SHOT);
+    let plain = cube_scene();
+    let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+    for f in &mut mesh.faces {
+        f.colors = vec![[1.0, 0.1, 0.1, 1.0]; f.verts.len()];
+    }
+    let mut painted = Scene::new();
+    painted.add_mesh("cube", Some("mover".into()), &mesh);
+    let at = |rgb: &[u8]| px(rgb, 64, 32, 24);
+    let (a, b) = (at(&render_rgb(&s, &plain, 1)), at(&render_rgb(&s, &painted, 1)));
+    assert!(a[0].abs_diff(a[1]) < 8, "unpainted cube is grey: {a:?}");
+    assert!(b[0] > 40 && 2 * b[0] as u32 > 3 * b[1] as u32 && b[1] < a[1], "painted cube is red: {b:?} vs {a:?}");
+    let key = |sc: &Scene| sculta_cine::Renderer::bare(&s, sc).frame_key(1);
+    assert_ne!(key(&plain), key(&painted), "paint changes the frame key");
+}
