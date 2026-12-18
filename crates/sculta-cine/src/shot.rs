@@ -330,6 +330,39 @@ pub struct MatOverride {
     /// Alpha that ramps along one axis of each part's bounds (draws blended).
     #[serde(default)]
     pub fade: Option<Fade>,
+    /// Weathering laid over the colour: streaks and grime.
+    #[serde(default)]
+    pub wear: Option<Wear>,
+}
+
+/// Weathering over a material's colour, after its textures and procedural:
+/// streaks running down steep faces and grime rising from the ground, both
+/// broken up by noise. Worn areas lose their metal look.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wear {
+    /// Linear colour of the wear (rust, soot, mud).
+    pub color: V3,
+    /// How much of a steep face the streaks cover, 0..=1 (0 = none).
+    #[serde(default)]
+    pub streaks: f32,
+    /// Streaks per metre across a face.
+    #[serde(default = "wear_streak_scale")]
+    pub streak_scale: f32,
+    /// World heights `[full, none]`: grime covers all below the first and
+    /// nothing above the second, with a ragged edge between.
+    #[serde(default)]
+    pub grime: Option<[f32; 2]>,
+    /// Roughness where worn (default: the material's own).
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    /// How far the worn colour replaces the surface's, 0..=1.
+    #[serde(default = "one")]
+    pub strength: f32,
+}
+
+fn wear_streak_scale() -> f32 {
+    3.0
 }
 
 /// `alpha` goes from `from[1]` at `from[0]` to `to[1]` at `to[0]`, where positions
@@ -578,6 +611,14 @@ impl Shot {
             if let Some(pr) = &m.procedural {
                 if !matches!(pr.pattern.as_str(), "noise" | "bands") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
                     return Err(format!("material {name}: procedural pattern must be noise|bands and axis x|y|z"));
+                }
+            }
+            if let Some(w) = &m.wear {
+                if !(0.0..=1.0).contains(&w.streaks) || !(0.0..=1.0).contains(&w.strength) || w.streak_scale <= 0.0 {
+                    return Err(format!("material {name}: wear streaks and strength must be in 0..=1 and streak_scale above 0"));
+                }
+                if w.grime.is_some_and(|[full, none]| full >= none) {
+                    return Err(format!("material {name}: wear grime is [full, none] heights with full below none"));
                 }
             }
         }

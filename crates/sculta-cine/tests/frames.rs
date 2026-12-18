@@ -317,3 +317,39 @@ fn frame_keys_follow_what_the_frame_shows() {
     brighter.lights[0].energy = sculta_cine::shot::Scalar::Const(5.0);
     assert_ne!(key(&base, 1), key(&brighter, 1), "a light change does");
 }
+
+#[test]
+fn wear_streaks_walls_and_grimes_the_ground() {
+    let render = |wear: &str| {
+        let mut scene = corner_scene();
+        for m in &mut scene.mats {
+            m.wear = serde_json::from_str(wear).expect("wear parses");
+        }
+        let lit = CORNER.replacen('{', r#"{"lights": [{"type": "sun", "dir": [-1, 0.3, -0.6], "energy": 3}],"#, 1);
+        render_rgb(&shot(&lit), &scene, 1)
+    };
+    let red = |rgb: &[u8], (rows, cols): (std::ops::Range<usize>, std::ops::Range<usize>)| {
+        let mut n = 0;
+        for y in rows {
+            for x in cols.clone() {
+                let [r, _, b] = px(rgb, 160, x, y);
+                n += usize::from(i32::from(r) - i32::from(b) > 30);
+            }
+        }
+        n
+    };
+    let clean = render("null");
+    let streaks = render(r#"{"color": [0.3, 0.08, 0.02], "streaks": 0.6, "streak_scale": 4}"#);
+    let grime = render(r#"{"color": [0.3, 0.08, 0.02], "grime": [-1.2, -0.6]}"#);
+    // The box's sunlit side, its flat top and the open floor near the bottom edge.
+    let (side, top, floor) = (|| (50..75, 60..100), || (35..40, 68..92), || (100..120, 0..160));
+    assert_eq!(red(&clean, side()) + red(&clean, floor()), 0);
+    assert!(red(&streaks, side()) > 40, "streaks run down the side");
+    assert_eq!(red(&streaks, top()), 0, "flat tops stay clean");
+    assert_eq!(red(&streaks, floor()), 0, "and so does the floor");
+    assert!(red(&grime, floor()) > 500, "grime covers the low floor");
+    assert_eq!(red(&grime, top()), 0, "but not the box top, above it");
+    let bad: Shot = serde_json::from_str(&CORNER.replacen('{', r#"{"materials": {"default": {"wear": {"color": [0, 0, 0], "grime": [1, 0]}}},"#, 1))
+        .expect("shot parses");
+    assert!(bad.validate().is_err(), "grime heights must rise");
+}
