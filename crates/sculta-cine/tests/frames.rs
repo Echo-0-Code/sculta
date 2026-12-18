@@ -36,6 +36,49 @@ fn keyed_group_moves_part_out_of_view() {
 }
 
 #[test]
+fn camera_shake_wobbles_smoothly_about_the_keyed_camera() {
+    let cam = |shake: &str| {
+        shot(&format!(
+            r#"{{"width": 64, "height": 48, "fps": 24, "frames": [1, 200], "models": [],
+              "cameras": [{{"start": 1, "lens": 35, "eye": [9, 0, 1], "target": [0, 0, 1]{shake}}}]}}"#
+        ))
+    };
+    let still = cam("");
+    let shaky = cam(r#", "shake": {"angle": [[1, 1], [100, 1], [101, 0]], "offset": 0.05, "speed": 3, "seed": 4}"#);
+    let base = sculta_cine::view_at_time(&still, 1, 1.0, [0.0; 2]);
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut turns = Vec::new();
+    for k in 0..400 {
+        let f = 1.0 + k as f32 * 0.25;
+        let v = sculta_cine::view_at_time(&shaky, 1, f, [0.0; 2]);
+        // Still a right-handed orthonormal frame.
+        assert!((dot(v.fwd, v.fwd) - 1.0).abs() < 1e-4 && dot(v.fwd, v.up).abs() < 1e-4 && dot(v.right, v.up).abs() < 1e-4);
+        let turn = dot(v.fwd, base.fwd).clamp(-1.0, 1.0).acos().to_degrees();
+        // Smooth: steps a tenth of a frame apart turn by small, nearly equal amounts.
+        let step = |a: f32, b: f32| {
+            let (p, q) = (sculta_cine::view_at_time(&shaky, 1, a, [0.0; 2]), sculta_cine::view_at_time(&shaky, 1, b, [0.0; 2]));
+            let (a, b) = (p.fwd, q.fwd);
+            let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            dot(c, c).sqrt().atan2(dot(a, b)).to_degrees()
+        };
+        let (d1, d2) = (step(f, f + 0.1), step(f + 0.1, f + 0.2));
+        assert!(d1 < 0.3 && (d1 - d2).abs() < 0.01, "jumps at {f}: {d1} then {d2}");
+        if f <= 100.0 {
+            turns.push(turn);
+        } else if f >= 101.0 {
+            assert!(turn < 1e-3, "angle keyed to 0 stops the turning at {f}: {turn}");
+        }
+    }
+    let rms = (turns.iter().map(|t| t * t).sum::<f32>() / turns.len() as f32).sqrt();
+    let most = turns.iter().copied().fold(0.0f32, f32::max);
+    assert!(rms > 0.2 && rms < 1.5 && most < 3.0, "rms {rms}, most {most} degrees for angle 1");
+    // The same seed gives the same wobble; frames without shake are untouched.
+    let a = sculta_cine::view_at_time(&shaky, 1, 30.0, [0.0; 2]);
+    assert_eq!(a.fwd, sculta_cine::view_at_time(&shaky, 1, 30.0, [0.0; 2]).fwd);
+    assert_eq!(base.fwd, sculta_cine::view_at_time(&still, 1, 30.0, [0.0; 2]).fwd);
+}
+
+#[test]
 fn camera_cuts_switch_at_their_start_frame() {
     let s = shot(&SHOT.replace(
         r#"[{"start": 1,"#,
@@ -66,6 +109,32 @@ fn mip_chain_samples_texels_and_averages() {
     assert!(right[2] > 0.99 && right[0] < 0.01, "{right:?}");
     let avg = m.sample([0.25, 0.5], 1.0);
     assert!((avg[0] - 0.5).abs() < 1e-3 && (avg[2] - 0.5).abs() < 1e-3, "{avg:?}");
+}
+
+#[test]
+fn lens_effects_and_grain() {
+    let scene = corner_scene();
+    let with = |post: &str| shot(&CORNER.replace(r#""frames": [1, 1]"#, &format!(r#""frames": [1, 2], "post": {{{post}}}"#)));
+    let plain = render_rgb(&with(""), &scene, 1);
+    let at = |img: &[u8], x: usize, y: usize| -> i32 { (0..3).map(|k| img[3 * (y * 160 + x) + k] as i32).sum() };
+    // Vignette: the corners darken, the middle does not.
+    let vig = render_rgb(&with(r#""vignette": 0.6"#), &scene, 1);
+    assert!((at(&vig, 80, 60) - at(&plain, 80, 60)).abs() <= 3);
+    let corners = |img: &[u8]| -> i32 { [(2, 2), (157, 2), (2, 117), (157, 117)].iter().map(|&(x, y)| at(img, x, y)).sum() };
+    assert!(corners(&plain) > 100 && corners(&vig) < corners(&plain) * 3 / 4, "{} vs {}", corners(&vig), corners(&plain));
+    // Chromatic aberration moves red and blue only.
+    let ca = render_rgb(&with(r#""chromatic": 3"#), &scene, 1);
+    assert_ne!(ca, plain);
+    assert!(ca.chunks_exact(3).zip(plain.chunks_exact(3)).all(|(a, b)| a[1] == b[1]), "green stays put");
+    // Grain: new every frame, the same for the same frame, and about zero on average.
+    let grainy = with(r#""grain": 0.05, "grain_size": 1.5"#);
+    let (g1, g2) = (render_rgb(&grainy, &scene, 1), render_rgb(&grainy, &scene, 2));
+    assert_eq!(render_rgb(&with(""), &scene, 2), plain, "the scene itself does not change");
+    assert_ne!(g1, g2);
+    assert_eq!(g1, render_rgb(&grainy, &scene, 1));
+    assert!((mean(&g1) - mean(&plain)).abs() < 1.0, "{} vs {}", mean(&g1), mean(&plain));
+    // All three off is the default.
+    assert_eq!(render_rgb(&with(r#""vignette": 0, "chromatic": 0, "grain": 0"#), &scene, 1), plain);
 }
 
 #[test]
@@ -299,6 +368,40 @@ fn a_frame_split_into_bands_matches_one_thread() {
 }
 
 #[test]
+fn bands_skip_clusters_and_still_match_one_thread() {
+    // Parts of thousands of triangles, so bands draw them cluster by cluster:
+    // a moving sphere and a torus that cross band edges, plus a half-transparent
+    // one whose clusters are never skipped.
+    let mut scene = corner_scene();
+    scene.add_mesh("ball", Some("mover".into()), &sculta_core::primitives::make_sphere(1.6, 64, 32, 0));
+    scene.add_mesh("ring", None, &sculta_core::primitives::make_torus(4.0, 0.5, 96, 24, 0));
+    scene.add_mesh("glass", None, &sculta_core::primitives::make_icosphere(0.8, 4, 0));
+    scene.mats.last_mut().expect("glass material").alpha = 0.5;
+    let s = busy("full");
+    let one = render_rgb(&s, &scene, 1);
+    for threads in [3, 7] {
+        assert_eq!(sculta_cine::render_rgb_on(&s, &scene, 1, threads), one, "{threads} threads");
+    }
+}
+
+#[test]
+fn post_split_into_bands_matches_one_thread() {
+    let scene = corner_scene();
+    // Big enough that bloom, focus blur and tone mapping (with lens effects and grain) are split between threads.
+    let s = shot(
+        &CORNER
+            .replace(r#""width": 160, "height": 120"#, r#""width": 480, "height": 360, "samples": 2"#)
+            .replace(r#""target": [0, 0, -0.5]"#, r#""target": [0, 0, -0.5], "focus": 6, "aperture": 0.4"#)
+            .replacen('{', r#"{"post": {"view": "agx", "bloom": {"strength": 0.8, "threshold": 0.3},
+                "vignette": 0.3, "chromatic": 1.5, "grain": 0.06, "flare": {"strength": 0.5, "threshold": 1.0}},"#, 1),
+    );
+    let one = render_rgb(&s, &scene, 1);
+    for threads in [3, 8] {
+        assert_eq!(sculta_cine::render_rgb_on(&s, &scene, 1, threads), one, "{threads} threads");
+    }
+}
+
+#[test]
 fn bands_match_one_thread_close_to_the_lens() {
     // Close up, screen positions are large and steep, so a band that rounds in
     // its own rows instead of the frame's lands pixels and samples elsewhere.
@@ -421,6 +524,33 @@ fn clips_keep_vertex_colours_and_embedded_images() {
     let yellow = count(&rest, &|r, g, b| r > 120 && g > 100 && b < r / 3);
     assert!(green > 12 && blue > 12 && yellow > 12, "green {green}, blue {blue}, yellow {yellow}");
     assert_ne!(rest, render_rgb(&s, &scene, 25));
+}
+
+#[test]
+fn clips_bend_within_the_shutter() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let json = |shutter: f32| {
+        format!(
+            r#"{{
+          "width": 192, "height": 144, "fps": 24, "frames": [1, 49], "samples": 8, "shutter": {shutter},
+          "models": [{{"glb": "bend.glb", "clip": {{"name": "bend", "speed": 3}}}}],
+          "cameras": [{{"start": 1, "lens": 35, "eye": [9, 0, 1.4], "target": [0, 0, 1.2]}}],
+          "world": {{"color": [0.25, 0.27, 0.32], "ambient": [0.3, 0.3, 0.3]}}
+        }}"#
+        )
+    };
+    let (still, blurred) = (shot(&json(0.0)), shot(&json(1.0)));
+    let scene = sculta_cine::load_scene(&still, &data).expect("the rigged model loads");
+    // Nothing but the clip moves, so only bending can make the shutter count.
+    let (a, b) = (render_rgb(&still, &scene, 5), render_rgb(&blurred, &scene, 5));
+    assert_ne!(a, b, "the swinging arm smears over the shutter");
+    // The smear is the arm seen part of the time: it touches more pixels, fainter.
+    let sky = |p: &[u8]| (p[0] as i32 - a[0] as i32).abs() + (p[1] as i32 - a[1] as i32).abs() + (p[2] as i32 - a[2] as i32).abs();
+    let touched = |img: &[u8]| img.chunks_exact(3).filter(|p| sky(p) > 6).count();
+    assert!(touched(&b) > touched(&a) * 9 / 8, "pixels touched: {} still, {} blurred", touched(&a), touched(&b));
+    // The base does not bend: rows below the elbow are the same.
+    let row = 3 * 192;
+    assert_eq!(a[100 * row..], b[100 * row..], "the unanimated base stays sharp");
 }
 
 #[test]
