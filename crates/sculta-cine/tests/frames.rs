@@ -364,3 +364,101 @@ fn embedded_images_colour_and_light_the_surface() {
     let g = px(&render_rgb(&dark, &glow, 1), 64, 32, 24);
     assert!(g[0] > 150 && g[2] < 40, "emissive image: {g:?}");
 }
+
+const FLOOR: &str = r#"{
+  "width": 160, "height": 120, "frames": [1, 1],
+  "models": [],
+  "groups": {"floor": {"loc": [0, 0, -1.1]}, "mover": {"loc": [0, 0, -50]}},
+  "cameras": [{"start": 1, "lens": 40, "eye": [0, 0, 10], "target": [0, 0, -1], "up": [0, 1, 0]}],
+  "lights": [LIGHT]
+}"#;
+
+#[test]
+fn spot_lights_light_only_their_cone() {
+    let spot = r#"{"type": "spot", "pos": [0, 0, 5], "dir": [0, 0, -1], "angle": 40, "blend": 0.2, "energy": 3000}"#;
+    let s = shot(&FLOOR.replace("LIGHT", spot));
+    let rgb = render_rgb(&s, &corner_scene(), 1);
+    // The pool is about 2.2 m across its radius; the image is about 10 m wide.
+    assert!(lit(px(&rgb, 160, 80, 60)) > 150, "under the spot: {:?}", px(&rgb, 160, 80, 60));
+    assert_eq!(lit(px(&rgb, 160, 140, 60)), 0, "outside the cone");
+    // Turned away, it lights nothing on the floor.
+    let away = shot(&FLOOR.replace("LIGHT", &spot.replace(r#""dir": [0, 0, -1]"#, r#""dir": [0, 0, 1]"#)));
+    assert_eq!(lit(px(&render_rgb(&away, &corner_scene(), 1), 160, 80, 60)), 0);
+    // A wider cone reaches further.
+    let wide = shot(&FLOOR.replace("LIGHT", &spot.replace(r#""angle": 40"#, r#""angle": 120"#)));
+    assert!(lit(px(&render_rgb(&wide, &corner_scene(), 1), 160, 140, 60)) > 0);
+}
+
+#[test]
+fn range_cuts_a_lamp_off_smoothly() {
+    let lamp = r#"{"type": "point", "pos": [0, 0, 0], "energy": 400}"#;
+    let free = render_rgb(&shot(&FLOOR.replace("LIGHT", lamp)), &corner_scene(), 1);
+    let ranged = render_rgb(&shot(&FLOOR.replace("LIGHT", &lamp.replace("}", r#", "range": 2.5}"#))), &corner_scene(), 1);
+    // 1 m below the lamp it is almost untouched; 3.5 m out it is dark only with a range.
+    let (near_free, near_ranged) = (lit(px(&free, 160, 80, 60)), lit(px(&ranged, 160, 80, 60)));
+    assert!(near_ranged > 0 && near_ranged * 10 > near_free * 8, "{near_ranged} vs {near_free}");
+    assert!(lit(px(&free, 160, 136, 60)) > 0);
+    assert_eq!(lit(px(&ranged, 160, 136, 60)), 0);
+}
+
+#[test]
+fn light_settings_are_checked() {
+    let bad = |l: &str| serde_json::from_str::<Shot>(&FLOOR.replace("LIGHT", l)).unwrap().validate().unwrap_err();
+    assert!(bad(r#"{"type": "spot", "pos": [0, 0, 5], "energy": 1}"#).contains("spot"));
+    assert!(bad(r#"{"type": "point", "pos": [0, 0, 5], "angle": 30, "energy": 1}"#).contains("angle"));
+    assert!(bad(r#"{"type": "sun", "dir": [0, 0, -1], "range": 3, "energy": 1}"#).contains("range"));
+}
+
+#[test]
+fn spots_cast_shadows_and_lamps_do_when_asked() {
+    // The cube stands on the floor; the light comes from -x, so its shadow falls at +x.
+    let floor = FLOOR.replace(r#""mover": {"loc": [0, 0, -50]}"#, r#""mover": {}"#);
+    let behind = |l: &str| lit(px(&render_rgb(&shot(&floor.replace("LIGHT", l)), &corner_scene(), 1), 160, 112, 60));
+    let spot = r#"{"type": "spot", "pos": [-4, 0, 3], "dir": [1, 0, -0.6], "angle": 90, "energy": 3000}"#;
+    let open = behind(&spot.replace("}", r#", "shadow": false}"#));
+    assert!(open > 60, "unshadowed spot lights the floor behind the cube: {open}");
+    assert!(behind(spot) * 4 < open, "the spot's shadow darkens it: {} vs {open}", behind(spot));
+    let lamp = r#"{"type": "point", "pos": [-4, 0, 3], "energy": 3000}"#;
+    let free = behind(lamp);
+    assert!(free > 60, "point lights stay unshadowed by default: {free}");
+    assert!(behind(&lamp.replace("}", r#", "shadow": true}"#)) * 4 < free);
+}
+
+#[test]
+fn spot_beams_glow_in_fog_and_shadows_cut_them() {
+    // Seen from the side: a spot shines down past the camera's line of sight, onto nothing.
+    let side = r#"{
+      "width": 96, "height": 64, "frames": [1, 1], "samples": 4,
+      "models": [],
+      "groups": {"floor": {"loc": [0, 0, -200]}, "mover": {"loc": [0, 0, MOVER]}},
+      "cameras": [{"start": 1, "lens": 30, "eye": [0, -15, -2], "target": [0, 0, -2]}],
+      "fog": {"color": [0, 0, 0], "density": 0.0001, "glow": GLOW},
+      "lights": [{"type": "spot", "pos": [0, 0, 6], "dir": [0, 0, -1], "angle": 30, "energy": 20000}]
+    }"#;
+    let render = |glow: &str, mover: &str| render_rgb(&shot(&side.replace("GLOW", glow).replace("MOVER", mover)), &corner_scene(), 1);
+    // The beam's axis crosses the middle of the image, well below the cube when it is far away.
+    let lit_air = lit(px(&render("0.01", "-100"), 96, 48, 40));
+    assert_eq!(lit(px(&render("0", "-100"), 96, 48, 40)), 0, "no glow, no beam");
+    assert!(lit_air > 30, "the beam glows in the air: {lit_air}");
+    // With the cube in the beam above that spot, the air below it is in shadow.
+    let shaded = lit(px(&render("0.01", "2"), 96, 48, 40));
+    assert!(shaded * 2 < lit_air, "the cube's shadow cuts the beam: {shaded} vs {lit_air}");
+}
+
+#[test]
+fn vertex_colours_tint_the_base_colour() {
+    let s = shot(SHOT);
+    let plain = cube_scene();
+    let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+    for f in &mut mesh.faces {
+        f.colors = vec![[1.0, 0.1, 0.1, 1.0]; f.verts.len()];
+    }
+    let mut painted = Scene::new();
+    painted.add_mesh("cube", Some("mover".into()), &mesh);
+    let at = |rgb: &[u8]| px(rgb, 64, 32, 24);
+    let (a, b) = (at(&render_rgb(&s, &plain, 1)), at(&render_rgb(&s, &painted, 1)));
+    assert!(a[0].abs_diff(a[1]) < 8, "unpainted cube is grey: {a:?}");
+    assert!(b[0] > 40 && 2 * b[0] as u32 > 3 * b[1] as u32 && b[1] < a[1], "painted cube is red: {b:?} vs {a:?}");
+    let key = |sc: &Scene| sculta_cine::Renderer::bare(&s, sc).frame_key(1);
+    assert_ne!(key(&plain), key(&painted), "paint changes the frame key");
+}

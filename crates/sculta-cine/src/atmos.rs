@@ -1,7 +1,7 @@
 //! Screen-space and air effects: ambient occlusion from the depth buffer,
 //! analytic height fog with glow around point lights, and depth of field.
 
-use crate::light::FrameLight;
+use crate::light::{range_window, Cone, FrameLight};
 use crate::math::{add, cross, dot, lerp, norm, scale, sub, V3};
 use crate::shot::Ao;
 use crate::{srgb_to_linear, View};
@@ -30,6 +30,9 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
     out.resize(w * h, 1.0);
     let n_samples = ao.samples.clamp(1, 64);
     let inv_f = 1.0 / view.focal;
+    // View-space x and y per unit depth of each column and row.
+    let col: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5 - view.cx) * inv_f).collect();
+    let row: Vec<f32> = (0..h).map(|y| (view.cy - y as f32 - 0.5) * inv_f).collect();
     // View-space position (x right, y up, z forward) of a covered pixel.
     let pos = |x: usize, y: usize| -> Option<V3> {
         let iz = inv_z[y * w + x];
@@ -37,8 +40,19 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
             return None;
         }
         let z = 1.0 / iz;
-        Some([(x as f32 + 0.5 - view.cx) * z * inv_f, (view.cy - y as f32 - 0.5) * z * inv_f, z])
+        Some([col[x] * z, row[y] * z, z])
     };
+    // The spiral before each pixel turns it: direction and distance (0..1) of sample k.
+    let spiral: Vec<(f32, f32)> = (0..n_samples)
+        .map(|k| {
+            let (s, c) = (k as f32 * GOLDEN).sin_cos();
+            let r = ((k as f32 + 0.5) / n_samples as f32).sqrt();
+            (c * r, s * r)
+        })
+        .collect();
+    let inv_r2 = 1.0 / (ao.radius * ao.radius);
+    let gain = ao.strength * 2.5 / n_samples as f32;
+    let (wf, hf) = (w as f32, h as f32);
     let max_px = reach_px(rows.frame_h);
     for y in rows.shade {
         for x in 0..w {
@@ -63,26 +77,83 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
             }
             // Interleaved gradient noise.
             let turn = std::f32::consts::TAU * (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * (y + rows.top) as f32 + seed).fract()).fract();
+            let (ts, tc) = turn.sin_cos();
+            let (ts, tc) = (ts * reach, tc * reach);
+            let (ox, oy) = (x as f32 + 0.5, y as f32 + 0.5);
             let mut occ = 0.0;
-            for k in 0..n_samples {
-                let t = (k as f32 + 0.5) / n_samples as f32;
-                let (s, c) = (turn + k as f32 * GOLDEN).sin_cos();
-                let sx = x as f32 + 0.5 + c * t.sqrt() * reach;
-                let sy = y as f32 + 0.5 + s * t.sqrt() * reach;
-                if sx < 0.0 || sy < 0.0 || sx >= w as f32 || sy >= h as f32 {
+            for &(c, s) in &spiral {
+                // The spiral's direction turned by `turn` and stretched to `reach`.
+                let sx = ox + c * tc - s * ts;
+                let sy = oy + s * tc + c * ts;
+                if sx < 0.0 || sy < 0.0 || sx >= wf || sy >= hf {
                     continue;
                 }
-                let Some(q) = pos(sx as usize, sy as usize) else { continue };
-                let v = sub(q, p);
+                let (qx, qy) = (sx as usize, sy as usize);
+                let iz = inv_z[qy * w + qx];
+                if iz <= 0.0 {
+                    continue;
+                }
+                let z = 1.0 / iz;
+                let v = [col[qx] * z - p[0], row[qy] * z - p[1], z - p[2]];
                 let d2 = dot(v, v);
                 if d2 < 1e-10 {
                     continue;
                 }
                 let above = (dot(n, v) / d2.sqrt() - 0.08).max(0.0);
-                occ += above * (1.0 - d2 / (ao.radius * ao.radius)).max(0.0);
+                occ += above * (1.0 - d2 * inv_r2).max(0.0);
             }
-            out[y * w + x] = (1.0 - ao.strength * 2.5 * occ / n_samples as f32).clamp(0.0, 1.0);
+            out[y * w + x] = (1.0 - gain * occ).clamp(0.0, 1.0);
         }
+    }
+}
+
+/// Samples along the stretch of a ray inside a spot's cone.
+const BEAM_STEPS: usize = 16;
+
+/// Where the ray `eye + t dir`, `0 <= t <= len`, runs inside the cone from `apex`.
+fn cone_span(eye: V3, dir: V3, len: f32, apex: V3, cone: &Cone) -> Option<(f32, f32)> {
+    let co = sub(eye, apex);
+    let (rd, cd) = (dot(dir, cone.axis), dot(co, cone.axis));
+    let c2 = cone.cos_edge * cone.cos_edge;
+    // Inside the double cone where a t^2 + b t + c >= 0; the front half where cd + t rd >= 0.
+    let a = rd * rd - c2;
+    let b = 2.0 * (rd * cd - dot(dir, co) * c2);
+    let c = cd * cd - dot(co, co) * c2;
+    let front = |lo: f32, hi: f32| -> Option<(f32, f32)> {
+        // Clip to the front half and to the ray's own length.
+        let (mut lo, mut hi) = (lo.max(0.0), hi.min(len));
+        if rd.abs() > 1e-9 {
+            let t = -cd / rd;
+            if rd > 0.0 { lo = lo.max(t) } else { hi = hi.min(t) }
+        } else if cd < 0.0 {
+            return None;
+        }
+        (lo < hi).then_some((lo, hi))
+    };
+    if cone.cos_edge <= 0.0 {
+        // A cone of 180 degrees or more is not convex: march the whole ray and let the mask decide.
+        return (len > 0.0).then_some((0.0, len));
+    }
+    if a.abs() < 1e-9 {
+        // Parallel to the cone's side: one root.
+        if b.abs() < 1e-12 {
+            return if c >= 0.0 { front(0.0, len) } else { None };
+        }
+        let t = -c / b;
+        return if b > 0.0 { front(t, len) } else { front(0.0, t) };
+    }
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return if a > 0.0 { front(0.0, len) } else { None };
+    }
+    let q = disc.sqrt();
+    let (r1, r2) = ((-b - q) / (2.0 * a), (-b + q) / (2.0 * a));
+    let (r1, r2) = (r1.min(r2), r1.max(r2));
+    if a < 0.0 {
+        front(r1, r2)
+    } else {
+        // Two pieces; only the one on the front half survives.
+        front(f32::NEG_INFINITY, r1).or_else(|| front(r2, f32::INFINITY))
     }
 }
 
@@ -145,6 +216,10 @@ impl FrameFog {
             return out;
         }
         for l in lights.iter().filter(|l| l.point) {
+            if let Some(cone) = &l.cone {
+                out = add(out, self.beam(eye, dir, len, l, cone));
+                continue;
+            }
             let d = sub(l.vec, eye);
             let along = dot(d, dir);
             let off = (dot(d, d) - along * along).max(0.04).sqrt();
@@ -152,6 +227,44 @@ impl FrameFog {
             out = add(out, scale(l.rgb, self.glow * integral.max(0.0)));
         }
         out
+    }
+
+    /// A spot's visible beam: the same 1/r^2 scattering as [`halo`](Self::halo), but only
+    /// inside the cone and where the spot's shadow map lets the light through.
+    /// Marched in [`BEAM_STEPS`] jittered steps; sub-frames average the jitter away.
+    fn beam(&self, eye: V3, dir: V3, len: f32, l: &FrameLight, cone: &Cone) -> V3 {
+        let Some((t0, t1)) = cone_span(eye, dir, len, l.vec, cone) else { return [0.0; 3] };
+        let t1 = if l.range > 0.0 {
+            // Past `range` from the lamp nothing is lit; the nearest point bounds the far end too.
+            let along = dot(sub(l.vec, eye), dir);
+            let off2 = (dot(sub(l.vec, eye), sub(l.vec, eye)) - along * along).max(0.0);
+            let half = (l.range * l.range - off2).max(0.0).sqrt();
+            t1.min(along + half)
+        } else {
+            t1
+        };
+        if t1 <= t0 {
+            return [0.0; 3];
+        }
+        let step = (t1 - t0) / BEAM_STEPS as f32;
+        // A per-ray offset (from its direction) so neighbouring pixels sample different spots.
+        let jitter = (dot(dir, [12.989_8, 78.233, 37.719]).sin() * 43_758.547).fract().abs();
+        let mut sum = 0.0;
+        for k in 0..BEAM_STEPS {
+            let p = add(eye, scale(dir, t0 + (k as f32 + jitter) * step));
+            let d = sub(l.vec, p);
+            let r2 = dot(d, d).max(0.04);
+            let to_lamp = scale(d, 1.0 / r2.sqrt());
+            let w = cone.mask(scale(to_lamp, -1.0)) * range_window(l.range, r2) / r2;
+            if w <= 0.0 {
+                continue;
+            }
+            if l.shadow.as_ref().is_some_and(|sh| !sh.reaches(p)) {
+                continue;
+            }
+            sum += w;
+        }
+        scale(l.rgb, self.glow * sum * step)
     }
 }
 
@@ -211,5 +324,34 @@ pub(crate) fn depth_of_field(hdr: &mut [V3], inv_z: &[f32], w: usize, h: usize, 
             }
             hdr[i] = scale(acc, 1.0 / sum);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cone(axis: V3, half_deg: f32) -> Cone {
+        Cone { axis, cos_edge: half_deg.to_radians().cos(), soft: 0.0 }
+    }
+
+    #[test]
+    fn cone_span_finds_where_a_ray_crosses_the_beam() {
+        // Lamp at the origin shining down -Z with a 30 degree half angle.
+        let c = cone([0.0, 0.0, -1.0], 30.0);
+        // A level ray 10 m below the lamp crosses it where |x| <= 10 tan 30.
+        let (t0, t1) = cone_span([-20.0, 0.0, -10.0], [1.0, 0.0, 0.0], 100.0, [0.0; 3], &c).unwrap();
+        let w = 10.0 * 30f32.to_radians().tan();
+        assert!((t0 - (20.0 - w)).abs() < 1e-3 && (t1 - (20.0 + w)).abs() < 1e-3, "{t0} {t1}");
+        // Cut short by the ray's length.
+        let (_, t1) = cone_span([-20.0, 0.0, -10.0], [1.0, 0.0, 0.0], 21.0, [0.0; 3], &c).unwrap();
+        assert!((t1 - 21.0).abs() < 1e-4);
+        // Above the lamp, the mirror-image cone does not count.
+        assert!(cone_span([-20.0, 0.0, 10.0], [1.0, 0.0, 0.0], 100.0, [0.0; 3], &c).is_none());
+        // Looking up the axis from below: inside from the start to the lamp.
+        let (t0, t1) = cone_span([0.0, 0.0, -10.0], [0.0, 0.0, 1.0], 100.0, [0.0; 3], &c).unwrap();
+        assert!(t0.abs() < 1e-4 && (t1 - 10.0).abs() < 1e-3, "{t0} {t1}");
+        // Missing it to the side.
+        assert!(cone_span([-20.0, 30.0, -10.0], [1.0, 0.0, 0.0], 100.0, [0.0; 3], &c).is_none());
     }
 }

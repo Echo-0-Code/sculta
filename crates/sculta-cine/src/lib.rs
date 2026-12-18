@@ -53,12 +53,16 @@ impl Mat {
 type Embedded = (std::sync::Arc<[u8]>, Option<std::sync::Arc<tex::PbrMaps>>, Option<std::sync::Arc<(tex::Mipped, u64)>>);
 
 /// A part ready to draw: unwelded corners (3 per triangle) in model space.
+#[derive(Clone)]
 pub struct Part {
     pub name: String,
     pub group: Option<String>,
     pub pos: Vec<V3>,
     pub nrm: Vec<V3>,
     pub uv: Vec<[f32; 2]>,
+    /// Per corner: linear vertex colour (glTF `COLOR_0`), multiplied into the base
+    /// colour. Empty when the mesh has none.
+    pub col: Vec<V3>,
     /// Per triangle: unit tangent along +U, with the bitangent's handedness in the sign of `tan_w`.
     pub tan: Vec<V3>,
     pub tan_w: Vec<f32>,
@@ -179,12 +183,14 @@ impl Scene {
         }
         let nmat = mesh.materials.len().max(1) as u32;
         let corner = mesh.smooth_angle_deg.map(|_| mesh.compute_corner_normals_flat());
+        let painted = mesh.faces.iter().any(|f| !f.colors.is_empty());
         let mut part = Part {
             name: name.to_string(),
             group,
             pos: Vec::new(),
             nrm: Vec::new(),
             uv: Vec::new(),
+            col: Vec::new(),
             tan: Vec::new(),
             tan_w: Vec::new(),
             uv_density: Vec::new(),
@@ -206,6 +212,11 @@ impl Scene {
                     let n = corner.as_ref().map_or(fnrm, |(all, off)| to_v3(all[off[fi] + ci]));
                     part.nrm.push(n);
                     part.uv.push(if has_uv { f.uvs[ci] } else { [0.0; 2] });
+                    if painted {
+                        // Faces keep display sRGB; shading wants linear. Unpainted faces stay white.
+                        let c = f.colors.get(ci).map_or([1.0; 3], |c| [c[0], c[1], c[2]].map(srgb_to_linear));
+                        part.col.push(c);
+                    }
                 }
                 part.tri_mat.push(mat_base + (f.mat_id as u32).min(nmat - 1));
                 let k = part.pos.len() - 3;
@@ -277,6 +288,9 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     if let Some(img) = shot.world.as_ref().and_then(|w| w.image.as_ref()) {
         scene.sky_hash = keys::file_hash(&root.join(img));
     }
+    // Texture sets to read, by directory, pattern, material and AO flag, and the materials that use each.
+    type TexKey = (PathBuf, String, String, bool);
+    let mut wanted: Vec<(TexKey, Vec<usize>)> = Vec::new();
     for m in &shot.models {
         let path = root.join(&m.glb);
         let parts = sculta_core::import::read_glb_parts_file(&path, None)
@@ -287,19 +301,26 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         }
         if let Some(t) = &m.textures {
             let dir = root.join(&t.dir);
-            let mut cache: std::collections::BTreeMap<String, Option<std::sync::Arc<tex::PbrMaps>>> = Default::default();
-            for mat in &mut scene.mats[first_mat..] {
+            for (mi, mat) in scene.mats.iter().enumerate().skip(first_mat) {
                 if t.skip.contains(&mat.name) {
                     continue;
                 }
-                if !cache.contains_key(&mat.name) {
-                    let maps = tex::PbrMaps::load(&dir, &t.pattern, &mat.name, t.ao)?.map(std::sync::Arc::new);
-                    cache.insert(mat.name.clone(), maps);
+                let key = (dir.clone(), t.pattern.clone(), mat.name.clone(), t.ao);
+                match wanted.iter_mut().find(|w| w.0 == key) {
+                    Some(w) => w.1.push(mi),
+                    None => wanted.push((key, vec![mi])),
                 }
-                // Folder maps win over images inside the glTF; without any, those stay.
-                if let Some(maps) = &cache[&mat.name] {
-                    mat.maps = Some(std::sync::Arc::clone(maps));
-                }
+            }
+        }
+    }
+    // Decoding and mip-mapping the images is most of the load: spread it over the cores.
+    let loaded = par_map(&wanted, |((dir, pattern, mat, ao), _)| tex::PbrMaps::load(dir, pattern, mat, *ao));
+    for ((_, users), maps) in wanted.iter().zip(loaded) {
+        let maps = maps?.map(std::sync::Arc::new);
+        // Folder maps win over images inside the glTF; without any, those stay.
+        if maps.is_some() {
+            for &mi in users {
+                scene.mats[mi].maps = maps.clone();
             }
         }
     }
@@ -325,11 +346,21 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
         }
     }
-    for part in &mut scene.parts {
-        let Some(pr) = part.tri_mat.first().and_then(|&m| scene.mats[m as usize].procedural.as_ref()) else { continue };
-        if pr.displace > 0.0 {
-            displace(part, pr);
+    let mats = &scene.mats;
+    let displaced = |part: &Part| match part.tri_mat.first().and_then(|&m| mats[m as usize].procedural.as_ref()) {
+        Some(pr) if pr.displace > 0.0 => Some(pr),
+        _ => None,
+    };
+    let jobs: Vec<usize> = (0..scene.parts.len()).filter(|&i| displaced(&scene.parts[i]).is_some()).collect();
+    let done = par_map(&jobs, |&i| {
+        let mut part = scene.parts[i].clone();
+        if let Some(pr) = displaced(&part) {
+            displace(&mut part, pr);
         }
+        part
+    });
+    for (&i, part) in jobs.iter().zip(done) {
+        scene.parts[i] = part;
     }
     scene.parts.retain(|p| {
         !shot.cull.iter().any(|c| {
@@ -342,6 +373,33 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
 /// UV at barycentric weights `b` of a triangle's three corners.
 fn mix_uv(uv: [[f32; 2]; 3], b: [f32; 3]) -> [f32; 2] {
     [0, 1].map(|c| uv[0][c] * b[0] + uv[1][c] * b[1] + uv[2][c] * b[2])
+}
+
+/// `f` over `items` on all cores, results in order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut got = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        got.push((i, f(item)));
+                    }
+                    got
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("load worker panicked")).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 /// A camera resolved for one frame.
@@ -776,7 +834,7 @@ impl<'a> Renderer<'a> {
             t.time.merge(&std::mem::take(&mut b.time));
         }
         let mut clock = Instant::now();
-        t.time.shadow_bytes = frame.lights.iter().filter_map(|l| l.shadow.as_ref()).map(light::ShadowMap::bytes).sum();
+        t.time.shadow_bytes = frame.lights.iter().filter_map(|l| l.shadow.as_ref()).map(light::Shadow::bytes).sum();
         drop(frame.lights);
         let cam = self.shot.camera_at(f);
         if let (Some(focus), Some(aperture)) = (&cam.focus, &cam.aperture) {
@@ -836,8 +894,9 @@ impl<'a> Renderer<'a> {
             let iz = 1.0 / p[2];
             [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
         };
+        let banded = t.h < self.shot.height;
         for (pi, part) in self.scene.parts.iter().enumerate() {
-            if !s.seen[pi] {
+            if !s.seen[pi] || (banded && !reaches_rows(view, &s.xf[pi], part, t.h)) {
                 continue;
             }
             let x = &s.xf[pi];
@@ -934,6 +993,7 @@ impl<'a> Renderer<'a> {
             let wp = [x.point(part.pos[k]), x.point(part.pos[k + 1]), x.point(part.pos[k + 2])];
             let lp = [part.pos[k], part.pos[k + 1], part.pos[k + 2]];
             let uvs = [part.uv[k], part.uv[k + 1], part.uv[k + 2]];
+            let vcol = (!part.col.is_empty()).then(|| [part.col[k], part.col[k + 1], part.col[k + 2]]);
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
             let sky_ambient = look.ambient;
@@ -952,6 +1012,10 @@ impl<'a> Renderer<'a> {
                 if dot(n, v) < 0.0 {
                     n = scale(n, -1.0);
                 }
+                let base = match vcol {
+                    Some(c) => math::mul(base, mix(c)),
+                    None => base,
+                };
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
                 let glow = match &m.emissive_map {
@@ -1063,6 +1127,9 @@ impl<'a> Renderer<'a> {
                 let bt = scale(cross(n, tt), part.tan_w[ti]);
                 n = norm(add(add(scale(tt, tn[0]), scale(bt, tn[1])), scale(n, tn[2].max(0.05))));
             }
+        }
+        if !part.col.is_empty() {
+            surf.base = math::mul(surf.base, lerp3(part.col[k], part.col[k + 1], part.col[k + 2]));
         }
         if let Some(pr) = &m.procedural {
             let (base, nn) = procedural(pr, lp, n, xp, part);
@@ -1296,11 +1363,31 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
     }
 }
 
+/// Whether a part's bounding sphere can cover any of rows `0..h` of `view`
+/// (a band's view, its first row at 0). Spheres crossing the near plane always can.
+fn reaches_rows(view: &View, x: &Xform, part: &Part, h: usize) -> bool {
+    let c = sub(x.point(part.center), view.eye);
+    let r = part.radius * x.scale;
+    let (vy, vz) = (dot(c, view.up), dot(c, view.fwd));
+    if vz - r <= view.near {
+        return true;
+    }
+    // Highest and lowest y/z over the sphere's bounding box (z > 0 throughout).
+    let (top, bottom) = (vy + r, vy - r);
+    let hi = (top / (vz - r)).max(top / (vz + r));
+    let lo = (bottom / (vz - r)).min(bottom / (vz + r));
+    // Screen y grows downwards; one row of slack for pixel-centre rounding.
+    let (y0, y1) = (view.cy - hi * view.focal - 1.0, view.cy - lo * view.focal + 1.0);
+    y1 >= 0.0 && y0 < h as f32
+}
+
 /// Split every triangle into four, `levels` times (corners stay unwelded).
 fn subdivide(part: &mut Part, levels: u32) {
     for _ in 0..levels {
         let n = part.tri_mat.len();
         let (mut pos, mut nrm, mut uv) = (Vec::with_capacity(12 * n), Vec::with_capacity(12 * n), Vec::with_capacity(12 * n));
+        let painted = !part.col.is_empty();
+        let mut col = Vec::with_capacity(if painted { 12 * n } else { 0 });
         let mut per_tri = Vec::with_capacity(4 * n);
         for t in 0..n {
             let k = 3 * t;
@@ -1318,10 +1405,17 @@ fn subdivide(part: &mut Part, levels: u32) {
                 }
                 per_tri.push(t);
             }
+            if painted {
+                let cc = |a: usize| part.col[k + a];
+                let cm = |a: usize, b: usize| math::lerp(part.col[k + a], part.col[k + b], 0.5);
+                let (c01, c12, c20) = (cm(0, 1), cm(1, 2), cm(2, 0));
+                col.extend([cc(0), c01, c20, c01, cc(1), c12, c20, c12, cc(2), c01, c12, c20]);
+            }
         }
         part.pos = pos;
         part.nrm = nrm;
         part.uv = uv;
+        part.col = col;
         part.tri_mat = per_tri.iter().map(|&t| part.tri_mat[t]).collect();
         part.tan = per_tri.iter().map(|&t| part.tan[t]).collect();
         part.tan_w = per_tri.iter().map(|&t| part.tan_w[t]).collect();
