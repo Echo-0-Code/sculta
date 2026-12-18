@@ -69,6 +69,9 @@ fn global(r: &Renderer) -> u64 {
     );
     let mut h = Fnv::default();
     h.text(&text).u64(r.scene.sky_hash);
+    if !s.decals.is_empty() {
+        h.text(&format!("{:?}", s.decals));
+    }
     h.finish()
 }
 
