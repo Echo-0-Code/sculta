@@ -497,6 +497,12 @@ pub fn view_at(shot: &Shot, f: i32) -> View {
     view_at_time(shot, f, f as f32, [0.0; 2])
 }
 
+/// `v` turned by `angle` radians about the unit `axis` (Rodrigues).
+fn rotate(v: V3, axis: V3, angle: f32) -> V3 {
+    let (s, c) = angle.sin_cos();
+    add(add(scale(v, c), scale(cross(axis, v), s)), scale(axis, dot(axis, v) * (1.0 - c)))
+}
+
 /// The camera of cut `f` at (possibly fractional) time `ff`, with a sub-pixel `jitter`.
 pub fn view_at_time(shot: &Shot, f: i32, ff: f32, jitter: [f32; 2]) -> View {
     let cam = shot.camera_at(f);
@@ -515,6 +521,18 @@ pub fn view_at_time(shot: &Shot, f: i32, ff: f32, jitter: [f32; 2]) -> View {
     }
     let right = norm(right);
     let up = cross(right, fwd);
+    let (eye, right, up, fwd) = match &cam.shake {
+        Some(s) => {
+            let ([yaw, pitch, roll], o) = s.at(ff, shot.fps);
+            let eye = add(eye, add(add(scale(right, o[0]), scale(up, o[1])), scale(fwd, o[2])));
+            // Yaw about up, then pitch about the turned right, then roll about the turned forward.
+            let (fwd, right) = (rotate(fwd, up, yaw), rotate(right, up, yaw));
+            let (fwd, up) = (rotate(fwd, right, pitch), rotate(up, right, pitch));
+            let (right, up) = (rotate(right, fwd, roll), rotate(up, fwd, roll));
+            (eye, right, up, fwd)
+        }
+        None => (eye, right, up, fwd),
+    };
     let (w, h) = (shot.width as f32, shot.height as f32);
     let focal = match (cam.lens, cam.fov_y) {
         (Some(lens), _) => lens / 36.0 * w.max(h),

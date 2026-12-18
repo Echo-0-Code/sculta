@@ -36,6 +36,49 @@ fn keyed_group_moves_part_out_of_view() {
 }
 
 #[test]
+fn camera_shake_wobbles_smoothly_about_the_keyed_camera() {
+    let cam = |shake: &str| {
+        shot(&format!(
+            r#"{{"width": 64, "height": 48, "fps": 24, "frames": [1, 200], "models": [],
+              "cameras": [{{"start": 1, "lens": 35, "eye": [9, 0, 1], "target": [0, 0, 1]{shake}}}]}}"#
+        ))
+    };
+    let still = cam("");
+    let shaky = cam(r#", "shake": {"angle": [[1, 1], [100, 1], [101, 0]], "offset": 0.05, "speed": 3, "seed": 4}"#);
+    let base = sculta_cine::view_at_time(&still, 1, 1.0, [0.0; 2]);
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut turns = Vec::new();
+    for k in 0..400 {
+        let f = 1.0 + k as f32 * 0.25;
+        let v = sculta_cine::view_at_time(&shaky, 1, f, [0.0; 2]);
+        // Still a right-handed orthonormal frame.
+        assert!((dot(v.fwd, v.fwd) - 1.0).abs() < 1e-4 && dot(v.fwd, v.up).abs() < 1e-4 && dot(v.right, v.up).abs() < 1e-4);
+        let turn = dot(v.fwd, base.fwd).clamp(-1.0, 1.0).acos().to_degrees();
+        // Smooth: steps a tenth of a frame apart turn by small, nearly equal amounts.
+        let step = |a: f32, b: f32| {
+            let (p, q) = (sculta_cine::view_at_time(&shaky, 1, a, [0.0; 2]), sculta_cine::view_at_time(&shaky, 1, b, [0.0; 2]));
+            let (a, b) = (p.fwd, q.fwd);
+            let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            dot(c, c).sqrt().atan2(dot(a, b)).to_degrees()
+        };
+        let (d1, d2) = (step(f, f + 0.1), step(f + 0.1, f + 0.2));
+        assert!(d1 < 0.3 && (d1 - d2).abs() < 0.01, "jumps at {f}: {d1} then {d2}");
+        if f <= 100.0 {
+            turns.push(turn);
+        } else if f >= 101.0 {
+            assert!(turn < 1e-3, "angle keyed to 0 stops the turning at {f}: {turn}");
+        }
+    }
+    let rms = (turns.iter().map(|t| t * t).sum::<f32>() / turns.len() as f32).sqrt();
+    let most = turns.iter().copied().fold(0.0f32, f32::max);
+    assert!(rms > 0.2 && rms < 1.5 && most < 3.0, "rms {rms}, most {most} degrees for angle 1");
+    // The same seed gives the same wobble; frames without shake are untouched.
+    let a = sculta_cine::view_at_time(&shaky, 1, 30.0, [0.0; 2]);
+    assert_eq!(a.fwd, sculta_cine::view_at_time(&shaky, 1, 30.0, [0.0; 2]).fwd);
+    assert_eq!(base.fwd, sculta_cine::view_at_time(&still, 1, 30.0, [0.0; 2]).fwd);
+}
+
+#[test]
 fn camera_cuts_switch_at_their_start_frame() {
     let s = shot(&SHOT.replace(
         r#"[{"start": 1,"#,

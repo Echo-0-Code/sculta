@@ -615,6 +615,61 @@ pub struct CameraCut {
     /// Lens opening's diameter in metres, constant or keyed; 0 or absent = all sharp.
     #[serde(default)]
     pub aperture: Option<Scalar>,
+    /// Hand-held or impact wobble on top of the keyed camera.
+    #[serde(default)]
+    pub shake: Option<Shake>,
+}
+
+/// Camera shake: smooth noise in time that turns the view and moves the eye.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shake {
+    /// Typical turn in degrees (yaw and pitch; roll gets half), constant or keyed.
+    #[serde(default = "zero")]
+    pub angle: Scalar,
+    /// Typical eye movement in metres, constant or keyed.
+    #[serde(default = "zero")]
+    pub offset: Scalar,
+    /// Wobbles per second.
+    #[serde(default = "shake_speed")]
+    pub speed: f32,
+    #[serde(default)]
+    pub seed: u32,
+}
+
+fn shake_speed() -> f32 {
+    2.0
+}
+
+/// Gradient noise in one dimension, about -1..1, smooth in `t`.
+fn noise1(t: f32, seed: u32) -> f32 {
+    let i = t.floor();
+    let u = t - i;
+    let grad = |k: f32| {
+        let mut h = (k as i32 as u32).wrapping_mul(0x9E37_79B1) ^ seed.wrapping_mul(0x85EB_CA77);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        (h & 0xFFFF) as f32 / 32767.5 - 1.0
+    };
+    let (a, b) = (grad(i) * u, grad(i + 1.0) * (u - 1.0));
+    let s = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    2.0 * (a + (b - a) * s)
+}
+
+impl Shake {
+    /// Yaw, pitch and roll (radians) and the eye's right, up and forward
+    /// offsets (metres) at frame time `f`.
+    pub fn at(&self, f: f32, fps: f32) -> ([f32; 3], [f32; 3]) {
+        let t = f / fps.max(1e-3) * self.speed;
+        // Two octaves per channel, each channel its own seed.
+        let n = |c: u32| {
+            let s = self.seed.wrapping_mul(16).wrapping_add(c);
+            (noise1(t, s) + 0.5 * noise1(2.13 * t + 17.0, s ^ 0x5bd1)) / 1.5
+        };
+        let (a, o) = (self.angle.at(f).to_radians(), self.offset.at(f));
+        ([a * n(0), a * n(1), 0.5 * a * n(2)], [o * n(3), o * n(4), o * n(5)])
+    }
 }
 
 #[derive(Debug, Deserialize)]
