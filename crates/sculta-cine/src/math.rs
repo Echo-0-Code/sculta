@@ -84,3 +84,9 @@ impl Xform {
         self.scale == 1.0 && self.t == [0.0; 3] && self.rot == Self::IDENTITY.rot
     }
 }
+
+/// 0 below `a`, 1 above `b`, and a smooth S between.
+pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}

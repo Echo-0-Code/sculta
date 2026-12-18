@@ -1,7 +1,7 @@
 //! The world behind the scene: a colour, an equirectangular image and noise
 //! nebulae baked once into a cube map, plus stars splatted as points each frame.
 
-use crate::math::{add, norm, scale, V3};
+use crate::math::{add, dot, norm, scale, sub, V3};
 use crate::shot::World;
 use crate::srgb_to_linear;
 use std::path::Path;
@@ -72,6 +72,55 @@ fn hash3(i: i32, j: i32, k: i32, seed: u32) -> f32 {
     let h = hash((i as u32).wrapping_mul(73_856_093) ^ (j as u32).wrapping_mul(19_349_663)
         ^ (k as u32).wrapping_mul(83_492_791) ^ seed.wrapping_mul(0x9e37_79b9));
     (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// Voronoi cells of unit size with one jittered seed point each: the distance
+/// from `p` to the nearest border between cells (exact, in cell units), and a
+/// number in 0..1 that is the same everywhere in `p`'s cell.
+pub fn cells(p: V3, seed: u32) -> (f32, f32) {
+    let n = p.map(f32::floor);
+    let (ni, nj, nk) = (n[0] as i32, n[1] as i32, n[2] as i32);
+    let f = sub(p, n);
+    // The seed point of cell (i, j, k) relative to `p`: one hash, ten bits per axis.
+    let point = |i: i32, j: i32, k: i32| -> V3 {
+        let h = hash(((ni + i) as u32).wrapping_mul(73_856_093) ^ ((nj + j) as u32).wrapping_mul(19_349_663)
+            ^ ((nk + k) as u32).wrapping_mul(83_492_791) ^ seed.wrapping_mul(0x9e37_79b9));
+        let u = |s: u32| ((h >> s) & 0x3ff) as f32 / 1024.0;
+        [i as f32 + u(0) - f[0], j as f32 + u(10) - f[1], k as f32 + u(20) - f[2]]
+    };
+    // The 27 cells around `p`, kept for the second pass.
+    let mut near27 = [[0.0f32; 3]; 27];
+    let (mut best, mut at) = (f32::MAX, 13);
+    for (c, slot) in near27.iter_mut().enumerate() {
+        let (i, j, k) = (c as i32 % 3 - 1, c as i32 / 3 % 3 - 1, c as i32 / 9 - 1);
+        *slot = point(i, j, k);
+        let d = dot(*slot, *slot);
+        if d < best {
+            (best, at) = (d, c);
+        }
+    }
+    let near = near27[at];
+    let cell = (at as i32 % 3 - 1, at as i32 / 3 % 3 - 1, at as i32 / 9 - 1);
+    // Distance to each border: along the line between the two seeds, from their midpoint.
+    let mut edge = f32::MAX;
+    for k in -1..=1 {
+        for j in -1..=1 {
+            for i in -1..=1 {
+                let (a, b, c) = (cell.0 + i, cell.1 + j, cell.2 + k);
+                let r = if a.abs() <= 1 && b.abs() <= 1 && c.abs() <= 1 {
+                    near27[((c + 1) * 9 + (b + 1) * 3 + (a + 1)) as usize]
+                } else {
+                    point(a, b, c)
+                };
+                let d = sub(r, near);
+                let len2 = dot(d, d);
+                if len2 > 1e-8 {
+                    edge = edge.min(dot(scale(add(near, r), 0.5), d) / len2.sqrt());
+                }
+            }
+        }
+    }
+    (edge, hash3(ni + cell.0, nj + cell.1, nk + cell.2, seed ^ 0x7f4a))
 }
 
 /// Smooth value noise in 0..1.

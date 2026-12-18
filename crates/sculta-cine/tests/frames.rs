@@ -318,6 +318,30 @@ fn frame_keys_follow_what_the_frame_shows() {
     assert_ne!(key(&base, 1), key(&brighter, 1), "a light change does");
 }
 
+#[test]
+fn cells_pattern_draws_dark_cracks_between_cells() {
+    // Every material gets the pattern; the bottom rows see only floor.
+    let floor = |pattern: &str| {
+        let mut scene = corner_scene();
+        let pr = format!(
+            r#"{{"pattern": "{pattern}", "space": "world", "scale": 1, "bump": 0,
+                "colors": [[0.5, 0.5, 0.5], [0.6, 0.6, 0.6]], "crack": [0, 0, 0], "crack_width": 0.08}}"#
+        );
+        for m in &mut scene.mats {
+            m.procedural = Some(serde_json::from_str(&pr).expect("procedural parses"));
+        }
+        render_rgb(&shot(CORNER), &scene, 1)
+    };
+    // The open floor along the bottom rows, well clear of the box.
+    let dark = |rgb: &[u8]| {
+        let rows = &rgb[3 * 90 * 160..];
+        rows.chunks(3).filter(|p| lit([p[0], p[1], p[2]]) < 150).count() as f32 / (rows.len() / 3) as f32
+    };
+    let cells = dark(&floor("cells"));
+    assert!(cells > 0.03 && cells < 0.4, "cracks cover part of the floor: {cells}");
+    assert_eq!(dark(&floor("noise")), 0.0, "plain noise has no cracks");
+}
+
 /// A 4 x 4 PNG of one colour.
 fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
     let mut out = Vec::new();

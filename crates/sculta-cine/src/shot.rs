@@ -284,16 +284,33 @@ pub struct Procedural {
     /// (applied once at load; a rough stand-in for Blender's Displace modifier).
     #[serde(default)]
     pub displace: f32,
-    /// `noise` (two-tone fBm) or `bands`: stripes along `axis` warped by noise,
-    /// like Blender's Wave texture in Bands mode (`scale` matches its Scale).
+    /// `noise` (two-tone fBm), `bands`: stripes along `axis` warped by noise,
+    /// like Blender's Wave texture in Bands mode (`scale` matches its Scale), or
+    /// `cells`: Voronoi cells, each its own mix of `colors`, with cracks between them.
     #[serde(default = "proc_pattern")]
     pub pattern: String,
+    /// Cells: linear colour of the cracks (default: a quarter of the first colour).
+    #[serde(default)]
+    pub crack: Option<V3>,
+    /// Cells: crack width as a share of a cell.
+    #[serde(default = "crack_width")]
+    pub crack_width: f32,
+    /// Cells: how deep the cracks are in the bump (0 = flat), on the scale of the noise.
+    #[serde(default = "crack_depth")]
+    pub crack_depth: f32,
     /// Band axis: `x`, `y` or `z`.
     #[serde(default = "proc_axis")]
     pub axis: String,
     /// How far noise bends the bands (Blender's Distortion).
     #[serde(default)]
     pub distortion: f32,
+}
+
+fn crack_width() -> f32 {
+    0.05
+}
+fn crack_depth() -> f32 {
+    0.6
 }
 
 fn proc_pattern() -> String {
@@ -589,8 +606,11 @@ impl Shot {
         }
         for (name, m) in &self.materials {
             if let Some(pr) = &m.procedural {
-                if !matches!(pr.pattern.as_str(), "noise" | "bands") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
-                    return Err(format!("material {name}: procedural pattern must be noise|bands and axis x|y|z"));
+                if !matches!(pr.pattern.as_str(), "noise" | "bands" | "cells") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
+                    return Err(format!("material {name}: procedural pattern must be noise|bands|cells and axis x|y|z"));
+                }
+                if !(0.0..=0.5).contains(&pr.crack_width) || pr.crack_depth < 0.0 {
+                    return Err(format!("material {name}: crack_width must be in 0..=0.5 and crack_depth at least 0"));
                 }
             }
         }
