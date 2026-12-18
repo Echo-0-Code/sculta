@@ -52,7 +52,8 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
         .collect();
     let inv_r2 = 1.0 / (ao.radius * ao.radius);
     let gain = ao.strength * 2.5 / n_samples as f32;
-    let (wf, hf) = (w as f32, h as f32);
+    // Samples land in frame rows, so rounding matches a whole-frame render.
+    let (wf, top, bottom) = (w as f32, rows.top as f32, (rows.top + h) as f32);
     let max_px = reach_px(rows.frame_h);
     for y in rows.shade {
         for x in 0..w {
@@ -79,16 +80,16 @@ pub(crate) fn occlusion(ao: &Ao, inv_z: &[f32], w: usize, h: usize, rows: Rows, 
             let turn = std::f32::consts::TAU * (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * (y + rows.top) as f32 + seed).fract()).fract();
             let (ts, tc) = turn.sin_cos();
             let (ts, tc) = (ts * reach, tc * reach);
-            let (ox, oy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (ox, oy) = (x as f32 + 0.5, (y + rows.top) as f32 + 0.5);
             let mut occ = 0.0;
             for &(c, s) in &spiral {
                 // The spiral's direction turned by `turn` and stretched to `reach`.
                 let sx = ox + c * tc - s * ts;
                 let sy = oy + s * tc + c * ts;
-                if sx < 0.0 || sy < 0.0 || sx >= wf || sy >= hf {
+                if sx < 0.0 || sy < top || sx >= wf || sy >= bottom {
                     continue;
                 }
-                let (qx, qy) = (sx as usize, sy as usize);
+                let (qx, qy) = (sx as usize, sy as usize - rows.top);
                 let iz = inv_z[qy * w + qx];
                 if iz <= 0.0 {
                     continue;

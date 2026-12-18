@@ -990,7 +990,8 @@ impl<'a> Renderer<'a> {
         t.inv_z.fill(0.0);
         t.id.fill(0);
         t.translucent.clear();
-        let (cx, cy) = (view.cx, view.cy);
+        // Frame rows, not the band's: rounding then matches a whole-frame render.
+        let (cx, cy) = (view.cx, view.cy + t.top as f32);
         let proj = |p: V3| {
             let iz = 1.0 / p[2];
             [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
@@ -1085,9 +1086,10 @@ impl<'a> Renderer<'a> {
             if tri.iter().any(|p| p[2] < view.near) {
                 continue;
             }
+            let cy = view.cy + t.top as f32;
             let proj = |c: V3| {
                 let iz = 1.0 / c[2];
-                [view.cx + c[0] * view.focal * iz, view.cy - c[1] * view.focal * iz, iz]
+                [view.cx + c[0] * view.focal * iz, cy - c[1] * view.focal * iz, iz]
             };
             let sp = [proj(tri[0]), proj(tri[1]), proj(tri[2])];
             let wn = [norm(x.dir(part.nrm[k])), norm(x.dir(part.nrm[k + 1])), norm(x.dir(part.nrm[k + 2]))];
@@ -1098,7 +1100,7 @@ impl<'a> Renderer<'a> {
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
             let sky_ambient = look.ambient;
-            raster_each(w, t.h, sp, |i, b| {
+            raster_each(w, t.top, t.h, sp, |i, b| {
                 if b[3] <= inv_z[i] {
                     return;
                 }
@@ -1355,8 +1357,9 @@ impl<'a> Renderer<'a> {
     /// Splat each star as a point, over the background only.
     fn splat_stars(&self, view: &View, frame: &Frame, t: &mut Target) {
         // `t` may be a band: a star on its edge still gives it the rows it covers.
-        let (cx, cy, top) = (view.cx, view.cy, t.top as f32);
-        let last_row = (self.shot.height - 1) as f32 - top;
+        // Frame rows, so rounding matches a whole-frame render.
+        let (cx, cy, top) = (view.cx, view.cy + t.top as f32, t.top as isize);
+        let last_row = (self.shot.height - 1) as f32;
         for &(d, b) in &frame.stars {
             let z = dot(d, view.fwd);
             if z <= 0.0 {
@@ -1364,11 +1367,12 @@ impl<'a> Renderer<'a> {
             }
             let sx = cx + dot(d, view.right) / z * view.focal - 0.5;
             let sy = cy - dot(d, view.up) / z * view.focal - 0.5;
-            if sx < 0.0 || sy < -top || sx >= (t.w - 1) as f32 || sy >= last_row {
+            if sx < 0.0 || sy < 0.0 || sx >= (t.w - 1) as f32 || sy >= last_row {
                 continue;
             }
             let (x0, y0) = (sx as usize, sy.floor() as isize);
             let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            let y0 = y0 - top;
             if y0 < -1 || y0 >= t.h as isize {
                 continue;
             }
@@ -1438,7 +1442,8 @@ pub(crate) fn centres(a: f32, b: f32, c: f32, n: usize) -> Option<(usize, usize)
     (lo <= hi).then_some((lo as usize, hi as usize))
 }
 
-/// Rasterise one screen triangle (`[x, y, 1/z]`) into the visibility buffer.
+/// Rasterise one screen triangle (`[x, y, 1/z]`, `y` in frame rows) into the
+/// visibility buffer of `t`'s rows.
 fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: bool) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     // Outward counter-clockwise faces turn clockwise once y points down.
@@ -1446,12 +1451,13 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
         return;
     }
     let Some((x0, x1)) = centres(p[0][0], p[1][0], p[2][0], t.w) else { return };
-    let Some((y0, y1)) = centres(p[0][1], p[1][1], p[2][1], t.h) else { return };
+    let Some((y0, y1)) = centres(p[0][1], p[1][1], p[2][1], t.top + t.h) else { return };
+    let y0 = y0.max(t.top);
     let inv_area = 1.0 / area;
     let edge = |a: [f32; 3], c: [f32; 3], x: f32, y: f32| (c[0] - a[0]) * (y - a[1]) - (c[1] - a[1]) * (x - a[0]);
     for y in y0..=y1 {
         let py = y as f32 + 0.5;
-        let row = y * t.w;
+        let row = (y - t.top) * t.w;
         for x in x0..=x1 {
             let px = x as f32 + 0.5;
             let w0 = edge(p[1], p[2], px, py) * inv_area;
@@ -1633,14 +1639,15 @@ fn particle_pass(view: &View, puffs: &[particles::Puff], lights: &[light::FrameL
     for (z, k) in order {
         let p = &puffs[k];
         let c = to_view(p.pos);
-        let (sx, sy) = (view.cx + c[0] * view.focal / z, view.cy - c[1] * view.focal / z);
+        // Frame rows, so rounding matches a whole-frame render.
+        let (sx, sy) = (view.cx + c[0] * view.focal / z, (view.cy + t.top as f32) - c[1] * view.focal / z);
         let px = p.radius * view.focal / z;
         // Below a pixel or so, draw a pixel-sized disc with the same coverage.
         let (reach, thin) = if px < 0.75 { (0.75, (px / 0.75).powi(2)) } else { (px, 1.0) };
         let x0 = (sx - reach).floor().max(0.0) as usize;
-        let y0 = (sy - reach).floor().max(0.0) as usize;
+        let y0 = ((sy - reach).floor().max(0.0) as usize).max(t.top);
         let x1 = ((sx + reach).ceil() as isize).min(t.w as isize - 1);
-        let y1 = ((sy + reach).ceil() as isize).min(t.h as isize - 1);
+        let y1 = ((sy + reach).ceil() as isize).min((t.top + t.h) as isize - 1);
         if x1 < x0 as isize || y1 < y0 as isize || p.alpha * thin <= 1e-4 {
             continue;
         }
@@ -1658,7 +1665,7 @@ fn particle_pass(view: &View, puffs: &[particles::Puff], lights: &[light::FrameL
                 if d2 >= 1.0 {
                     continue;
                 }
-                let i = y * t.w + x;
+                let i = (y - t.top) * t.w + x;
                 // The share of the puff's depth through this pixel that is in front of the surface.
                 let half = p.radius * (1.0 - d2).sqrt();
                 let behind = if t.inv_z[i] > 0.0 { 1.0 / t.inv_z[i] } else { f32::INFINITY };
@@ -1726,8 +1733,9 @@ fn wear_cover(w: &shot::Wear, part: &Part, lp: V3, p: V3, n: V3) -> f32 {
 }
 
 /// Call `f(pixel, [b0, b1, b2, 1/z])` for each pixel centre inside a screen triangle
-/// (`[x, y, 1/z]`), with perspective-correct barycentrics. Both windings draw.
-fn raster_each(w: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f32; 4])) {
+/// (`[x, y, 1/z]`, `y` in frame rows) on rows `top..top + h`, with perspective-correct
+/// barycentrics; `pixel` counts from row `top`. Both windings draw.
+fn raster_each(w: usize, top: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f32; 4])) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     if area.abs() < 1e-12 {
         return;
@@ -1735,8 +1743,8 @@ fn raster_each(w: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f
     let inv_area = 1.0 / area;
     let x0 = p.iter().map(|v| v[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
     let x1 = (p.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil() as isize).min(w as isize - 1);
-    let y0 = p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-    let y1 = (p.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil() as isize).min(h as isize - 1);
+    let y0 = (p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize).max(top);
+    let y1 = (p.iter().map(|v| v[1]).fold(f32::MIN, f32::max).ceil() as isize).min((top + h) as isize - 1);
     if x1 < x0 as isize || y1 < y0 as isize {
         return;
     }
@@ -1752,7 +1760,7 @@ fn raster_each(w: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f
                 continue;
             }
             let iz = w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2];
-            f(y * w + x, [w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz, iz]);
+            f((y - top) * w + x, [w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz, iz]);
         }
     }
 }
