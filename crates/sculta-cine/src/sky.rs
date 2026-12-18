@@ -24,6 +24,18 @@ pub struct Image {
     pub px: Vec<V3>,
 }
 
+/// Decode a PNG or JPEG held in memory (a glTF's embedded image) to linear RGB.
+pub fn decode_image(bytes: &[u8], linear: bool) -> Result<Image, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.into_rgb8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let lut: Vec<f32> = (0..256).map(|v| {
+        let c = v as f32 / 255.0;
+        if linear { c } else { srgb_to_linear(c) }
+    }).collect();
+    let px = img.pixels().map(|p| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]]).collect();
+    Ok(Image { w, h, px })
+}
+
 pub fn read_png(path: &Path, linear: bool) -> Result<Image, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut dec = png::Decoder::new(std::io::BufReader::new(file));

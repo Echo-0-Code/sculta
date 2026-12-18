@@ -135,16 +135,25 @@ fn star_brightness() -> f32 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Light {
-    /// `sun` (parallel rays) or `point`.
+    /// `sun` (parallel rays), `point` or `spot` (a point light within a cone).
     #[serde(default = "sun", rename = "type")]
     pub kind: String,
-    /// Sun orientation as XYZ Euler degrees; it shines down its local -Z (as in Blender).
+    /// Sun or spot orientation as XYZ Euler degrees; it shines down its local -Z (as in Blender).
     #[serde(default)]
     pub rot: Option<Track>,
-    /// The direction the sun's light travels; the alternative to `rot`.
+    /// The direction the light travels; the alternative to `rot`.
     #[serde(default)]
     pub dir: Option<Track>,
-    /// Point light position (in `group` space if given).
+    /// Spot: full cone angle in degrees (Blender's Spot Size), constant or keyed.
+    #[serde(default)]
+    pub angle: Option<Scalar>,
+    /// Spot: share of the cone, 0..1, over which the edge softens (Blender's Blend).
+    #[serde(default)]
+    pub blend: Option<Scalar>,
+    /// Point or spot: metres beyond which the light falls smoothly to nothing (none by default).
+    #[serde(default)]
+    pub range: Option<Scalar>,
+    /// Point or spot light position (in `group` space if given; a spot's aim turns with the group).
     #[serde(default)]
     pub pos: Option<Track>,
     #[serde(default)]
@@ -154,9 +163,10 @@ pub struct Light {
     pub color: Track,
     /// Sun: irradiance (Blender's Strength, W/m^2). Point: power in W (Blender's Power). Constant or keyed.
     pub energy: Scalar,
-    /// Suns cast shadow-mapped shadows unless this is false.
-    #[serde(default = "yes")]
-    pub shadow: bool,
+    /// Shadow-mapped shadows. Suns and spots cast them unless this is false;
+    /// point lights only when it is true (a cube of six maps each).
+    #[serde(default)]
+    pub shadow: Option<bool>,
 }
 
 fn sun() -> String {
@@ -171,10 +181,6 @@ fn white() -> V3 {
     [1.0; 3]
 }
 
-fn yes() -> bool {
-    true
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shadows {
@@ -184,12 +190,19 @@ pub struct Shadows {
     /// Shadows cover the view out to this distance from the camera.
     #[serde(default = "shadow_distance")]
     pub distance: f32,
+    /// Shadow map resolution per spot light, and per face of a point light's cube.
+    #[serde(default = "local_shadow_size")]
+    pub local_size: usize,
 }
 
 impl Default for Shadows {
     fn default() -> Self {
-        Shadows { size: shadow_size(), distance: shadow_distance() }
+        Shadows { size: shadow_size(), distance: shadow_distance(), local_size: local_shadow_size() }
     }
+}
+
+fn local_shadow_size() -> usize {
+    1024
 }
 
 fn shadow_size() -> usize {
@@ -625,7 +638,15 @@ impl Shot {
                 "sun" => return Err("a sun light needs one of rot or dir".into()),
                 "point" if l.pos.is_some() => {}
                 "point" => return Err("a point light needs pos".into()),
-                k => return Err(format!("unknown light type `{k}` (sun, point)")),
+                "spot" if l.pos.is_some() && l.rot.is_some() != l.dir.is_some() => {}
+                "spot" => return Err("a spot light needs pos and one of rot or dir".into()),
+                k => return Err(format!("unknown light type `{k}` (sun, point, spot)")),
+            }
+            if l.kind != "spot" && (l.angle.is_some() || l.blend.is_some()) {
+                return Err("angle and blend are for spot lights".into());
+            }
+            if l.kind == "sun" && l.range.is_some() {
+                return Err("range is for point and spot lights".into());
             }
             if let Some(g) = &l.group {
                 if !self.groups.contains_key(g) {
@@ -642,8 +663,8 @@ impl Shot {
         if !["adaptive", "full"].contains(&self.shading.as_str()) {
             return Err("shading is adaptive or full".into());
         }
-        if !(16..=8192).contains(&self.shadows.size) {
-            return Err("shadows.size must be in 16..=8192".into());
+        if !(16..=8192).contains(&self.shadows.size) || !(16..=8192).contains(&self.shadows.local_size) {
+            return Err("shadows.size and shadows.local_size must be in 16..=8192".into());
         }
         for m in &self.models {
             if let Some(g) = &m.group {
