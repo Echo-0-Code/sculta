@@ -138,6 +138,30 @@ impl<'a> Glb<'a> {
         Ok((out, per))
     }
 
+    /// The PNG or JPEG bytes of a material's texture (`baseColorTexture` and so on), with
+    /// the image's name; images are cut from the binary chunk once each. Like the importer,
+    /// a texture on another UV set than the first is left out.
+    fn image(&self, info: &Value, cut: &mut Vec<Option<Option<Arc<[u8]>>>>) -> Option<(Arc<[u8]>, String)> {
+        if info.is_null() || info["texCoord"].as_u64().unwrap_or(0) != 0 {
+            return None;
+        }
+        let tex = self.json["textures"].get(info["index"].as_u64()? as usize)?;
+        let src = tex["source"].as_u64()? as usize;
+        let img = self.json["images"].get(src)?;
+        if cut.len() <= src {
+            cut.resize(src + 1, None);
+        }
+        let data = cut[src]
+            .get_or_insert_with(|| {
+                let view = self.json["bufferViews"].get(img["bufferView"].as_u64()? as usize)?;
+                let off = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+                let bytes = self.bin.get(off..off.checked_add(view["byteLength"].as_u64()? as usize)?)?;
+                (bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xFF, 0xD8, 0xFF])).then(|| Arc::from(bytes))
+            })
+            .clone()?;
+        Some((data, img["name"].as_str().unwrap_or("").to_string()))
+    }
+
     /// Integer indices (exact above 2^24, unlike [`Glb::floats`]).
     fn indices(&self, i: usize) -> Result<Vec<u32>, String> {
         let acc = self.get("accessors", i)?;
@@ -393,10 +417,14 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
     // Materials, shared by every part of the model.
     let mats = g.json["materials"].as_array().cloned().unwrap_or_default();
     let mat_base = scene.mats.len() as u32;
+    let (mut cut, mut images) = (Vec::new(), crate::Embeds::default());
     for m in &mats {
         let pbr = &m["pbrMetallicRoughness"];
         let base = pbr["baseColorFactor"].as_array().map_or([1.0; 4], |a| [0, 1, 2, 3].map(|k| a.get(k).and_then(Value::as_f64).unwrap_or(1.0) as f32));
         let strength = m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap_or(1.0) as f32;
+        let label = m["name"].as_str().unwrap_or("default");
+        let maps = g.image(&pbr["baseColorTexture"], &mut cut).and_then(|(d, n)| images.base(label, &n, &d));
+        let emissive_map = g.image(&m["emissiveTexture"], &mut cut).and_then(|(d, n)| images.emissive(label, &n, &d));
         scene.mats.push(Mat {
             name: m["name"].as_str().unwrap_or("default").to_string(),
             base: [base[0], base[1], base[2]],
@@ -405,10 +433,10 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
             roughness: pbr["roughnessFactor"].as_f64().unwrap_or(1.0) as f32,
             emissive: math::scale(f3(&m["emissiveFactor"], [0.0; 3]), strength),
             double_sided: m["doubleSided"].as_bool().unwrap_or(false),
-            maps: None,
+            maps,
             procedural: None,
             fade: None,
-            emissive_map: None,
+            emissive_map,
             wear: None,
         });
     }
@@ -440,7 +468,9 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
         }
         let name = node["name"].as_str().or_else(|| mesh["name"].as_str()).map_or_else(|| format!("node{ni}"), str::to_string);
         let mut posed = Posed { part: scene.parts.len(), rig: Arc::clone(&rig), node: ni, skin, pos: Vec::new(), nrm: Vec::new(), joints: Vec::new(), weights: Vec::new() };
-        let (mut uv, mut tri_mat) = (Vec::new(), Vec::new());
+        let (mut uv, mut col, mut tri_mat) = (Vec::new(), Vec::new(), Vec::new());
+        // glTF `COLOR_0` is linear already; a mesh that paints some primitives leaves the rest white.
+        let painted = mesh["primitives"].as_array().into_iter().flatten().any(|p| p["mode"].as_u64().unwrap_or(4) == 4 && p["attributes"]["COLOR_0"].is_u64());
         for prim in mesh["primitives"].as_array().into_iter().flatten() {
             if prim["mode"].as_u64().unwrap_or(4) != 4 {
                 continue;
@@ -452,6 +482,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
             let v3 = |v: &[f32], i: usize| [v[3 * i], v[3 * i + 1], v[3 * i + 2]];
             let nrm = at("NORMAL").map(|a| g.floats(a)).transpose()?.map(|x| x.0);
             let tex = at("TEXCOORD_0").map(|a| g.floats(a)).transpose()?.map(|x| x.0);
+            let paint = at("COLOR_0").map(|a| g.floats(a)).transpose()?;
             let (jw, ww) = match (skin, at("JOINTS_0"), at("WEIGHTS_0")) {
                 (Some(_), Some(j), Some(w)) => (Some(g.floats(j)?.0), Some(g.floats(w)?.0)),
                 _ => (None, None),
@@ -472,6 +503,9 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
                     posed.pos.push(v3(&p, i));
                     posed.nrm.push(nrm.as_ref().map_or(face, |nv| norm(v3(nv, i))));
                     uv.push(tex.as_ref().map_or([0.0; 2], |tv| [tv[2 * i], tv[2 * i + 1]]));
+                    if painted {
+                        col.push(paint.as_ref().map_or([1.0; 3], |(cv, per)| [0, 1, 2].map(|k| cv.get(per * i + k).copied().unwrap_or(1.0))));
+                    }
                     if let (Some(j), Some(w)) = (&jw, &ww) {
                         posed.joints.push([0, 1, 2, 3].map(|k| j[4 * i + k] as u16));
                         let wt = [0, 1, 2, 3].map(|k| w[4 * i + k]);
@@ -501,7 +535,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
             pos: Vec::new(),
             nrm: Vec::new(),
             uv,
-            col: Vec::new(),
+            col,
             tan: vec![[1.0, 0.0, 0.0]; ntri],
             tan_w: vec![1.0; ntri],
             uv_density: vec![0.0; ntri],
