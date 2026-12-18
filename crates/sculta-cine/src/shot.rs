@@ -60,6 +60,9 @@ pub struct Shot {
     /// Distance and height fog.
     #[serde(default)]
     pub fog: Option<Fog>,
+    /// Soft patches projected onto the opaque surfaces (oil stains, scorch marks).
+    #[serde(default)]
+    pub decals: Vec<Decal>,
     /// Material overrides by name (applied to every model).
     #[serde(default)]
     pub materials: BTreeMap<String, MatOverride>,
@@ -395,6 +398,56 @@ fn wear_streak_scale() -> f32 {
     3.0
 }
 
+/// A patch of colour projected along `dir` onto the opaque surfaces within
+/// `depth` of `pos` that face it, with a soft, ragged elliptical edge.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decal {
+    /// Centre, world metres.
+    pub pos: V3,
+    /// Half-widths across the patch, metres.
+    pub radius: [f32; 2],
+    /// The way it projects (default straight down).
+    #[serde(default = "decal_dir")]
+    pub dir: V3,
+    /// Turn about `dir`, degrees.
+    #[serde(default)]
+    pub angle: f32,
+    /// How far in front of and behind `pos` it reaches, metres.
+    #[serde(default = "decal_depth")]
+    pub depth: f32,
+    /// Linear colour.
+    pub color: V3,
+    /// Opacity at the centre, 0..=1.
+    #[serde(default = "one")]
+    pub alpha: f32,
+    /// Share of the radius over which the edge fades, 0..=1.
+    #[serde(default = "decal_soft")]
+    pub soft: f32,
+    /// How far noise pushes the edge in and out, as a share of the radius.
+    #[serde(default = "decal_ragged")]
+    pub ragged: f32,
+    /// Roughness under the patch (default: the surface's own); oil is low.
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    /// Picks the edge shape.
+    #[serde(default)]
+    pub seed: u32,
+}
+
+fn decal_dir() -> V3 {
+    [0.0, 0.0, -1.0]
+}
+fn decal_depth() -> f32 {
+    0.5
+}
+fn decal_soft() -> f32 {
+    0.3
+}
+fn decal_ragged() -> f32 {
+    0.25
+}
+
 /// `alpha` goes from `from[1]` at `from[0]` to `to[1]` at `to[0]`, where positions
 /// are 0..1 across the part's bounds on `axis` (`x`, `y` or `z`), held outside.
 #[derive(Debug, Clone, Deserialize)]
@@ -653,6 +706,15 @@ impl Shot {
                 if w.grime.is_some_and(|[full, none]| full >= none) {
                     return Err(format!("material {name}: wear grime is [full, none] heights with full below none"));
                 }
+            }
+        }
+        for (i, d) in self.decals.iter().enumerate() {
+            let unit = |v: f32| (0.0..=1.0).contains(&v);
+            if d.radius.iter().any(|&r| r <= 0.0) || d.depth <= 0.0 || crate::math::len(d.dir) < 1e-6 {
+                return Err(format!("decal {i}: radius and depth must be above 0 and dir not zero"));
+            }
+            if !unit(d.alpha) || !unit(d.soft) || !unit(d.ragged) {
+                return Err(format!("decal {i}: alpha, soft and ragged must be in 0..=1"));
             }
         }
         if self.cameras.is_empty() {

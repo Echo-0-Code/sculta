@@ -7,6 +7,7 @@
 //! parallel; with more threads than frames, each frame is split into bands.
 
 pub mod atmos;
+mod decal;
 pub mod light;
 pub mod keys;
 pub mod math;
@@ -646,6 +647,7 @@ pub struct Renderer<'a> {
     /// Content hashes for `--changed`.
     part_hash: Vec<u64>,
     mat_hash: Vec<u64>,
+    decals: Vec<decal::Placed>,
 }
 
 impl<'a> Renderer<'a> {
@@ -667,7 +669,8 @@ impl<'a> Renderer<'a> {
         }
         let part_hash = scene.parts.iter().map(keys::part_hash).collect();
         let mat_hash = scene.mats.iter().map(keys::mat_hash).collect();
-        Renderer { shot, scene, tri_base, welded: Vec::new(), face_n: Vec::new(), part_hash, mat_hash }
+        let decals = shot.decals.iter().map(decal::Placed::new).collect();
+        Renderer { shot, scene, tri_base, welded: Vec::new(), face_n: Vec::new(), part_hash, mat_hash, decals }
     }
 
     /// Keyed group opacity, material colours, sky tint, ambient and exposure at frame `f`.
@@ -1149,6 +1152,9 @@ impl<'a> Renderer<'a> {
                 surf.roughness += (w.roughness.unwrap_or(surf.roughness) - surf.roughness) * c;
                 surf.metallic *= 1.0 - c;
             }
+        }
+        if !self.decals.is_empty() {
+            decal::apply(&self.decals, &self.shot.decals, p, n, &mut surf);
         }
         let (a, d) = light::shade(&surf, p, n, v, &frame.lights, look.ambient);
         (a, d, dot(n, v) < GRAZING)

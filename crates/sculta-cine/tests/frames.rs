@@ -319,6 +319,24 @@ fn frame_keys_follow_what_the_frame_shows() {
 }
 
 #[test]
+fn decals_stain_the_surfaces_they_face_within_reach() {
+    let scene = corner_scene();
+    let render = |decals: &str| render_rgb(&shot(&CORNER.replacen('{', &format!(r#"{{"decals": [{decals}],"#), 1)), &scene, 1);
+    let clean = render("");
+    let darker = |rgb: &[u8]| rgb.chunks(3).zip(clean.chunks(3)).filter(|(a, b)| lit([a[0], a[1], a[2]]) + 30 < lit([b[0], b[1], b[2]])).count();
+    // Centred on the box top: it reaches the floor 2 m below only when deep enough.
+    let stain = |depth: f32, dir: &str| render(&format!(r#"{{"pos": [0, 0, 1], "radius": [3, 3], "depth": {depth}, "dir": {dir}, "color": [0, 0, 0]}}"#));
+    let top = darker(&stain(0.5, "[0, 0, -1]"));
+    let both = darker(&stain(3.0, "[0, 0, -1]"));
+    assert!(top > 50, "the box top is stained: {top}");
+    assert!(both > 3 * top, "a deeper decal reaches the floor too: {both} vs {top}");
+    assert_eq!(darker(&stain(3.0, "[0, 0, 1]")), 0, "surfaces facing away are left alone");
+    let bad: Shot = serde_json::from_str(&CORNER.replacen('{', r#"{"decals": [{"pos": [0, 0, 0], "radius": [0, 1], "color": [0, 0, 0]}],"#, 1))
+        .expect("shot parses");
+    assert!(bad.validate().is_err(), "a decal needs a size");
+}
+
+#[test]
 fn wear_streaks_walls_and_grimes_the_ground() {
     let render = |wear: &str| {
         let mut scene = corner_scene();
