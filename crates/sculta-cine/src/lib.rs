@@ -1380,7 +1380,7 @@ fn particle_pass(view: &View, puffs: &[particles::Puff], lights: &[light::FrameL
                 if front <= 0.0 {
                     continue;
                 }
-                let grain = 0.45 + 1.1 * sky::fbm([1.6 * dx + seed, 1.6 * dy, seed], 2, 41);
+                let grain = 0.45 + 1.1 * particles::grain(1.6 * dx + seed, 1.6 * dy + 0.37 * seed);
                 let a = (p.alpha * thin * (1.0 - d2) * (1.0 - d2) * front * grain).min(1.0);
                 t.hdr[i] = add(scale(t.hdr[i], 1.0 - a), scale(col, a));
             }

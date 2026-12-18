@@ -78,3 +78,47 @@ fn puff(e: &Emitter, ei: i32, i: i32, born: f32, age: f32, fps: f32, shot: &Shot
         id: (i as u32).wrapping_mul(31).wrapping_add(ei as u32),
     }
 }
+
+/// Lattice cells across the grain tile, and texels per cell.
+const CELLS: usize = 8;
+const TEXELS: usize = 8;
+
+/// Two octaves of value noise in 0..1 that tile every [`CELLS`] units, built
+/// once: a texture lookup per pixel instead of noise.
+fn tile() -> &'static [f32] {
+    static TILE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    TILE.get_or_init(|| {
+        let n = CELLS * TEXELS;
+        let lattice = |x: f32, y: f32, period: usize, seed: u32| {
+            let (x0, y0) = (x.floor(), y.floor());
+            let (fx, fy) = (x - x0, y - y0);
+            let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+            let h = |i: f32, j: f32| sky::hash3((i as usize % period) as i32, (j as usize % period) as i32, 0, seed);
+            let top = h(x0, y0) + (h(x0 + 1.0, y0) - h(x0, y0)) * sx;
+            let bottom = h(x0, y0 + 1.0) + (h(x0 + 1.0, y0 + 1.0) - h(x0, y0 + 1.0)) * sx;
+            top + (bottom - top) * sy
+        };
+        (0..n * n)
+            .map(|i| {
+                let (x, y) = ((i % n) as f32 / TEXELS as f32, (i / n) as f32 / TEXELS as f32);
+                (lattice(x, y, CELLS, 41) + 0.55 * lattice(2.0 * x, 2.0 * y, 2 * CELLS, 42)) / 1.55
+            })
+            .collect()
+    })
+}
+
+/// The grain at `(u, v)` (lattice units), bilinear and wrapping.
+pub fn grain(u: f32, v: f32) -> f32 {
+    let t = tile();
+    let n = CELLS * TEXELS;
+    let (x, y) = (u * TEXELS as f32, v * TEXELS as f32);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let wrap = |a: f32| a.rem_euclid(n as f32) as usize % n;
+    let (i0, j0) = (wrap(x0), wrap(y0));
+    let (i1, j1) = ((i0 + 1) % n, (j0 + 1) % n);
+    let at = |i: usize, j: usize| t[j * n + i];
+    let top = at(i0, j0) + (at(i1, j0) - at(i0, j0)) * fx;
+    let bottom = at(i0, j1) + (at(i1, j1) - at(i0, j1)) * fx;
+    top + (bottom - top) * fy
+}
