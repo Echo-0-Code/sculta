@@ -516,10 +516,18 @@ pub fn view_at_time(shot: &Shot, f: i32, ff: f32, jitter: [f32; 2]) -> View {
     let right = norm(right);
     let up = cross(right, fwd);
     let (w, h) = (shot.width as f32, shot.height as f32);
-    let focal = match (cam.lens, cam.fov_y) {
-        (Some(lens), _) => lens / 36.0 * w.max(h),
-        (None, Some(a)) => 0.5 * h / (a.to_radians() * 0.5).tan(),
+    let focal = match (&cam.lens, &cam.fov_y) {
+        (Some(lens), _) => lens.at(ff) / 36.0 * w.max(h),
+        (None, Some(a)) => 0.5 * h / (a.at(ff).to_radians() * 0.5).tan(),
         _ => h,
+    };
+    let (right, up) = match &cam.roll {
+        // Turn about the view direction: the camera's top tips towards -right.
+        Some(r) => {
+            let (s, c) = r.at(ff).to_radians().sin_cos();
+            (add(scale(right, c), scale(up, s)), sub(scale(up, c), scale(right, s)))
+        }
+        None => (right, up),
     };
     View { eye, right, up, fwd, focal, near: cam.clip[0], far: cam.clip[1], cx: 0.5 * w + jitter[0], cy: 0.5 * h + jitter[1] }
 }
