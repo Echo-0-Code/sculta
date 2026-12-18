@@ -317,3 +317,38 @@ fn frame_keys_follow_what_the_frame_shows() {
     brighter.lights[0].energy = sculta_cine::shot::Scalar::Const(5.0);
     assert_ne!(key(&base, 1), key(&brighter, 1), "a light change does");
 }
+
+#[test]
+fn clips_pose_skinned_parts_every_frame() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let json = r#"{
+      "width": 96, "height": 72, "fps": 24, "frames": [1, 49],
+      "models": [{"glb": "bend.glb", "clip": {"name": "bend"}}],
+      "cameras": [{"start": 1, "lens": 35, "eye": [9, 0, 1.4], "target": [0, 0, 1.2]}],
+      "world": {"color": [0.25, 0.27, 0.32], "ambient": [0.3, 0.3, 0.3]}
+    }"#;
+    let s = shot(json);
+    let mut scene = sculta_cine::load_scene(&s, &data).expect("the rigged model loads");
+    let at = |scene: &Scene, name: &str| scene.parts.iter().find(|p| p.name == name).expect("part").center;
+    let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 0.02);
+    // At rest, then a second in: the upper bone has turned 90 degrees about x at the elbow (z = 1).
+    assert!(near(at(&scene, "tip"), [0.0, 0.0, 2.15]), "{:?}", at(&scene, "tip"));
+    sculta_cine::skin::pose(&mut scene, 24.0, 25.0);
+    assert!(near(at(&scene, "tip"), [0.0, -1.15, 1.0]), "{:?}", at(&scene, "tip"));
+    assert!(near(at(&scene, "base"), [0.0, 0.0, -0.1]), "unskinned and unanimated, the base stays");
+    // Two seconds in, the clip has come round to its start again.
+    sculta_cine::skin::pose(&mut scene, 24.0, 49.0);
+    assert!(near(at(&scene, "tip"), [0.0, 0.0, 2.15]), "{:?}", at(&scene, "tip"));
+    // Each frame renders its own pose.
+    let scene = sculta_cine::load_scene(&s, &data).expect("the rigged model loads");
+    assert_ne!(render_rgb(&s, &scene, 1), render_rgb(&s, &scene, 25));
+    assert_eq!(render_rgb(&s, &scene, 1), render_rgb(&s, &scene, 49));
+    // Holding instead of looping keeps the last pose.
+    let held = shot(&json.replace(r#"{"name": "bend"}"#, r#"{"name": "bend", "loop": false, "speed": 2}"#));
+    let mut scene = sculta_cine::load_scene(&held, &data).expect("the rigged model loads");
+    sculta_cine::skin::pose(&mut scene, 24.0, 200.0);
+    assert!(near(at(&scene, "tip"), [0.0, 0.0, 2.15]), "the clip ends at rest");
+    let missing = shot(&json.replace(r#""name": "bend""#, r#""name": "wave""#));
+    let err = sculta_cine::load_scene(&missing, &data).err().expect("an unknown clip is an error");
+    assert!(err.contains("wave") && err.contains("bend"), "{err}");
+}

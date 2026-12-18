@@ -1,0 +1,565 @@
+//! Animated models: a `.glb` read with its node tree, skins and one animation
+//! clip, so its parts can be re-posed for every frame. Skinned meshes follow
+//! their joints; other meshes follow their node.
+
+use crate::math::{self, norm, V3};
+use crate::shot::ClipRef;
+use crate::{Mat, Part, Scene};
+use serde_json::Value;
+use std::sync::Arc;
+
+/// Column-major 4x4, as glTF writes it: `m[col][row]`.
+type M4 = [[f32; 4]; 4];
+
+const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+fn mul(a: &M4, b: &M4) -> M4 {
+    let mut m = [[0.0; 4]; 4];
+    for (c, col) in m.iter_mut().enumerate() {
+        for (r, v) in col.iter_mut().enumerate() {
+            *v = (0..4).map(|k| a[k][r] * b[c][k]).sum();
+        }
+    }
+    m
+}
+
+fn point(m: &M4, p: V3) -> V3 {
+    [0, 1, 2].map(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r])
+}
+
+fn dir(m: &M4, d: V3) -> V3 {
+    [0, 1, 2].map(|r| m[0][r] * d[0] + m[1][r] * d[1] + m[2][r] * d[2])
+}
+
+/// Translation, rotation (x, y, z, w) and scale to a matrix.
+fn compose(t: V3, q: [f32; 4], s: V3) -> M4 {
+    let [x, y, z, w] = q;
+    let r = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
+        [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
+        [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ];
+    [
+        [r[0][0] * s[0], r[0][1] * s[0], r[0][2] * s[0], 0.0],
+        [r[1][0] * s[1], r[1][1] * s[1], r[1][2] * s[1], 0.0],
+        [r[2][0] * s[2], r[2][1] * s[2], r[2][2] * s[2], 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+/// glTF's Y-up to Sculta's Z-up, as the importer does it.
+fn zup(v: V3) -> V3 {
+    [v[0], -v[2], v[1]]
+}
+
+/// The `.glb`'s JSON and binary chunk.
+struct Glb<'a> {
+    json: Value,
+    bin: &'a [u8],
+}
+
+impl<'a> Glb<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+        let u32_at = |i: usize| bytes.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        if bytes.get(0..4) != Some(b"glTF") || u32_at(4) != Some(2) {
+            return Err("not a glTF 2.0 binary".into());
+        }
+        let jlen = u32_at(12).ok_or("truncated .glb")?;
+        let json: Value = serde_json::from_slice(bytes.get(20..20 + jlen).ok_or("truncated .glb")?).map_err(|e| e.to_string())?;
+        let at = 20 + jlen;
+        let bin = match u32_at(at) {
+            Some(blen) => bytes.get(at + 8..at + 8 + blen).ok_or("truncated .glb binary chunk")?,
+            None => &[][..],
+        };
+        Ok(Glb { json, bin })
+    }
+
+    fn get(&self, kind: &str, i: usize) -> Result<&Value, String> {
+        self.json[kind].get(i).ok_or_else(|| format!("{kind}[{i}] is missing"))
+    }
+
+    /// An accessor's elements as floats (normalised integers scaled to 0..1 or -1..1).
+    fn floats(&self, i: usize) -> Result<(Vec<f32>, usize), String> {
+        let acc = self.get("accessors", i)?;
+        if acc.get("sparse").is_some() {
+            return Err(format!("accessor {i}: sparse accessors are not read"));
+        }
+        let per = match acc["type"].as_str() {
+            Some("SCALAR") => 1,
+            Some("VEC2") => 2,
+            Some("VEC3") => 3,
+            Some("VEC4") => 4,
+            Some("MAT4") => 16,
+            t => return Err(format!("accessor {i}: type {t:?} is not read")),
+        };
+        let count = acc["count"].as_u64().unwrap_or(0) as usize;
+        let ty = acc["componentType"].as_u64().unwrap_or(0);
+        let size = match ty {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            5125 | 5126 => 4,
+            _ => return Err(format!("accessor {i}: component type {ty} is not read")),
+        };
+        let norm = acc["normalized"].as_bool().unwrap_or(false);
+        let Some(vi) = acc["bufferView"].as_u64() else { return Ok((vec![0.0; count * per], per)) };
+        let view = self.get("bufferViews", vi as usize)?;
+        if view["buffer"].as_u64().unwrap_or(0) != 0 {
+            return Err(format!("accessor {i}: only the .glb's own buffer is read"));
+        }
+        let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let stride = view["byteStride"].as_u64().map_or(per * size, |s| s as usize);
+        let mut out = Vec::with_capacity(count * per);
+        for e in 0..count {
+            for c in 0..per {
+                let o = start + e * stride + c * size;
+                let b = self.bin.get(o..o + size).ok_or_else(|| format!("accessor {i} runs past the binary chunk"))?;
+                let v = match ty {
+                    5126 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    5125 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
+                    5123 => {
+                        let v = u16::from_le_bytes([b[0], b[1]]) as f32;
+                        if norm { v / 65535.0 } else { v }
+                    }
+                    5122 => {
+                        let v = i16::from_le_bytes([b[0], b[1]]) as f32;
+                        if norm { (v / 32767.0).max(-1.0) } else { v }
+                    }
+                    5121 => {
+                        if norm { b[0] as f32 / 255.0 } else { b[0] as f32 }
+                    }
+                    _ => {
+                        let v = b[0] as i8 as f32;
+                        if norm { (v / 127.0).max(-1.0) } else { v }
+                    }
+                };
+                out.push(v);
+            }
+        }
+        Ok((out, per))
+    }
+
+    /// Integer indices (exact above 2^24, unlike [`Glb::floats`]).
+    fn indices(&self, i: usize) -> Result<Vec<u32>, String> {
+        let acc = self.get("accessors", i)?;
+        if acc["componentType"].as_u64() != Some(5125) {
+            return Ok(self.floats(i)?.0.into_iter().map(|v| v as u32).collect());
+        }
+        let count = acc["count"].as_u64().unwrap_or(0) as usize;
+        let vi = acc["bufferView"].as_u64().ok_or_else(|| format!("accessor {i} has no data"))? as usize;
+        let view = self.get("bufferViews", vi)?;
+        let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let b = self.bin.get(start..start + 4 * count).ok_or_else(|| format!("accessor {i} runs past the binary chunk"))?;
+        Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+}
+
+/// One animated property of one node.
+struct Channel {
+    node: usize,
+    /// 0 translation, 1 rotation, 2 scale.
+    path: u8,
+    times: Vec<f32>,
+    values: Vec<[f32; 4]>,
+    step: bool,
+}
+
+impl Channel {
+    fn at(&self, t: f32) -> [f32; 4] {
+        let n = self.times.len();
+        let k = self.times.partition_point(|&x| x <= t);
+        if k == 0 {
+            return self.values[0];
+        }
+        if k >= n || self.step {
+            return self.values[k.min(n) - 1];
+        }
+        let (t0, t1) = (self.times[k - 1], self.times[k]);
+        let u = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+        let (a, b) = (self.values[k - 1], self.values[k]);
+        if self.path == 1 {
+            slerp(a, b, u)
+        } else {
+            [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * u)
+        }
+    }
+}
+
+fn slerp(a: [f32; 4], mut b: [f32; 4], u: f32) -> [f32; 4] {
+    let mut d: f32 = (0..4).map(|i| a[i] * b[i]).sum();
+    if d < 0.0 {
+        b = b.map(|v| -v);
+        d = -d;
+    }
+    let (wa, wb) = if d > 0.9995 {
+        (1.0 - u, u)
+    } else {
+        let th = d.clamp(-1.0, 1.0).acos();
+        let s = th.sin();
+        (((1.0 - u) * th).sin() / s, (u * th).sin() / s)
+    };
+    let q = [0, 1, 2, 3].map(|i| wa * a[i] + wb * b[i]);
+    let l = q.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
+    q.map(|v| v / l)
+}
+
+/// A model's node tree, skins and chosen clip.
+pub struct Rig {
+    parent: Vec<Option<usize>>,
+    /// Rest translation, rotation and scale per node.
+    rest: Vec<(V3, [f32; 4], V3)>,
+    /// Nodes given as a matrix, which no clip may move.
+    fixed: Vec<Option<M4>>,
+    /// Parents before children.
+    order: Vec<usize>,
+    channels: Vec<Channel>,
+    duration: f32,
+    /// Per skin: its joints and their inverse bind matrices.
+    skins: Vec<(Vec<usize>, Vec<M4>)>,
+    clip: ClipRef,
+    /// The frame the clip starts on.
+    start: f32,
+    /// The file's contents, hashed (for `--changed`).
+    pub hash: u64,
+}
+
+impl Rig {
+    /// Clip seconds at frame time `f`.
+    fn time(&self, f: f32, fps: f32) -> f32 {
+        let t = (f - self.start) * self.clip.speed / fps.max(1e-3);
+        if self.duration <= 0.0 {
+            0.0
+        } else if self.clip.looped {
+            t.rem_euclid(self.duration)
+        } else {
+            t.clamp(0.0, self.duration)
+        }
+    }
+
+    /// Every node's model-space matrix at clip time `t`.
+    fn worlds(&self, t: f32) -> Vec<M4> {
+        let mut local: Vec<(V3, [f32; 4], V3)> = self.rest.clone();
+        for c in &self.channels {
+            let v = c.at(t);
+            let l = &mut local[c.node];
+            match c.path {
+                0 => l.0 = [v[0], v[1], v[2]],
+                1 => l.1 = v,
+                _ => l.2 = [v[0], v[1], v[2]],
+            }
+        }
+        let mut world = vec![IDENTITY; self.parent.len()];
+        for &n in &self.order {
+            let m = self.fixed[n].unwrap_or_else(|| compose(local[n].0, local[n].1, local[n].2));
+            world[n] = match self.parent[n] {
+                Some(p) => mul(&world[p], &m),
+                None => m,
+            };
+        }
+        world
+    }
+}
+
+/// A part that a rig poses, with its rest data per corner (glTF space).
+#[derive(Clone)]
+pub struct Posed {
+    pub part: usize,
+    pub rig: Arc<Rig>,
+    node: usize,
+    skin: Option<usize>,
+    pos: Vec<V3>,
+    nrm: Vec<V3>,
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f32; 4]>,
+}
+
+/// Read `bytes` as an animated model: one part per mesh node, posed at
+/// `frame`, and the record to pose them again later.
+pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: Option<String>, fps: f32, frame: f32) -> Result<(), String> {
+    let g = Glb::parse(bytes)?;
+    let nodes = g.json["nodes"].as_array().cloned().unwrap_or_default();
+    let n = nodes.len();
+    let mut parent = vec![None; n];
+    for (i, node) in nodes.iter().enumerate() {
+        for c in node["children"].as_array().into_iter().flatten() {
+            let c = c.as_u64().unwrap_or(u64::MAX) as usize;
+            if c >= n || parent[c].is_some() || c == i {
+                return Err(format!("node {i}: bad child {c}"));
+            }
+            parent[c] = Some(i);
+        }
+    }
+    let f3 = |v: &Value, d: V3| -> V3 { v.as_array().map_or(d, |a| [0, 1, 2].map(|k| a.get(k).and_then(Value::as_f64).map_or(d[k], |x| x as f32))) };
+    let rest = nodes
+        .iter()
+        .map(|nd| {
+            let r = nd["rotation"].as_array().map_or([0.0, 0.0, 0.0, 1.0], |a| [0, 1, 2, 3].map(|k| a.get(k).and_then(Value::as_f64).unwrap_or(if k == 3 { 1.0 } else { 0.0 }) as f32));
+            (f3(&nd["translation"], [0.0; 3]), r, f3(&nd["scale"], [1.0; 3]))
+        })
+        .collect();
+    let fixed = nodes
+        .iter()
+        .map(|nd| {
+            let a = nd["matrix"].as_array()?;
+            let v: Vec<f32> = a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect();
+            (v.len() == 16).then(|| [0, 1, 2, 3].map(|c| [0, 1, 2, 3].map(|r| v[c * 4 + r])))
+        })
+        .collect();
+    // Parents before children; a loop in the tree is an error.
+    let mut order = Vec::with_capacity(n);
+    let mut depth = vec![usize::MAX; n];
+    for i in 0..n {
+        let mut chain = vec![i];
+        while let Some(p) = parent[*chain.last().unwrap_or(&i)] {
+            if chain.len() > n {
+                return Err("the node tree has a loop".into());
+            }
+            chain.push(p);
+        }
+        depth[i] = chain.len();
+    }
+    order.extend(0..n);
+    order.sort_by_key(|&i| depth[i]);
+
+    let anims = g.json["animations"].as_array().cloned().unwrap_or_default();
+    let anim = match &clip.name {
+        Some(name) => Some(anims.iter().find(|a| a["name"].as_str() == Some(name)).ok_or_else(|| {
+            let names: Vec<&str> = anims.iter().filter_map(|a| a["name"].as_str()).collect();
+            format!("no animation `{name}` (it has {names:?})")
+        })?),
+        None => anims.first(),
+    };
+    let mut channels = Vec::new();
+    let mut duration = 0.0f32;
+    if let Some(a) = anim {
+        let samplers = a["samplers"].as_array().cloned().unwrap_or_default();
+        for ch in a["channels"].as_array().into_iter().flatten() {
+            let Some(node) = ch["target"]["node"].as_u64().map(|v| v as usize).filter(|&v| v < n) else { continue };
+            let path = match ch["target"]["path"].as_str() {
+                Some("translation") => 0,
+                Some("rotation") => 1,
+                Some("scale") => 2,
+                _ => continue,
+            };
+            let s = samplers.get(ch["sampler"].as_u64().unwrap_or(u64::MAX) as usize).ok_or("animation channel without a sampler")?;
+            let (times, _) = g.floats(s["input"].as_u64().ok_or("sampler without input")? as usize)?;
+            let (vals, per) = g.floats(s["output"].as_u64().ok_or("sampler without output")? as usize)?;
+            let interp = s["interpolation"].as_str().unwrap_or("LINEAR");
+            // Cubic splines store in-tangent, value, out-tangent per key: keep the values.
+            let (skip, off) = if interp == "CUBICSPLINE" { (3, 1) } else { (1, 0) };
+            let values: Vec<[f32; 4]> = (0..times.len())
+                .map(|k| {
+                    let b = (k * skip + off) * per;
+                    [0, 1, 2, 3].map(|c| if c < per { vals.get(b + c).copied().unwrap_or(0.0) } else { 0.0 })
+                })
+                .collect();
+            if times.is_empty() || values.len() != times.len() {
+                continue;
+            }
+            duration = duration.max(times[times.len() - 1]);
+            channels.push(Channel { node, path, times, values, step: interp == "STEP" });
+        }
+    }
+    let mut skins = Vec::new();
+    for s in g.json["skins"].as_array().into_iter().flatten() {
+        let joints: Vec<usize> = s["joints"].as_array().into_iter().flatten().map(|j| j.as_u64().unwrap_or(0) as usize).collect();
+        if joints.iter().any(|&j| j >= n) {
+            return Err("a skin names a node that is not there".into());
+        }
+        let inv = match s["inverseBindMatrices"].as_u64() {
+            Some(a) => {
+                let (v, _) = g.floats(a as usize)?;
+                v.chunks_exact(16).map(|m| [0, 1, 2, 3].map(|c| [0, 1, 2, 3].map(|r| m[c * 4 + r]))).collect()
+            }
+            None => vec![IDENTITY; joints.len()],
+        };
+        if inv.len() < joints.len() {
+            return Err("a skin has fewer inverse bind matrices than joints".into());
+        }
+        skins.push((joints, inv));
+    }
+    let rig = Arc::new(Rig {
+        parent,
+        rest,
+        fixed,
+        order,
+        channels,
+        duration,
+        skins,
+        clip: clip.clone(),
+        start,
+        hash: crate::keys::Fnv::default().bytes(bytes).finish(),
+    });
+
+    // Materials, shared by every part of the model.
+    let mats = g.json["materials"].as_array().cloned().unwrap_or_default();
+    let mat_base = scene.mats.len() as u32;
+    for m in &mats {
+        let pbr = &m["pbrMetallicRoughness"];
+        let base = pbr["baseColorFactor"].as_array().map_or([1.0; 4], |a| [0, 1, 2, 3].map(|k| a.get(k).and_then(Value::as_f64).unwrap_or(1.0) as f32));
+        let strength = m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap_or(1.0) as f32;
+        scene.mats.push(Mat {
+            name: m["name"].as_str().unwrap_or("default").to_string(),
+            base: [base[0], base[1], base[2]],
+            alpha: if m["alphaMode"].as_str() == Some("BLEND") { base[3].clamp(0.0, 1.0) } else { 1.0 },
+            metallic: pbr["metallicFactor"].as_f64().unwrap_or(1.0) as f32,
+            roughness: pbr["roughnessFactor"].as_f64().unwrap_or(1.0) as f32,
+            emissive: math::scale(f3(&m["emissiveFactor"], [0.0; 3]), strength),
+            double_sided: m["doubleSided"].as_bool().unwrap_or(false),
+            maps: None,
+            procedural: None,
+            fade: None,
+        });
+    }
+    // Primitives without a material, or a model without any, get the default.
+    let fallback = mat_base;
+    if mats.is_empty() {
+        scene.mats.push(Mat {
+            name: "default".into(),
+            base: [0.6, 0.62, 0.66],
+            alpha: 1.0,
+            metallic: 0.0,
+            roughness: 0.6,
+            emissive: [0.0; 3],
+            double_sided: false,
+            maps: None,
+            procedural: None,
+            fade: None,
+        });
+    }
+    let first = scene.posed.len();
+    for (ni, node) in nodes.iter().enumerate() {
+        let Some(mi) = node["mesh"].as_u64() else { continue };
+        let mesh = g.get("meshes", mi as usize)?;
+        let skin = node["skin"].as_u64().map(|s| s as usize);
+        if skin.is_some_and(|s| s >= rig.skins.len()) {
+            return Err(format!("node {ni}: skin is not there"));
+        }
+        let name = node["name"].as_str().or_else(|| mesh["name"].as_str()).map_or_else(|| format!("node{ni}"), str::to_string);
+        let mut posed = Posed { part: scene.parts.len(), rig: Arc::clone(&rig), node: ni, skin, pos: Vec::new(), nrm: Vec::new(), joints: Vec::new(), weights: Vec::new() };
+        let (mut uv, mut tri_mat) = (Vec::new(), Vec::new());
+        for prim in mesh["primitives"].as_array().into_iter().flatten() {
+            if prim["mode"].as_u64().unwrap_or(4) != 4 {
+                continue;
+            }
+            let at = |k: &str| prim["attributes"][k].as_u64().map(|v| v as usize);
+            let Some(pa) = at("POSITION") else { continue };
+            let (p, _) = g.floats(pa)?;
+            let count = p.len() / 3;
+            let v3 = |v: &[f32], i: usize| [v[3 * i], v[3 * i + 1], v[3 * i + 2]];
+            let nrm = at("NORMAL").map(|a| g.floats(a)).transpose()?.map(|x| x.0);
+            let tex = at("TEXCOORD_0").map(|a| g.floats(a)).transpose()?.map(|x| x.0);
+            let (jw, ww) = match (skin, at("JOINTS_0"), at("WEIGHTS_0")) {
+                (Some(_), Some(j), Some(w)) => (Some(g.floats(j)?.0), Some(g.floats(w)?.0)),
+                _ => (None, None),
+            };
+            let idx = match prim["indices"].as_u64() {
+                Some(a) => g.indices(a as usize)?,
+                None => (0..count as u32).collect(),
+            };
+            let pm = prim["material"].as_u64().map_or(fallback, |m| mat_base + (m as u32).min(mats.len().max(1) as u32 - 1));
+            for t in idx.chunks_exact(3) {
+                if t.iter().any(|&i| i as usize >= count) {
+                    return Err(format!("mesh {mi}: an index is past the end of its vertices"));
+                }
+                let c = [0, 1, 2].map(|k| v3(&p, t[k] as usize));
+                let face = norm(math::cross(math::sub(c[1], c[0]), math::sub(c[2], c[0])));
+                for &i in t {
+                    let i = i as usize;
+                    posed.pos.push(v3(&p, i));
+                    posed.nrm.push(nrm.as_ref().map_or(face, |nv| norm(v3(nv, i))));
+                    uv.push(tex.as_ref().map_or([0.0; 2], |tv| [tv[2 * i], tv[2 * i + 1]]));
+                    if let (Some(j), Some(w)) = (&jw, &ww) {
+                        posed.joints.push([0, 1, 2, 3].map(|k| j[4 * i + k] as u16));
+                        let wt = [0, 1, 2, 3].map(|k| w[4 * i + k]);
+                        let sum: f32 = wt.iter().sum();
+                        posed.weights.push(if sum > 1e-6 { wt.map(|v| v / sum) } else { [1.0, 0.0, 0.0, 0.0] });
+                    }
+                }
+                tri_mat.push(pm);
+            }
+        }
+        if posed.pos.is_empty() {
+            continue;
+        }
+        if !posed.joints.is_empty() && posed.joints.len() != posed.pos.len() {
+            // Some primitives were skinned and some not: follow the node instead.
+            posed.joints.clear();
+            posed.weights.clear();
+            posed.skin = None;
+        }
+        if posed.joints.is_empty() {
+            posed.skin = None;
+        }
+        let ntri = tri_mat.len();
+        scene.parts.push(Arc::new(Part {
+            name,
+            group: group.clone(),
+            pos: Vec::new(),
+            nrm: Vec::new(),
+            uv,
+            tan: vec![[1.0, 0.0, 0.0]; ntri],
+            tan_w: vec![1.0; ntri],
+            uv_density: vec![0.0; ntri],
+            tri_mat,
+            center: [0.0; 3],
+            radius: 0.0,
+            lo: [0.0; 3],
+            hi: [0.0; 3],
+        }));
+        scene.posed.push(posed);
+    }
+    pose_range(scene, first, fps, frame);
+    Ok(())
+}
+
+/// Pose every animated part for frame time `f`.
+pub fn pose(scene: &mut Scene, fps: f32, f: f32) {
+    pose_range(scene, 0, fps, f);
+}
+
+fn pose_range(scene: &mut Scene, from: usize, fps: f32, f: f32) {
+    let mut cache: Vec<(*const Rig, Vec<M4>)> = Vec::new();
+    for k in from..scene.posed.len() {
+        let p = &scene.posed[k];
+        let key = Arc::as_ptr(&p.rig);
+        let wi = match cache.iter().position(|(r, _)| *r == key) {
+            Some(i) => i,
+            None => {
+                cache.push((key, p.rig.worlds(p.rig.time(f, fps))));
+                cache.len() - 1
+            }
+        };
+        let world = &cache[wi].1;
+        // Copy-on-write: a copy of the scene re-poses its own parts only.
+        let part = Arc::make_mut(&mut scene.parts[p.part]);
+        part.pos.clear();
+        part.nrm.clear();
+        match p.skin {
+            Some(s) => {
+                let (joints, inv) = &p.rig.skins[s];
+                let mats: Vec<M4> = joints.iter().zip(inv).map(|(&j, ib)| mul(&world[j], ib)).collect();
+                for ((&rp, &rn), (j, w)) in p.pos.iter().zip(&p.nrm).zip(p.joints.iter().zip(&p.weights)) {
+                    let (mut q, mut n) = ([0.0; 3], [0.0; 3]);
+                    for c in 0..4 {
+                        if w[c] <= 0.0 {
+                            continue;
+                        }
+                        let Some(m) = mats.get(j[c] as usize) else { continue };
+                        q = math::add(q, math::scale(point(m, rp), w[c]));
+                        n = math::add(n, math::scale(dir(m, rn), w[c]));
+                    }
+                    part.pos.push(zup(q));
+                    part.nrm.push(zup(norm(n)));
+                }
+            }
+            None => {
+                let m = &world[p.node];
+                for (&rp, &rn) in p.pos.iter().zip(&p.nrm) {
+                    part.pos.push(zup(point(m, rp)));
+                    part.nrm.push(zup(norm(dir(m, rn))));
+                }
+            }
+        }
+        crate::refresh(part);
+    }
+}

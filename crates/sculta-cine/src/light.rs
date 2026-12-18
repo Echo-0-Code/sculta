@@ -40,7 +40,7 @@ const TILE: usize = 64;
 /// What can throw and catch shadows in one frame.
 pub(crate) struct Casters<'a> {
     pub scene: &'a Scene,
-    pub welded: &'a [Welded],
+    pub welded: &'a [std::sync::Arc<Welded>],
     pub view: &'a View,
     /// Tangents of the half angles of view.
     pub tan: [f32; 2],
