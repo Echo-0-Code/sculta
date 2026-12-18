@@ -361,3 +361,21 @@ fn light_settings_are_checked() {
     assert!(bad(r#"{"type": "point", "pos": [0, 0, 5], "angle": 30, "energy": 1}"#).contains("angle"));
     assert!(bad(r#"{"type": "sun", "dir": [0, 0, -1], "range": 3, "energy": 1}"#).contains("range"));
 }
+
+#[test]
+fn vertex_colours_tint_the_base_colour() {
+    let s = shot(SHOT);
+    let plain = cube_scene();
+    let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+    for f in &mut mesh.faces {
+        f.colors = vec![[1.0, 0.1, 0.1, 1.0]; f.verts.len()];
+    }
+    let mut painted = Scene::new();
+    painted.add_mesh("cube", Some("mover".into()), &mesh);
+    let at = |rgb: &[u8]| px(rgb, 64, 32, 24);
+    let (a, b) = (at(&render_rgb(&s, &plain, 1)), at(&render_rgb(&s, &painted, 1)));
+    assert!(a[0].abs_diff(a[1]) < 8, "unpainted cube is grey: {a:?}");
+    assert!(b[0] > 40 && 2 * b[0] as u32 > 3 * b[1] as u32 && b[1] < a[1], "painted cube is red: {b:?} vs {a:?}");
+    let key = |sc: &Scene| sculta_cine::Renderer::bare(&s, sc).frame_key(1);
+    assert_ne!(key(&plain), key(&painted), "paint changes the frame key");
+}

@@ -28,6 +28,24 @@ fn write_stdout_line(line: &str) -> bool {
 }
 
 const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--max-statements N] [--max-macro-calls N]";
+const SHOT_HELP: &str = r#"OPTIONS:
+  --out, -o PATTERN    Frame paths; %04d or #### is the frame number
+  --frames A..B|N,..   Frames to render (default: the shot's "frames" range)
+  --threads N          Worker threads (default: all cores); with fewer frames than threads,
+                       each frame is split into bands
+  --changed            Skip frames whose inputs are unchanged and whose file exists
+                       (per-frame keys are kept in a keys file beside the frames)
+  --draft              2 samples and shadow maps of at most 1024, for look checks
+  --timings            CPU time per stage (shadows, raster, ao, shade, ...), per frame and on average
+  --compare PATTERN    After rendering, PSNR, worst pixel and share of pixels >4 levels off
+                       against the same frame of PATTERN
+
+SHOT FILE KEYS (docs/shot.md):
+  width height fps frames root background models groups cameras cull
+  world lights shadows materials post samples shutter ao fog
+  shading              "adaptive" (default): reuse a spot's colour across sub-frames once they agree;
+                       "full": shade every sub-frame (exact, slower; use it for references)"#;
+
 const POSE_OPTIONS: &str = "[--rig rig.json] [--pose NAME|FILE[,..]] [--time T[,..] | --frames N] [--cols N]";
 const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso|uv]";
 
@@ -44,7 +62,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
-        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N] [--threads N]".into(),
+        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--timings] [--compare PATTERN]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -152,7 +170,8 @@ fn main() {
     if cmd == "help" || (!matches!(cmd, "--version" | "-V") && help_flag) {
         let topic = if cmd == "help" { &args[1] } else { cmd };
         let usage = command_usage(topic).unwrap_or_else(|| unknown_command(topic));
-        write_stdout_line(&format!("USAGE:\n  {usage}\n\n  -h, --help  Print this help"));
+        let extra = if topic == "shot" { format!("\n\n{SHOT_HELP}") } else { String::new() };
+        write_stdout_line(&format!("USAGE:\n  {usage}{extra}\n\n  -h, --help  Print this help"));
         return;
     }
 
