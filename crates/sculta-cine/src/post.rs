@@ -4,9 +4,39 @@
 use crate::math::V3;
 use crate::shot::Post;
 
+/// Run `f(first_row, rows)` over `buf`, an image `w` items wide, split into
+/// bands of rows on up to `threads` threads. Each row is written by exactly one
+/// call, so the result does not depend on the thread count.
+pub(crate) fn par_rows<T: Send>(buf: &mut [T], w: usize, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let h = buf.len() / w.max(1);
+    // Below this many items a band is not worth a thread.
+    const MIN: usize = 16 * 1024;
+    let n = threads.min(h).min(buf.len() / MIN).max(1);
+    if n == 1 {
+        f(0, buf);
+        return;
+    }
+    std::thread::scope(|s| {
+        let mut rest = buf;
+        let mut top = 0;
+        for k in 0..n {
+            let rows = h * (k + 1) / n - h * k / n;
+            let (band, tail) = rest.split_at_mut(rows * w);
+            rest = tail;
+            let f = &f;
+            if k + 1 == n {
+                f(top, band);
+            } else {
+                s.spawn(move || f(top, band));
+            }
+            top += rows;
+        }
+    });
+}
+
 /// Add a soft glow around values above `threshold`: a half-resolution
 /// mip pyramid of the bright pass, blurred and summed back up.
-pub fn bloom(hdr: &mut [V3], w: usize, h: usize, post: &Post, scratch: &mut Vec<Vec<V3>>) {
+pub fn bloom(hdr: &mut [V3], w: usize, h: usize, post: &Post, scratch: &mut Vec<Vec<V3>>, threads: usize) {
     let Some(b) = &post.bloom else { return };
     if b.strength <= 0.0 {
         return;
@@ -26,24 +56,27 @@ pub fn bloom(hdr: &mut [V3], w: usize, h: usize, post: &Post, scratch: &mut Vec<
         let l0 = &mut scratch[0];
         l0.clear();
         l0.resize(lw * lh, [0.0; 3]);
-        for y in 0..lh {
-            for x in 0..lw {
-                let mut acc = [0.0; 3];
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let c = hdr[(2 * y + dy).min(h - 1) * w + (2 * x + dx).min(w - 1)];
-                    let m = c[0].max(c[1]).max(c[2]);
-                    // Soft knee so the glow fades in rather than switching on.
-                    let knee = b.threshold * 0.5;
-                    let s = (m - b.threshold + knee).clamp(0.0, 2.0 * knee);
-                    let s = (s * s / (4.0 * knee + 1e-5)).max(m - b.threshold);
-                    let k = if m > 1e-5 { s.max(0.0) / m } else { 0.0 };
-                    for i in 0..3 {
-                        acc[i] += 0.25 * c[i] * k;
+        let src: &[V3] = hdr;
+        par_rows(l0, lw, threads, |top, l0| {
+            for (y, row) in l0.chunks_exact_mut(lw).enumerate().map(|(r, row)| (top + r, row)) {
+                for (x, out) in row.iter_mut().enumerate() {
+                    let mut acc = [0.0; 3];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let c = src[(2 * y + dy).min(h - 1) * w + (2 * x + dx).min(w - 1)];
+                        let m = c[0].max(c[1]).max(c[2]);
+                        // Soft knee so the glow fades in rather than switching on.
+                        let knee = b.threshold * 0.5;
+                        let s = (m - b.threshold + knee).clamp(0.0, 2.0 * knee);
+                        let s = (s * s / (4.0 * knee + 1e-5)).max(m - b.threshold);
+                        let k = if m > 1e-5 { s.max(0.0) / m } else { 0.0 };
+                        for i in 0..3 {
+                            acc[i] += 0.25 * c[i] * k;
+                        }
                     }
+                    *out = acc;
                 }
-                l0[y * lw + x] = acc;
             }
-        }
+        });
     }
     for li in 1..dims.len() {
         let (pw, ph) = dims[li - 1];
@@ -70,35 +103,37 @@ pub fn bloom(hdr: &mut [V3], w: usize, h: usize, post: &Post, scratch: &mut Vec<
     let tmp_i = dims.len();
     for (li, &(lw, lh)) in dims.iter().enumerate() {
         let (lv, rest) = scratch.split_at_mut(tmp_i);
-        blur(&mut lv[li], &mut rest[0], lw, lh);
+        blur(&mut lv[li], &mut rest[0], lw, lh, threads);
     }
     for li in (1..dims.len()).rev() {
         let (lw, lh) = dims[li];
         let (pw, ph) = dims[li - 1];
         let (lo, hi) = scratch.split_at_mut(li);
         let (src, dst) = (&hi[0], &mut lo[li - 1]);
-        for y in 0..ph {
-            for x in 0..pw {
-                let c = sample(src, lw, lh, (x as f32 + 0.5) * lw as f32 / pw as f32, (y as f32 + 0.5) * lh as f32 / ph as f32);
-                let d = &mut dst[y * pw + x];
-                for i in 0..3 {
-                    d[i] += c[i];
+        par_rows(dst, pw, threads, |top, dst| {
+            for (y, row) in dst.chunks_exact_mut(pw).enumerate().map(|(r, row)| (top + r, row)) {
+                for (x, d) in row.iter_mut().enumerate() {
+                    let c = sample(src, lw, lh, (x as f32 + 0.5) * lw as f32 / pw as f32, (y as f32 + 0.5) * lh as f32 / ph as f32);
+                    for i in 0..3 {
+                        d[i] += c[i];
+                    }
                 }
             }
-        }
+        });
     }
     let (lw, lh) = dims[0];
     let norm = b.strength / dims.len() as f32;
     let g = &scratch[0];
-    for y in 0..h {
-        for x in 0..w {
-            let c = sample(g, lw, lh, (x as f32 + 0.5) * 0.5, (y as f32 + 0.5) * 0.5);
-            let d = &mut hdr[y * w + x];
-            for i in 0..3 {
-                d[i] += c[i] * norm * b.tint[i];
+    par_rows(hdr, w, threads, |top, hdr| {
+        for (y, row) in hdr.chunks_exact_mut(w).enumerate().map(|(r, row)| (top + r, row)) {
+            for (x, d) in row.iter_mut().enumerate() {
+                let c = sample(g, lw, lh, (x as f32 + 0.5) * 0.5, (y as f32 + 0.5) * 0.5);
+                for i in 0..3 {
+                    d[i] += c[i] * norm * b.tint[i];
+                }
             }
         }
-    }
+    });
 }
 
 fn sample(img: &[V3], w: usize, h: usize, x: f32, y: f32) -> V3 {
@@ -113,37 +148,43 @@ fn sample(img: &[V3], w: usize, h: usize, x: f32, y: f32) -> V3 {
 }
 
 /// Separable 9-tap binomial blur.
-fn blur(img: &mut [V3], tmp: &mut Vec<V3>, w: usize, h: usize) {
+fn blur(img: &mut [V3], tmp: &mut Vec<V3>, w: usize, h: usize, threads: usize) {
     const K: [f32; 9] = [1.0, 8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0];
     const S: f32 = 256.0;
     tmp.clear();
     tmp.resize(w * h, [0.0; 3]);
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0; 3];
-            for (i, k) in K.iter().enumerate() {
-                let xx = (x as isize + i as isize - 4).clamp(0, w as isize - 1) as usize;
-                let c = img[y * w + xx];
-                for j in 0..3 {
-                    acc[j] += c[j] * k;
+    let src: &[V3] = img;
+    par_rows(tmp, w, threads, |top, tmp| {
+        for (y, row) in tmp.chunks_exact_mut(w).enumerate().map(|(r, row)| (top + r, row)) {
+            for (x, out) in row.iter_mut().enumerate() {
+                let mut acc = [0.0; 3];
+                for (i, k) in K.iter().enumerate() {
+                    let xx = (x as isize + i as isize - 4).clamp(0, w as isize - 1) as usize;
+                    let c = src[y * w + xx];
+                    for j in 0..3 {
+                        acc[j] += c[j] * k;
+                    }
                 }
+                *out = acc.map(|v| v / S);
             }
-            tmp[y * w + x] = acc.map(|v| v / S);
         }
-    }
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0; 3];
-            for (i, k) in K.iter().enumerate() {
-                let yy = (y as isize + i as isize - 4).clamp(0, h as isize - 1) as usize;
-                let c = tmp[yy * w + x];
-                for j in 0..3 {
-                    acc[j] += c[j] * k;
+    });
+    let tmp: &[V3] = tmp;
+    par_rows(img, w, threads, |top, img| {
+        for (y, row) in img.chunks_exact_mut(w).enumerate().map(|(r, row)| (top + r, row)) {
+            for (x, out) in row.iter_mut().enumerate() {
+                let mut acc = [0.0; 3];
+                for (i, k) in K.iter().enumerate() {
+                    let yy = (y as isize + i as isize - 4).clamp(0, h as isize - 1) as usize;
+                    let c = tmp[yy * w + x];
+                    for j in 0..3 {
+                        acc[j] += c[j] * k;
+                    }
                 }
+                *out = acc.map(|v| v / S);
             }
-            img[y * w + x] = acc.map(|v| v / S);
         }
-    }
+    });
 }
 
 /// Columns of AgX's inset matrix (Blender's AgX, as fitted by Wrensch).
@@ -370,7 +411,7 @@ pub fn flare(hdr: &mut [V3], w: usize, h: usize, post: &Post, scratch: &mut Vec<
         }
         let mut tmp = Vec::new();
         for _ in 0..2 {
-            blur(ghost, &mut tmp, lw, lh);
+            blur(ghost, &mut tmp, lw, lh, 1);
         }
     }
     let (sk, gk) = (fl.strength, fl.ghosts);

@@ -368,6 +368,23 @@ fn a_frame_split_into_bands_matches_one_thread() {
 }
 
 #[test]
+fn post_split_into_bands_matches_one_thread() {
+    let scene = corner_scene();
+    // Big enough that bloom, focus blur and tone mapping (with lens effects and grain) are split between threads.
+    let s = shot(
+        &CORNER
+            .replace(r#""width": 160, "height": 120"#, r#""width": 480, "height": 360, "samples": 2"#)
+            .replace(r#""target": [0, 0, -0.5]"#, r#""target": [0, 0, -0.5], "focus": 6, "aperture": 0.4"#)
+            .replacen('{', r#"{"post": {"view": "agx", "bloom": {"strength": 0.8, "threshold": 0.3},
+                "vignette": 0.3, "chromatic": 1.5, "grain": 0.06, "flare": {"strength": 0.5, "threshold": 1.0}},"#, 1),
+    );
+    let one = render_rgb(&s, &scene, 1);
+    for threads in [3, 8] {
+        assert_eq!(sculta_cine::render_rgb_on(&s, &scene, 1, threads), one, "{threads} threads");
+    }
+}
+
+#[test]
 fn frame_keys_follow_what_the_frame_shows() {
     let mut scene = corner_scene();
     scene.add_mesh("faraway", Some("far".into()), &sculta_core::primitives::make_box(1.0, 1.0, 1.0, 0));

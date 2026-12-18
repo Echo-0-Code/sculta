@@ -999,9 +999,9 @@ impl<'a> Renderer<'a> {
         let cam = self.shot.camera_at(f);
         if let (Some(focus), Some(aperture)) = (&cam.focus, &cam.aperture) {
             // Depth is the last sub-frame's, within a pixel of the average.
-            atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof);
+            atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof, threads);
         }
-        self.resolve(t, f, frame.look.exposure);
+        self.resolve(t, f, frame.look.exposure, threads);
         t.time.lap(Stage::Post, &mut clock);
         Ok(())
     }
@@ -1470,22 +1470,25 @@ impl<'a> Renderer<'a> {
     }
 
     /// HDR to 8-bit sRGB.
-    fn resolve(&self, t: &mut Canvas, f: i32, exposure: f32) {
+    fn resolve(&self, t: &mut Canvas, f: i32, exposure: f32, threads: usize) {
         let post = &self.shot.post;
-        post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom);
+        post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom, threads);
         post::flare(&mut t.hdr, t.w, t.h, post, &mut t.flare);
         post::lens(&mut t.hdr, t.w, t.h, post, f as f32, &mut t.dof);
         let grain = post::Grain::at(post, f);
-        for (i, (o, c)) in t.rgb.chunks_exact_mut(3).zip(&t.hdr).enumerate() {
-            let d = post::to_display(*c, post, exposure);
-            let mut s = d.map(linear_to_srgb);
-            if let Some(g) = &grain {
-                s = g.apply(s, i % t.w, i / t.w);
+        let (hdr, w) = (&t.hdr, t.w);
+        post::par_rows(&mut t.rgb, 3 * w, threads, |top, rgb| {
+            for (i, (o, c)) in rgb.chunks_exact_mut(3).zip(&hdr[top * w..]).enumerate() {
+                let d = post::to_display(*c, post, exposure);
+                let mut s = d.map(linear_to_srgb);
+                if let Some(g) = &grain {
+                    s = g.apply(s, i % w, top + i / w);
+                }
+                for k in 0..3 {
+                    o[k] = (s[k] * 255.0 + 0.5) as u8;
+                }
             }
-            for k in 0..3 {
-                o[k] = (s[k] * 255.0 + 0.5) as u8;
-            }
-        }
+        });
     }
 }
 
