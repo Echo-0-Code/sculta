@@ -319,6 +319,61 @@ fn frame_keys_follow_what_the_frame_shows() {
 }
 
 #[test]
+fn particles_drift_downwind_and_fade_with_age() {
+    let s = shot(&CORNER.replacen(
+        '{',
+        r#"{"fps": 24, "particles": [{"pos": [0, 0, 0], "frames": [10, 100], "rate": 2, "life": 48,
+            "wind": [2, 0, 0], "drag": 1, "lift": 0.5, "size": [0.1, 0.5], "alpha": [0.6, 0]}],"#,
+        1,
+    ));
+    assert!(sculta_cine::particles::at(&s, 9.0).is_empty(), "nothing before the first birth");
+    let puffs = sculta_cine::particles::at(&s, 80.0);
+    assert_eq!(puffs.len(), 96, "rate x life puffs are alive");
+    // Births run oldest first: each later puff is less far downwind and more
+    // opaque (bar the newest, still fading in).
+    for w in puffs[..puffs.len() - 5].windows(2) {
+        assert!(w[0].pos[0] > w[1].pos[0] && w[0].pos[2] > w[1].pos[2], "older puffs are further downwind and higher");
+        assert!(w[0].alpha <= w[1].alpha);
+    }
+    assert!(puffs.iter().all(|p| p.pos[1].abs() < 1e-6), "no spread, no turbulence: they stay in the wind's plane");
+    // Close to the wind speed after two seconds of drag.
+    let old = &puffs[0];
+    assert!(old.pos[0] > 2.0 && old.pos[0] < 4.0, "{:?}", old.pos);
+}
+
+#[test]
+fn particles_hide_behind_surfaces_and_ride_their_group() {
+    let scene = corner_scene();
+    let clean = render_rgb(&shot(CORNER), &scene, 1);
+    // A big, dense cloud just behind the box from the camera.
+    let cloud = render_rgb(
+        &shot(&CORNER.replacen(
+            '{',
+            r#"{"particles": [{"pos": [-2.5, 0, 0.5], "frames": [-5, -5], "rate": 1, "life": 10, "size": [1.4, 1.4],
+                "alpha": [1, 1], "color": [[0.9, 0.1, 0.1], [0.9, 0.1, 0.1]]}],"#,
+            1,
+        )),
+        &scene,
+        1,
+    );
+    let changed = |x: usize, y: usize| px(&clean, 160, x, y) != px(&cloud, 160, x, y);
+    assert_eq!(px(&clean, 160, 80, 65), px(&cloud, 160, 80, 65), "the box hides the cloud");
+    let around = (0..160).flat_map(|x| (0..40).map(move |y| (x, y))).filter(|&(x, y)| changed(x, y)).count();
+    assert!(around > 50, "the cloud shows above the box: {around}");
+    // On a group moving 1 m a frame along x, each puff starts where the group was at its birth.
+    let s = shot(&CORNER.replacen(
+        '{',
+        r#"{"fps": 24, "particles": [{"group": "mover", "pos": [0, 0, 0], "frames": [1, 10], "rate": 1, "life": 20, "drag": 0, "size": [0.1, 0.1]}],"#,
+        1,
+    ).replace(r#""mover": {}"#, r#""mover": {"loc": [[1, [0, 0, 0]], [11, [10, 0, 0]]]}"#));
+    let xs: Vec<f32> = sculta_cine::particles::at(&s, 10.0).iter().map(|p| p.pos[0]).collect();
+    assert_eq!(xs.len(), 10);
+    for (k, x) in xs.iter().enumerate() {
+        assert!((x - k as f32).abs() < 1e-3, "puff {k} at {x}");
+    }
+}
+
+#[test]
 fn decals_stain_the_surfaces_they_face_within_reach() {
     let scene = corner_scene();
     let render = |decals: &str| render_rgb(&shot(&CORNER.replacen('{', &format!(r#"{{"decals": [{decals}],"#), 1)), &scene, 1);

@@ -11,6 +11,7 @@ mod decal;
 pub mod light;
 pub mod keys;
 pub mod math;
+pub mod particles;
 pub mod post;
 mod reuse;
 pub mod shot;
@@ -564,6 +565,8 @@ pub(crate) struct Sub {
     pub view: View,
     pub xf: Vec<Xform>,
     pub seen: Vec<bool>,
+    /// Particles alive at this sub-frame's time.
+    pub puffs: Vec<particles::Puff>,
 }
 
 /// How far a part is, in a sub-frame, from where the frame's middle view has it.
@@ -751,7 +754,8 @@ impl<'a> Renderer<'a> {
         let view = view_at_time(self.shot, f, time, jitter);
         let xf = self.part_xforms(time);
         let seen = self.seen(&view, &xf, look);
-        Sub { view, xf, seen }
+        let puffs = if self.shot.particles.is_empty() { Vec::new() } else { particles::at(self.shot, time) };
+        Sub { view, xf, seen, puffs }
     }
 
     /// Everything the bands of frame `f` share. Lights and shadow maps are
@@ -877,6 +881,7 @@ impl<'a> Renderer<'a> {
             self.splat_stars(view, frame, t);
             t.time.lap(Stage::Stars, &mut clock);
             self.translucent_pass(view, &s.xf, &frame.lights, &frame.look, t);
+            particle_pass(view, &s.puffs, &frame.lights, &frame.look, t);
             t.time.lap(Stage::Translucent, &mut clock);
             let span = t.span();
             for (a, c) in t.accum[span.clone()].iter_mut().zip(&t.hdr[span]) {
@@ -1516,6 +1521,86 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
     let g = scale(xp.dir(g), 1.0 / unit);
     let tangential = sub(g, scale(n, dot(n, g)));
     (base, norm(sub(n, scale(tangential, pr.bump))))
+}
+
+/// Blend the puffs over `t`, far to near. Each is a soft disc facing the
+/// camera, lit once at its centre (shadows included), with a noise grain, and
+/// thinned where it passes into the surfaces behind it.
+fn particle_pass(view: &View, puffs: &[particles::Puff], lights: &[light::FrameLight], look: &Look, t: &mut Target) {
+    if puffs.is_empty() {
+        return;
+    }
+    let to_view = |p: V3| {
+        let d = sub(p, view.eye);
+        [dot(d, view.right), dot(d, view.up), dot(d, view.fwd)]
+    };
+    let mut order: Vec<(f32, usize)> = puffs
+        .iter()
+        .enumerate()
+        .map(|(k, p)| (to_view(p.pos)[2], k))
+        .filter(|&(z, k)| z > view.near + puffs[k].radius * 0.5)
+        .collect();
+    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    for (z, k) in order {
+        let p = &puffs[k];
+        let c = to_view(p.pos);
+        let (sx, sy) = (view.cx + c[0] * view.focal / z, view.cy - c[1] * view.focal / z);
+        let px = p.radius * view.focal / z;
+        // Below a pixel or so, draw a pixel-sized disc with the same coverage.
+        let (reach, thin) = if px < 0.75 { (0.75, (px / 0.75).powi(2)) } else { (px, 1.0) };
+        let x0 = (sx - reach).floor().max(0.0) as usize;
+        let y0 = (sy - reach).floor().max(0.0) as usize;
+        let x1 = ((sx + reach).ceil() as isize).min(t.w as isize - 1);
+        let y1 = ((sy + reach).ceil() as isize).min(t.h as isize - 1);
+        if x1 < x0 as isize || y1 < y0 as isize || p.alpha * thin <= 1e-4 {
+            continue;
+        }
+        let mut col = math::mul(p.color, add(look.ambient, scatter(p.pos, lights)));
+        col = add(col, scale(p.color, p.glow));
+        if let Some(fog) = &look.fog {
+            let d = sub(p.pos, view.eye);
+            col = fog.apply(col, view.eye, norm(d), math::len(d));
+        }
+        let seed = p.id as f32 * 0.618;
+        for y in y0..=y1 as usize {
+            for x in x0..=x1 as usize {
+                let (dx, dy) = ((x as f32 + 0.5 - sx) / reach, (y as f32 + 0.5 - sy) / reach);
+                let d2 = dx * dx + dy * dy;
+                if d2 >= 1.0 {
+                    continue;
+                }
+                let i = y * t.w + x;
+                // The share of the puff's depth through this pixel that is in front of the surface.
+                let half = p.radius * (1.0 - d2).sqrt();
+                let behind = if t.inv_z[i] > 0.0 { 1.0 / t.inv_z[i] } else { f32::INFINITY };
+                let front = ((behind - (z - half)) / (2.0 * half).max(1e-4)).clamp(0.0, 1.0);
+                if front <= 0.0 {
+                    continue;
+                }
+                let grain = 0.45 + 1.1 * particles::grain(1.6 * dx + seed, 1.6 * dy + 0.37 * seed);
+                let a = (p.alpha * thin * (1.0 - d2) * (1.0 - d2) * front * grain).min(1.0);
+                t.hdr[i] = add(scale(t.hdr[i], 1.0 - a), scale(col, a));
+            }
+        }
+    }
+}
+
+/// Light a puff takes from the lamps and suns, shadows included, as a dull
+/// sphere: half the light a face turned square to it would get.
+fn scatter(p: V3, lights: &[light::FrameLight]) -> V3 {
+    let mut e = [0.0; 3];
+    for l in lights {
+        let (dir, rgb) = if l.point {
+            let d = sub(l.vec, p);
+            let r2 = dot(d, d).max(1e-4);
+            (scale(d, 1.0 / r2.sqrt()), scale(l.rgb, 1.0 / r2))
+        } else {
+            (l.vec, l.rgb)
+        };
+        let vis = l.shadow.as_ref().map_or(1.0, |m| m.lit(p, dir));
+        e = add(e, scale(rgb, vis * 0.5 / std::f32::consts::PI));
+    }
+    e
 }
 
 /// How much wear covers a point, 0..=1: streaks hanging from the top of the
