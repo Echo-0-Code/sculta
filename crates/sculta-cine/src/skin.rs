@@ -557,9 +557,13 @@ pub fn pose(scene: &mut Scene, fps: f32, f: f32) {
 }
 
 fn pose_range(scene: &mut Scene, from: usize, fps: f32, f: f32) {
+    pose_parts(&scene.posed[from..], &mut scene.parts, fps, f);
+}
+
+/// Pose the parts that `posed` names, in `parts`, for frame time `f`.
+pub(crate) fn pose_parts(posed: &[Posed], parts: &mut [Arc<Part>], fps: f32, f: f32) {
     let mut cache: Vec<(*const Rig, Vec<M4>)> = Vec::new();
-    for k in from..scene.posed.len() {
-        let p = &scene.posed[k];
+    for p in posed {
         let key = Arc::as_ptr(&p.rig);
         let wi = match cache.iter().position(|(r, _)| *r == key) {
             Some(i) => i,
@@ -570,7 +574,7 @@ fn pose_range(scene: &mut Scene, from: usize, fps: f32, f: f32) {
         };
         let world = &cache[wi].1;
         // Copy-on-write: a copy of the scene re-poses its own parts only.
-        let part = Arc::make_mut(&mut scene.parts[p.part]);
+        let part = Arc::make_mut(&mut parts[p.part]);
         part.pos.clear();
         part.nrm.clear();
         match p.skin {

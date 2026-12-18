@@ -636,6 +636,21 @@ pub(crate) struct Sub {
     pub seen: Vec<bool>,
     /// Particles alive at this sub-frame's time.
     pub puffs: Vec<particles::Puff>,
+    /// With a clip playing and the sub-frame off the frame's own time: every part,
+    /// the clip's ones posed at this sub-frame's time.
+    pub bent: Option<Vec<std::sync::Arc<Part>>>,
+    /// Per part (with `bent`): the farthest a corner moved from the frame's pose, model space.
+    pub bend: Vec<f32>,
+}
+
+impl Sub {
+    /// Part `pi` as this sub-frame has it.
+    pub(crate) fn part<'s>(&'s self, scene: &'s Scene, pi: usize) -> &'s Part {
+        match &self.bent {
+            Some(parts) => &parts[pi],
+            None => &scene.parts[pi],
+        }
+    }
 }
 
 /// How far a part is, in a sub-frame, from where the frame's middle view has it.
@@ -646,6 +661,9 @@ enum Shift {
     Slides([(V3, f32); 3]),
     /// So far that light crosses its surface within the shutter: nothing is shared.
     Far,
+    /// A clip bends it: each spot is found again in the frame's pose by its
+    /// triangle and barycentrics, and shares only if it moved at most `FAST` pixels.
+    Bends,
 }
 
 /// Below this cosine between normal and view, a spot is side-on and never shares its colour.
@@ -671,20 +689,24 @@ struct Frame {
 pub(crate) struct Welded {
     pub verts: Vec<V3>,
     pub tris: Vec<[u32; 3]>,
+    /// Per vertex: the first corner (index into `Part::pos`) welded into it.
+    pub src: Vec<u32>,
 }
 
 impl Welded {
     fn new(pos: &[V3]) -> Self {
         let mut seen: std::collections::HashMap<[u32; 3], u32> = std::collections::HashMap::with_capacity(pos.len() / 4);
-        let mut verts = Vec::new();
-        let mut at = |p: V3| {
+        let (mut verts, mut src) = (Vec::new(), Vec::new());
+        let mut at = |k: usize| {
+            let p = pos[k];
             *seen.entry(p.map(f32::to_bits)).or_insert_with(|| {
                 verts.push(p);
+                src.push(k as u32);
                 verts.len() as u32 - 1
             })
         };
-        let tris = pos.chunks_exact(3).map(|c| [at(c[0]), at(c[1]), at(c[2])]).collect();
-        Welded { verts, tris }
+        let tris = (0..pos.len() / 3).map(|t| [at(3 * t), at(3 * t + 1), at(3 * t + 2)]).collect();
+        Welded { verts, tris, src }
     }
 
     /// Weld every part, on all cores.
@@ -817,7 +839,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Which parts the camera can see: opaque enough, and their bounding sphere touches the view.
-    fn seen(&self, view: &View, xf: &[Xform], look: &Look) -> Vec<bool> {
+    fn seen(&self, view: &View, xf: &[Xform], look: &Look, bent: Option<&[std::sync::Arc<Part>]>) -> Vec<bool> {
         let tan_x = 0.5 * self.shot.width as f32 / view.focal;
         let tan_y = 0.5 * self.shot.height as f32 / view.focal;
         let sx = (1.0 + tan_x * tan_x).sqrt();
@@ -827,6 +849,7 @@ impl<'a> Renderer<'a> {
             .iter()
             .enumerate()
             .map(|(pi, part)| {
+                let part = bent.map_or(&**part, |b| &*b[pi]);
                 let x = &xf[pi];
                 if look.alpha[pi] <= 1e-4 || x.scale <= 0.0 {
                     return false;
@@ -842,9 +865,26 @@ impl<'a> Renderer<'a> {
     pub(crate) fn sub_frame(&self, f: i32, time: f32, jitter: [f32; 2], look: &Look) -> Sub {
         let view = view_at_time(self.shot, f, time, jitter);
         let xf = self.part_xforms(time);
-        let seen = self.seen(&view, &xf, look);
+        let (bent, bend) = self.bend(time - f as f32, time);
+        let seen = self.seen(&view, &xf, look, bent.as_deref());
         let puffs = if self.shot.particles.is_empty() { Vec::new() } else { particles::at(self.shot, time) };
-        Sub { view, xf, seen, puffs }
+        Sub { view, xf, seen, puffs, bent, bend }
+    }
+
+    /// The scene's clip parts posed `dt` frames off the frame (at frame time `time`),
+    /// and how far each part's corners moved; nothing when no clip plays or `dt` is 0.
+    fn bend(&self, dt: f32, time: f32) -> (Option<Vec<std::sync::Arc<Part>>>, Vec<f32>) {
+        if self.scene.posed.is_empty() || dt == 0.0 {
+            return (None, Vec::new());
+        }
+        let mut parts = self.scene.parts.clone();
+        skin::pose_parts(&self.scene.posed, &mut parts, self.shot.fps, time);
+        let mut bend = vec![0.0f32; parts.len()];
+        for p in &self.scene.posed {
+            let (a, b) = (&self.scene.parts[p.part].pos, &parts[p.part].pos);
+            bend[p.part] = a.iter().zip(b).map(|(&a, &b)| math::len(sub(a, b))).fold(0.0, f32::max);
+        }
+        (Some(parts), bend)
     }
 
     /// Everything the bands of frame `f` share. Lights and shadow maps are
@@ -969,7 +1009,7 @@ impl<'a> Renderer<'a> {
             t.time.lap(Stage::Shade, &mut clock);
             self.splat_stars(view, frame, t);
             t.time.lap(Stage::Stars, &mut clock);
-            self.translucent_pass(view, &s.xf, &frame.lights, &frame.look, t);
+            self.translucent_pass(view, s, &frame.lights, &frame.look, t);
             particle_pass(view, &s.puffs, &frame.lights, &frame.look, t);
             t.time.lap(Stage::Translucent, &mut clock);
             let span = t.span();
@@ -996,7 +1036,8 @@ impl<'a> Renderer<'a> {
             [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
         };
         let banded = t.h < self.shot.height;
-        for (pi, part) in self.scene.parts.iter().enumerate() {
+        for pi in 0..self.scene.parts.len() {
+            let part = s.part(self.scene, pi);
             if !s.seen[pi] || (banded && !reaches_rows(view, &s.xf[pi], part, t.h)) {
                 continue;
             }
@@ -1012,7 +1053,13 @@ impl<'a> Renderer<'a> {
             let mut vs = std::mem::take(&mut t.vs);
             let mut ps = std::mem::take(&mut t.ps);
             vs.clear();
-            vs.extend(geo.verts.iter().map(|&p| axes.map(|(a, d)| dot(a, p) + d)));
+            let to_view = |p: V3| axes.map(|(a, d)| dot(a, p) + d);
+            if s.bent.is_some() && s.bend[pi] > 0.0 {
+                // Welded by the frame's pose; each vertex follows its first corner.
+                vs.extend(geo.src.iter().map(|&k| to_view(part.pos[k as usize])));
+            } else {
+                vs.extend(geo.verts.iter().map(|&p| to_view(p)));
+            }
             ps.clear();
             ps.extend(vs.iter().map(|&p| proj(p)));
             let base = self.tri_base[pi];
@@ -1063,7 +1110,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Blend translucent triangles back to front over the shaded opaque image.
-    fn translucent_pass(&self, view: &View, xf: &[Xform], lights: &[light::FrameLight], look: &Look, t: &mut Target) {
+    fn translucent_pass(&self, view: &View, s: &Sub, lights: &[light::FrameLight], look: &Look, t: &mut Target) {
         if t.translucent.is_empty() {
             return;
         }
@@ -1071,8 +1118,8 @@ impl<'a> Renderer<'a> {
         list.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
         for &(_, pi, ti) in &list {
             let (pi, ti) = (pi as usize, ti as usize);
-            let part = &self.scene.parts[pi];
-            let x = &xf[pi];
+            let part = s.part(self.scene, pi);
+            let x = &s.xf[pi];
             let mi = part.tri_mat[ti] as usize;
             let m = &self.scene.mats[mi];
             let (base, group_a) = (look.base[mi], look.alpha[pi]);
@@ -1161,7 +1208,7 @@ impl<'a> Renderer<'a> {
                 let off = sub(add(turn(sub(view.eye, x.t)), y.t), mid.view.eye);
                 let m = [mid.view.right, mid.view.up, mid.view.fwd].map(|a| ([dot(a, axes[0]), dot(a, axes[1]), dot(a, axes[2])], dot(a, off)));
                 // A bound on the shift on screen over the part's bounding sphere.
-                let part = &self.scene.parts[pi];
+                let part = s.part(self.scene, pi);
                 let c = sub(x.point(part.center), view.eye);
                 let c = [dot(c, view.right), dot(c, view.up), dot(c, view.fwd)];
                 let r = part.radius * x.scale;
@@ -1173,7 +1220,12 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 let corner = 0.5 * (self.shot.width as f32).hypot(self.shot.height as f32) / view.focal;
-                let shift = (moved + spin.sqrt() * r) * (1.0 + corner) * view.focal / (c[2] - r).max(view.near);
+                let px = (1.0 + corner) * view.focal / (c[2] - r).max(view.near);
+                // A clip bends the part itself, which no one transform follows.
+                if s.bend.get(pi).is_some_and(|&b| b * x.scale * px > 0.25) {
+                    return Shift::Bends;
+                }
+                let shift = (moved + spin.sqrt() * r) * px;
                 if shift <= 0.25 {
                     Shift::None
                 } else if shift <= FAST {
@@ -1188,9 +1240,9 @@ impl<'a> Renderer<'a> {
     /// Ambient and direct light at a point of triangle `ti` of part `pi`, emission left out,
     /// and whether the surface is seen side-on there (where Fresnel swings fastest).
     #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-    fn surface(&self, view: &View, xp: &Xform, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
+    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
         let (look, inv_f) = (&frame.look, 1.0 / view.focal);
-        let part = &self.scene.parts[pi];
+        let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let b0 = 1.0 - b1 - b2;
         let k = 3 * ti;
         let lerp3 = |a: V3, b: V3, c: V3| add(add(scale(a, b0), scale(b, b1)), scale(c, b2));
@@ -1256,8 +1308,8 @@ impl<'a> Renderer<'a> {
 
     /// Light a spot gives off itself: the material's emissive colour, times its
     /// emissive image where it has one.
-    fn emission(&self, view: &View, xp: &Xform, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
-        let part = &self.scene.parts[pi];
+    fn emission(&self, view: &View, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
+        let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let m = &self.scene.mats[part.tri_mat[ti] as usize];
         let Some(em) = &m.emissive_map else { return m.emissive };
         let k = 3 * ti;
@@ -1311,6 +1363,17 @@ impl<'a> Renderer<'a> {
                     let inside = q[2] >= mid.near && qx >= 0.0 && qy >= 0.0 && qx < t.w as f32 && qy < t.h as f32;
                     inside.then(|| (qy as usize * t.w + qx as usize, iz))
                 }
+                Some(Shift::Bends) => {
+                    let (part, [b1, b2]) = (&self.scene.parts[pi], t.bary[i]);
+                    let k = 3 * ti;
+                    let lp = add(add(scale(part.pos[k], 1.0 - b1 - b2), scale(part.pos[k + 1], b1)), scale(part.pos[k + 2], b2));
+                    let d = sub(frame.mid.xf[pi].point(lp), mid.eye);
+                    let q = [dot(d, mid.right), dot(d, mid.up), dot(d, mid.fwd)];
+                    let iz = 1.0 / q[2];
+                    let (qx, qy) = (mid.cx + q[0] * mid.focal * iz, mid.cy - q[1] * mid.focal * iz);
+                    let inside = q[2] >= mid.near && qx >= 0.0 && qy >= 0.0 && qx < t.w as f32 && qy < t.h as f32;
+                    (inside && (qx - x).hypot(qy - y) <= FAST).then(|| (qy as usize * t.w + qx as usize, iz))
+                }
             };
             let mats = &self.scene.parts[pi].tri_mat;
             let found = cell.map(|(c, iz)| {
@@ -1324,7 +1387,7 @@ impl<'a> Renderer<'a> {
                 Some(reuse::Found::Colour(a, d)) => (a, d),
                 other => {
                     t.time.shaded += 1;
-                    let (a, d, side_on) = self.surface(view, &s.xf[pi], frame, pi, ti, t.bary[i], ray());
+                    let (a, d, side_on) = self.surface(view, s, frame, pi, ti, t.bary[i], ray());
                     if let Some(reuse::Found::Shade(at)) = other {
                         cache.put(at, a, d, frame.subs.len(), side_on);
                     }
@@ -1338,7 +1401,7 @@ impl<'a> Renderer<'a> {
                 }
                 None => add(ambient, direct),
             };
-            let col = add(lit, self.emission(view, &s.xf[pi], pi, ti, t.bary[i]));
+            let col = add(lit, self.emission(view, s, pi, ti, t.bary[i]));
             t.hdr[i] = match &look.fog {
                 Some(fog) => {
                     // Distance along the ray to the surface.
