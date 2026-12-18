@@ -941,7 +941,7 @@ impl<'a> Renderer<'a> {
             // Depth is the last sub-frame's, within a pixel of the average.
             atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof);
         }
-        self.resolve(t, frame.look.exposure);
+        self.resolve(t, f, frame.look.exposure);
         t.time.lap(Stage::Post, &mut clock);
         Ok(())
     }
@@ -1387,13 +1387,19 @@ impl<'a> Renderer<'a> {
     }
 
     /// HDR to 8-bit sRGB.
-    fn resolve(&self, t: &mut Canvas, exposure: f32) {
+    fn resolve(&self, t: &mut Canvas, f: i32, exposure: f32) {
         let post = &self.shot.post;
         post::bloom(&mut t.hdr, t.w, t.h, post, &mut t.bloom);
-        for (o, c) in t.rgb.chunks_exact_mut(3).zip(&t.hdr) {
+        post::lens(&mut t.hdr, t.w, t.h, post, f as f32, &mut t.dof);
+        let grain = post::Grain::at(post, f);
+        for (i, (o, c)) in t.rgb.chunks_exact_mut(3).zip(&t.hdr).enumerate() {
             let d = post::to_display(*c, post, exposure);
+            let mut s = d.map(linear_to_srgb);
+            if let Some(g) = &grain {
+                s = g.apply(s, i % t.w, i / t.w);
+            }
             for k in 0..3 {
-                o[k] = (linear_to_srgb(d[k]) * 255.0 + 0.5) as u8;
+                o[k] = (s[k] * 255.0 + 0.5) as u8;
             }
         }
     }

@@ -384,6 +384,32 @@ fn clips_keep_vertex_colours_and_embedded_images() {
 }
 
 #[test]
+fn lens_effects_and_grain() {
+    let scene = corner_scene();
+    let with = |post: &str| shot(&CORNER.replace(r#""frames": [1, 1]"#, &format!(r#""frames": [1, 2], "post": {{{post}}}"#)));
+    let plain = render_rgb(&with(""), &scene, 1);
+    let at = |img: &[u8], x: usize, y: usize| -> i32 { (0..3).map(|k| img[3 * (y * 160 + x) + k] as i32).sum() };
+    // Vignette: the corners darken, the middle does not.
+    let vig = render_rgb(&with(r#""vignette": 0.6"#), &scene, 1);
+    assert!((at(&vig, 80, 60) - at(&plain, 80, 60)).abs() <= 3);
+    let corners = |img: &[u8]| -> i32 { [(2, 2), (157, 2), (2, 117), (157, 117)].iter().map(|&(x, y)| at(img, x, y)).sum() };
+    assert!(corners(&plain) > 100 && corners(&vig) < corners(&plain) * 3 / 4, "{} vs {}", corners(&vig), corners(&plain));
+    // Chromatic aberration moves red and blue only.
+    let ca = render_rgb(&with(r#""chromatic": 3"#), &scene, 1);
+    assert_ne!(ca, plain);
+    assert!(ca.chunks_exact(3).zip(plain.chunks_exact(3)).all(|(a, b)| a[1] == b[1]), "green stays put");
+    // Grain: new every frame, the same for the same frame, and about zero on average.
+    let grainy = with(r#""grain": 0.05, "grain_size": 1.5"#);
+    let (g1, g2) = (render_rgb(&grainy, &scene, 1), render_rgb(&grainy, &scene, 2));
+    assert_eq!(render_rgb(&with(""), &scene, 2), plain, "the scene itself does not change");
+    assert_ne!(g1, g2);
+    assert_eq!(g1, render_rgb(&grainy, &scene, 1));
+    assert!((mean(&g1) - mean(&plain)).abs() < 1.0, "{} vs {}", mean(&g1), mean(&plain));
+    // All three off is the default.
+    assert_eq!(render_rgb(&with(r#""vignette": 0, "chromatic": 0, "grain": 0"#), &scene, 1), plain);
+}
+
+#[test]
 fn particles_drift_downwind_and_fade_with_age() {
     let s = shot(&CORNER.replacen(
         '{',

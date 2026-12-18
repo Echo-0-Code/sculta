@@ -1,4 +1,5 @@
-//! HDR post-processing: bloom, exposure and view transforms (AgX or Standard).
+//! HDR post-processing: bloom, lens effects, exposure, view transforms (AgX or
+//! Standard) and film grain.
 
 use crate::math::V3;
 use crate::shot::Post;
@@ -195,4 +196,97 @@ pub fn to_display(c: V3, post: &Post, exposure: f32) -> V3 {
         "agx" => agx(c, post.look == "punchy"),
         _ => c,
     }
+}
+
+/// Lens effects on the HDR image at frame `f`: lateral chromatic aberration,
+/// then vignetting. Nothing is touched when both are off.
+pub fn lens(hdr: &mut [V3], w: usize, h: usize, post: &Post, f: f32, scratch: &mut Vec<V3>) {
+    let (ca, vig) = (post.chromatic.at(f), post.vignette.at(f).clamp(0.0, 1.0));
+    let (cx, cy) = (0.5 * w as f32, 0.5 * h as f32);
+    // Distance from the centre, 1 at the corners.
+    let inv_r = 1.0 / cx.hypot(cy);
+    if ca != 0.0 {
+        scratch.clear();
+        scratch.extend_from_slice(hdr);
+        // Red is scaled out from the centre and blue in, by `ca` pixels at the corners.
+        let k = ca * inv_r;
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let at = |s: f32| sample(scratch, w, h, cx + dx * s, cy + dy * s);
+                let (r, b) = (at(1.0 - k)[0], at(1.0 + k)[2]);
+                let d = &mut hdr[y * w + x];
+                d[0] = r;
+                d[2] = b;
+            }
+        }
+    }
+    if vig > 0.0 {
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = ((x as f32 + 0.5 - cx) * inv_r, (y as f32 + 0.5 - cy) * inv_r);
+                let r2 = dx * dx + dy * dy;
+                // Smooth from the centre, 1 - vig at the corners.
+                let fall = 1.0 - (1.0 - r2) * (1.0 - r2);
+                let k = 1.0 - vig * fall;
+                let d = &mut hdr[y * w + x];
+                *d = d.map(|v| v * k);
+            }
+        }
+    }
+}
+
+/// Film grain for pixel (x, y) of frame `f`, added to a 0..1 display value `v`.
+pub struct Grain {
+    strength: f32,
+    inv_size: f32,
+    seed: u32,
+}
+
+impl Grain {
+    /// The shot's grain at frame `f`, or `None` when it has none.
+    pub fn at(post: &Post, f: i32) -> Option<Grain> {
+        let strength = post.grain.at(f as f32);
+        (strength > 0.0).then(|| Grain {
+            strength,
+            inv_size: 1.0 / post.grain_size.max(0.25),
+            seed: post.grain_seed.wrapping_mul(0x9E37_79B9) ^ (f as u32).wrapping_mul(0x85EB_CA6B),
+        })
+    }
+
+    /// Roughly unit-variance noise, smooth over `grain_size` pixels.
+    fn noise(&self, x: usize, y: usize) -> f32 {
+        let (u, v) = (x as f32 * self.inv_size, y as f32 * self.inv_size);
+        let (x0, y0) = (u.floor(), v.floor());
+        let (fx, fy) = (u - x0, v - y0);
+        let at = |i: f32, j: f32| gauss(hash(i as i32 as u32, j as i32 as u32, self.seed));
+        let a = at(x0, y0) + (at(x0 + 1.0, y0) - at(x0, y0)) * fx;
+        let b = at(x0, y0 + 1.0) + (at(x0 + 1.0, y0 + 1.0) - at(x0, y0 + 1.0)) * fx;
+        a + (b - a) * fy
+    }
+
+    /// `v` with grain: strongest in the mid-tones, fading towards black and white.
+    #[inline]
+    pub fn apply(&self, v: V3, x: usize, y: usize) -> V3 {
+        let n = self.noise(x, y) * self.strength;
+        v.map(|c| {
+            let c = c.clamp(0.0, 1.0);
+            c + n * (0.25 + 3.0 * c * (1.0 - c))
+        })
+    }
+}
+
+fn hash(x: u32, y: u32, seed: u32) -> u32 {
+    let mut h = x.wrapping_mul(0x8DA6_B343) ^ y.wrapping_mul(0xD816_3841) ^ seed.wrapping_mul(0xCB1A_B31F);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^ (h >> 15)
+}
+
+/// A hash to an approximately normal number (sum of four uniforms, unit variance).
+fn gauss(h: u32) -> f32 {
+    let s: u32 = (0..4).map(|k| (h >> (8 * k)) & 0xFF).sum();
+    (s as f32 - 510.0) / 147.2
 }
