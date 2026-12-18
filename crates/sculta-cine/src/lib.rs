@@ -543,6 +543,9 @@ struct Target {
     /// Scratch: view-space corners of the part being drawn, and the same projected to `[x, y, 1/z]`.
     vs: Vec<V3>,
     ps: Vec<V3>,
+    /// Per vertex: the `pass` that last put it in `vs` and `ps` (clustered drawing).
+    stamp: Vec<u32>,
+    pass: u32,
     /// Linear HDR colour.
     hdr: Vec<V3>,
     /// Ambient visibility per pixel.
@@ -671,7 +674,20 @@ struct Frame {
 pub(crate) struct Welded {
     pub verts: Vec<V3>,
     pub tris: Vec<[u32; 3]>,
+    /// Runs of `CLUSTER` triangles in order, each with a bounding sphere, so a band
+    /// of rows can skip the runs that cannot reach it.
+    pub clusters: Vec<Cluster>,
 }
+
+/// Triangles `first..first + CLUSTER` (fewer in the last) of a part, inside a sphere.
+pub(crate) struct Cluster {
+    pub first: u32,
+    pub center: V3,
+    pub radius: f32,
+}
+
+/// Triangles per cluster.
+const CLUSTER: usize = 64;
 
 impl Welded {
     fn new(pos: &[V3]) -> Self {
@@ -683,8 +699,27 @@ impl Welded {
                 verts.len() as u32 - 1
             })
         };
-        let tris = pos.chunks_exact(3).map(|c| [at(c[0]), at(c[1]), at(c[2])]).collect();
-        Welded { verts, tris }
+        let tris: Vec<[u32; 3]> = pos.chunks_exact(3).map(|c| [at(c[0]), at(c[1]), at(c[2])]).collect();
+        let clusters = if tris.len() > CLUSTER {
+            pos.chunks(3 * CLUSTER)
+                .enumerate()
+                .map(|(k, c)| {
+                    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                    for p in c {
+                        for a in 0..3 {
+                            lo[a] = lo[a].min(p[a]);
+                            hi[a] = hi[a].max(p[a]);
+                        }
+                    }
+                    let center = scale(add(lo, hi), 0.5);
+                    let radius = c.iter().map(|&p| math::len(sub(p, center))).fold(0.0, f32::max);
+                    Cluster { first: (k * CLUSTER) as u32, center, radius }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Welded { verts, tris, clusters }
     }
 
     /// Weld every part, on all cores.
@@ -720,6 +755,8 @@ pub struct Renderer<'a> {
     part_hash: Vec<u64>,
     mat_hash: Vec<u64>,
     decals: Vec<decal::Placed>,
+    /// Per part: whether any of its triangles is translucent.
+    see_through: Vec<bool>,
 }
 
 impl<'a> Renderer<'a> {
@@ -748,7 +785,17 @@ impl<'a> Renderer<'a> {
             }
             part_hash[p.part] = keys::part_hash(part);
         }
-        Renderer { shot: self.shot, scene, tri_base: self.tri_base.clone(), welded, face_n, part_hash, mat_hash: self.mat_hash.clone(), decals: self.decals.clone() }
+        Renderer {
+            shot: self.shot,
+            scene,
+            tri_base: self.tri_base.clone(),
+            welded,
+            face_n,
+            part_hash,
+            mat_hash: self.mat_hash.clone(),
+            decals: self.decals.clone(),
+            see_through: self.see_through.clone(),
+        }
     }
 
     /// A renderer that can work out frame keys but not draw.
@@ -762,7 +809,8 @@ impl<'a> Renderer<'a> {
         let part_hash = scene.parts.iter().map(|p| keys::part_hash(p)).collect();
         let mat_hash = scene.mats.iter().map(keys::mat_hash).collect();
         let decals = shot.decals.iter().map(decal::Placed::new).collect();
-        Renderer { shot, scene, tri_base, welded: Vec::new(), face_n: Vec::new(), part_hash, mat_hash, decals }
+        let see_through = scene.parts.iter().map(|p| p.tri_mat.iter().any(|&m| scene.mats[m as usize].is_translucent())).collect();
+        Renderer { shot, scene, tri_base, welded: Vec::new(), face_n: Vec::new(), part_hash, mat_hash, decals, see_through }
     }
 
     /// Keyed group opacity, material colours, sky tint, ambient and exposure at frame `f`.
@@ -1011,54 +1059,102 @@ impl<'a> Renderer<'a> {
             });
             let mut vs = std::mem::take(&mut t.vs);
             let mut ps = std::mem::take(&mut t.ps);
-            vs.clear();
-            vs.extend(geo.verts.iter().map(|&p| axes.map(|(a, d)| dot(a, p) + d)));
-            ps.clear();
-            ps.extend(vs.iter().map(|&p| proj(p)));
             let base = self.tri_base[pi];
-            for (ti, &[a, b, c]) in geo.tris.iter().enumerate() {
-                let (a, b, c) = (a as usize, b as usize, c as usize);
-                let (za, zb, zc) = (vs[a][2], vs[b][2], vs[c][2]);
-                let nearest = za.min(zb).min(zc);
-                if za.max(zb).max(zc) < view.near || nearest > view.far {
-                    continue;
+            let to_view = |p: V3| axes.map(|(a, d)| dot(a, p) + d);
+            if banded && !faded && !self.see_through[pi] && !geo.clusters.is_empty() {
+                // Only the clusters that can reach this band's rows, and their corners.
+                let n = geo.verts.len();
+                if vs.len() < n {
+                    vs.resize(n, [0.0; 3]);
+                    ps.resize(n, [0.0; 3]);
+                    t.stamp.resize(n, 0);
                 }
-                let mat = &self.scene.mats[part.tri_mat[ti] as usize];
-                if faded || mat.is_translucent() {
-                    t.translucent.push(((za + zb + zc) / 3.0, pi as u32, ti as u32));
-                    continue;
+                t.pass = t.pass.wrapping_add(1);
+                if t.pass == 0 {
+                    t.stamp.fill(0);
+                    t.pass = 1;
                 }
-                let ds = mat.double_sided;
-                let id = base + ti as u32 + 1;
-                if nearest >= view.near {
-                    raster(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds);
-                    continue;
-                }
-                let cv = [
-                    Cv { p: vs[a], b: [1.0, 0.0, 0.0] },
-                    Cv { p: vs[b], b: [0.0, 1.0, 0.0] },
-                    Cv { p: vs[c], b: [0.0, 0.0, 1.0] },
-                ];
-                // Sutherland-Hodgman against the near plane.
-                let mut poly: smallpoly::Poly = smallpoly::Poly::new();
-                for i in 0..3 {
-                    let (a, b) = (cv[i], cv[(i + 1) % 3]);
-                    let (ina, inb) = (a.p[2] >= view.near, b.p[2] >= view.near);
-                    if ina {
-                        poly.push(a);
+                let pass = t.pass;
+                let mut stamp = std::mem::take(&mut t.stamp);
+                for cl in &geo.clusters {
+                    if !ball_reaches_rows(view, x, cl.center, cl.radius, t.h) {
+                        continue;
                     }
-                    if ina != inb {
-                        let s = (view.near - a.p[2]) / (b.p[2] - a.p[2]);
-                        poly.push(Cv { p: math::lerp(a.p, b.p, s), b: math::lerp(a.b, b.b, s) });
+                    let first = cl.first as usize;
+                    for (ti, tri) in geo.tris.iter().enumerate().skip(first).take(CLUSTER) {
+                        for &v in tri {
+                            let v = v as usize;
+                            if stamp[v] != pass {
+                                stamp[v] = pass;
+                                vs[v] = to_view(geo.verts[v]);
+                                ps[v] = proj(vs[v]);
+                            }
+                        }
+                        self.draw_tri(t, view, part, pi, base, ti, tri, &vs, &ps, faded);
                     }
                 }
-                let p0 = proj(poly[0].p);
-                for k in 1..poly.len().saturating_sub(1) {
-                    raster(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds);
+                t.stamp = stamp;
+            } else {
+                vs.clear();
+                vs.extend(geo.verts.iter().map(|&p| to_view(p)));
+                ps.clear();
+                ps.extend(vs.iter().map(|&p| proj(p)));
+                for (ti, tri) in geo.tris.iter().enumerate() {
+                    self.draw_tri(t, view, part, pi, base, ti, tri, &vs, &ps, faded);
                 }
             }
             t.vs = vs;
             t.ps = ps;
+        }
+    }
+
+    /// Draw triangle `ti` (corners `tri`, already in view space `vs` and on
+    /// screen `ps`) of part `pi`, or list it for the translucent pass.
+    #[expect(clippy::too_many_arguments, reason = "the inner loop of raster_parts, split out so both of its paths share it")]
+    #[inline]
+    fn draw_tri(&self, t: &mut Target, view: &View, part: &Part, pi: usize, base: u32, ti: usize, &[a, b, c]: &[u32; 3], vs: &[V3], ps: &[V3], faded: bool) {
+        let (a, b, c) = (a as usize, b as usize, c as usize);
+        let (za, zb, zc) = (vs[a][2], vs[b][2], vs[c][2]);
+        let nearest = za.min(zb).min(zc);
+        if za.max(zb).max(zc) < view.near || nearest > view.far {
+            return;
+        }
+        let mat = &self.scene.mats[part.tri_mat[ti] as usize];
+        if faded || mat.is_translucent() {
+            t.translucent.push(((za + zb + zc) / 3.0, pi as u32, ti as u32));
+            return;
+        }
+        let ds = mat.double_sided;
+        let id = base + ti as u32 + 1;
+        if nearest >= view.near {
+            raster(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds);
+            return;
+        }
+        let proj = |p: V3| {
+            let iz = 1.0 / p[2];
+            [view.cx + p[0] * view.focal * iz, view.cy - p[1] * view.focal * iz, iz]
+        };
+        let cv = [
+            Cv { p: vs[a], b: [1.0, 0.0, 0.0] },
+            Cv { p: vs[b], b: [0.0, 1.0, 0.0] },
+            Cv { p: vs[c], b: [0.0, 0.0, 1.0] },
+        ];
+        // Sutherland-Hodgman against the near plane.
+        let mut poly: smallpoly::Poly = smallpoly::Poly::new();
+        for i in 0..3 {
+            let (a, b) = (cv[i], cv[(i + 1) % 3]);
+            let (ina, inb) = (a.p[2] >= view.near, b.p[2] >= view.near);
+            if ina {
+                poly.push(a);
+            }
+            if ina != inb {
+                let s = (view.near - a.p[2]) / (b.p[2] - a.p[2]);
+                poly.push(Cv { p: math::lerp(a.p, b.p, s), b: math::lerp(a.b, b.b, s) });
+            }
+        }
+        let p0 = proj(poly[0].p);
+        for k in 1..poly.len().saturating_sub(1) {
+            raster(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds);
         }
     }
 
@@ -1478,8 +1574,13 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
 /// Whether a part's bounding sphere can cover any of rows `0..h` of `view`
 /// (a band's view, its first row at 0). Spheres crossing the near plane always can.
 fn reaches_rows(view: &View, x: &Xform, part: &Part, h: usize) -> bool {
-    let c = sub(x.point(part.center), view.eye);
-    let r = part.radius * x.scale;
+    ball_reaches_rows(view, x, part.center, part.radius, h)
+}
+
+/// Whether a ball (model-space `center`, `radius`) under `x` can reach rows `0..h` of `view`.
+fn ball_reaches_rows(view: &View, x: &Xform, center: V3, radius: f32, h: usize) -> bool {
+    let c = sub(x.point(center), view.eye);
+    let r = radius * x.scale;
     let (vy, vz) = (dot(c, view.up), dot(c, view.fwd));
     if vz - r <= view.near {
         return true;

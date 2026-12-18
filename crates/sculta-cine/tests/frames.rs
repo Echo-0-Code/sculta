@@ -299,6 +299,23 @@ fn a_frame_split_into_bands_matches_one_thread() {
 }
 
 #[test]
+fn bands_skip_clusters_and_still_match_one_thread() {
+    // Parts of thousands of triangles, so bands draw them cluster by cluster:
+    // a moving sphere and a torus that cross band edges, plus a half-transparent
+    // one whose clusters are never skipped.
+    let mut scene = corner_scene();
+    scene.add_mesh("ball", Some("mover".into()), &sculta_core::primitives::make_sphere(1.6, 64, 32, 0));
+    scene.add_mesh("ring", None, &sculta_core::primitives::make_torus(4.0, 0.5, 96, 24, 0));
+    scene.add_mesh("glass", None, &sculta_core::primitives::make_icosphere(0.8, 4, 0));
+    scene.mats.last_mut().expect("glass material").alpha = 0.5;
+    let s = busy("full");
+    let one = render_rgb(&s, &scene, 1);
+    for threads in [3, 7] {
+        assert_eq!(sculta_cine::render_rgb_on(&s, &scene, 1, threads), one, "{threads} threads");
+    }
+}
+
+#[test]
 fn frame_keys_follow_what_the_frame_shows() {
     let mut scene = corner_scene();
     scene.add_mesh("faraway", Some("far".into()), &sculta_core::primitives::make_box(1.0, 1.0, 1.0, 0));
