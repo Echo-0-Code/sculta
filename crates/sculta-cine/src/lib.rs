@@ -40,6 +40,7 @@ pub struct Mat {
     pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
     pub procedural: Option<shot::Procedural>,
     pub fade: Option<shot::Fade>,
+    pub wear: Option<shot::Wear>,
 }
 
 impl Mat {
@@ -164,6 +165,7 @@ impl Scene {
                 maps,
                 procedural: None,
                 fade: None,
+                wear: None,
             });
         }
         if mesh.materials.is_empty() {
@@ -179,6 +181,7 @@ impl Scene {
                 maps: None,
                 procedural: None,
                 fade: None,
+                wear: None,
             });
         }
         let nmat = mesh.materials.len().max(1) as u32;
@@ -337,6 +340,7 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
             mat.procedural = o.procedural.clone();
             mat.fade = o.fade.clone();
+            mat.wear = o.wear.clone();
             if let Some(a) = o.alpha {
                 mat.alpha = a;
             }
@@ -1138,6 +1142,14 @@ impl<'a> Renderer<'a> {
             }
             n = nn;
         }
+        if let Some(w) = &m.wear {
+            let c = wear_cover(w, part, lp, p, n);
+            if c > 0.0 {
+                surf.base = math::lerp(surf.base, w.color, c);
+                surf.roughness += (w.roughness.unwrap_or(surf.roughness) - surf.roughness) * c;
+                surf.metallic *= 1.0 - c;
+            }
+        }
         let (a, d) = light::shade(&surf, p, n, v, &frame.lights, look.ambient);
         (a, d, dot(n, v) < GRAZING)
     }
@@ -1498,6 +1510,39 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
     let g = scale(xp.dir(g), 1.0 / unit);
     let tangential = sub(g, scale(n, dot(n, g)));
     (base, norm(sub(n, scale(tangential, pr.bump))))
+}
+
+/// How much wear covers a point, 0..=1: streaks hanging from the top of the
+/// part down its steep faces (from the part-space point `lp`, so they stay on
+/// a moving part) and grime below a world height (from the world point `p`).
+fn wear_cover(w: &shot::Wear, part: &Part, lp: V3, p: V3, n: V3) -> f32 {
+    let mut cover = 0.0f32;
+    if w.streaks > 0.0 {
+        // Streaks need a face to run down: none on floors and roofs.
+        let steep = 1.0 - math::smoothstep(0.55, 0.9, n[2].abs());
+        if steep > 0.0 {
+            let s = w.streak_scale;
+            // Noise stretched twelvefold down the face gives thin runs, each
+            // reaching its own way down from the top of the part.
+            let runs = sky::fbm([lp[0] * s, lp[1] * s, lp[2] * s / 12.0], 3, 21);
+            let reach = 0.3 + 1.4 * sky::fbm([lp[0] * s * 0.5, lp[1] * s * 0.5, 0.0], 2, 22);
+            let drop = (part.hi[2] - lp[2]) / (part.hi[2] - part.lo[2]).max(1e-3);
+            let t = 0.68 - 0.3 * w.streaks;
+            cover = steep * math::smoothstep(t, t + 0.08, runs) * (1.0 - math::smoothstep(0.4 * reach, reach, drop));
+        }
+    }
+    if let Some([full, none]) = w.grime {
+        // The edge wanders by up to half the band either way.
+        let span = none - full;
+        if p[2] < full - 0.5 * span {
+            return w.strength;
+        }
+        if p[2] < none + 0.5 * span {
+            let ragged = (sky::fbm(scale(lp, 2.0), 3, 23) - 0.5) * span;
+            cover = cover.max(math::smoothstep(none, full, p[2] + ragged));
+        }
+    }
+    cover * w.strength
 }
 
 /// Call `f(pixel, [b0, b1, b2, 1/z])` for each pixel centre inside a screen triangle
