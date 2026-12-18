@@ -354,6 +354,36 @@ fn clips_pose_skinned_parts_every_frame() {
 }
 
 #[test]
+fn clips_keep_vertex_colours_and_embedded_images() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let json = r#"{
+      "width": 192, "height": 144, "fps": 24, "frames": [1, 25],
+      "models": [{"glb": "bend_painted.glb", "clip": {"name": "bend"}}],
+      "cameras": [{"start": 1, "lens": 35, "eye": [9, 0, 1.4], "target": [0, 0, 1.2]}],
+      "world": {"color": [0.05, 0.05, 0.06], "ambient": [0.4, 0.4, 0.4]}
+    }"#;
+    let s = shot(json);
+    let scene = sculta_cine::load_scene(&s, &data).expect("the painted rig loads");
+    let part = |name: &str| scene.parts.iter().find(|p| p.name == name).expect("part");
+    let arm = part("arm");
+    assert_eq!(arm.col.len(), arm.uv.len(), "a colour per corner");
+    assert!(arm.col.iter().any(|c| c[1] > 0.9 && c[2] < 0.1) && arm.col.iter().any(|c| c[2] > 0.9 && c[1] < 0.1));
+    assert!(part("base").col.is_empty(), "an unpainted mesh stays unpainted");
+    let lamp = scene.mats.iter().find(|m| m.name == "lamp").expect("lamp material");
+    assert!(lamp.maps.is_some() && lamp.emissive_map.is_some(), "the .glb's image is its base colour and glow");
+    // Rendered: green below the elbow, blue above it, a yellow tip; and still posed per frame.
+    let count = |img: &[u8], f: &dyn Fn(i32, i32, i32) -> bool| {
+        img.chunks_exact(3).filter(|p| f(p[0] as i32, p[1] as i32, p[2] as i32)).count()
+    };
+    let rest = render_rgb(&s, &scene, 1);
+    let green = count(&rest, &|r, g, b| g > 60 && g > 2 * r && g > 2 * b);
+    let blue = count(&rest, &|r, g, b| b > 60 && b > 2 * r && b > 2 * g);
+    let yellow = count(&rest, &|r, g, b| r > 120 && g > 100 && b < r / 3);
+    assert!(green > 12 && blue > 12 && yellow > 12, "green {green}, blue {blue}, yellow {yellow}");
+    assert_ne!(rest, render_rgb(&s, &scene, 25));
+}
+
+#[test]
 fn particles_drift_downwind_and_fade_with_age() {
     let s = shot(&CORNER.replacen(
         '{',

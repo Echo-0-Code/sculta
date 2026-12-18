@@ -110,6 +110,53 @@ pub fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+/// Images a glTF carries, decoded once however many materials share them.
+#[derive(Default)]
+pub(crate) struct Embeds {
+    decoded: Vec<Embedded>,
+}
+
+impl Embeds {
+    fn slot(&mut self, data: &std::sync::Arc<[u8]>) -> &mut Embedded {
+        let i = match self.decoded.iter().position(|d| std::sync::Arc::ptr_eq(&d.0, data)) {
+            Some(i) => i,
+            None => {
+                self.decoded.push((std::sync::Arc::clone(data), None, None));
+                self.decoded.len() - 1
+            }
+        };
+        &mut self.decoded[i]
+    }
+
+    /// A base colour map; `owner` and `label` name it in a warning if it cannot be decoded.
+    pub(crate) fn base(&mut self, owner: &str, label: &str, data: &std::sync::Arc<[u8]>) -> Option<std::sync::Arc<tex::PbrMaps>> {
+        let d = self.slot(data);
+        if d.1.is_none() {
+            match tex::PbrMaps::embedded(data) {
+                Ok(m) => d.1 = Some(std::sync::Arc::new(m)),
+                Err(e) => eprintln!("WARN: {owner}: embedded image `{label}` skipped: {e}"),
+            }
+        }
+        d.1.clone()
+    }
+
+    /// An emissive map, with a hash of its bytes for frame keys.
+    pub(crate) fn emissive(&mut self, owner: &str, label: &str, data: &std::sync::Arc<[u8]>) -> Option<std::sync::Arc<(tex::Mipped, u64)>> {
+        let d = self.slot(data);
+        if d.2.is_none() {
+            match sky::decode_image(data, false) {
+                Ok(img) => {
+                    let mut h = keys::Fnv::default();
+                    h.bytes(data);
+                    d.2 = Some(std::sync::Arc::new((tex::Mipped::new(img), h.finish())));
+                }
+                Err(e) => eprintln!("WARN: {owner}: embedded image `{label}` skipped: {e}"),
+            }
+        }
+        d.2.clone()
+    }
+}
+
 fn to_v3(p: sculta_core::math::Vec3) -> V3 {
     [p.x as f32, p.y as f32, p.z as f32]
 }
@@ -122,44 +169,11 @@ impl Scene {
     /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
     pub fn add_mesh(&mut self, name: &str, group: Option<String>, mesh: &PolyMesh) {
         let mat_base = self.mats.len() as u32;
-        // Images the glTF carries, decoded once however many materials share them.
-        let mut decoded: Vec<Embedded> = Vec::new();
-        let mut image = |t: &sculta_core::mesh::Texture, emissive: bool| {
-            let i = match decoded.iter().position(|d| std::sync::Arc::ptr_eq(&d.0, &t.data)) {
-                Some(i) => i,
-                None => {
-                    decoded.push((std::sync::Arc::clone(&t.data), None, None));
-                    decoded.len() - 1
-                }
-            };
-            let d = &mut decoded[i];
-            let failed = |e: String| eprintln!("WARN: {name}: embedded image `{}` skipped: {e}", t.name);
-            if emissive {
-                if d.2.is_none() {
-                    match sky::decode_image(&t.data, false) {
-                        Ok(img) => {
-                            let mut h = keys::Fnv::default();
-                            h.bytes(&t.data);
-                            d.2 = Some(std::sync::Arc::new((tex::Mipped::new(img), h.finish())));
-                        }
-                        Err(e) => failed(e),
-                    }
-                }
-                (None, d.2.clone())
-            } else {
-                if d.1.is_none() {
-                    match tex::PbrMaps::embedded(&t.data) {
-                        Ok(m) => d.1 = Some(std::sync::Arc::new(m)),
-                        Err(e) => failed(e),
-                    }
-                }
-                (d.1.clone(), None)
-            }
-        };
+        let mut images = Embeds::default();
         for m in &mesh.materials {
             let em = m.emissive_strength.max(0.0);
-            let maps = m.base_color_tex.as_ref().and_then(|t| image(t, false).0);
-            let emissive_map = m.emissive_tex.as_ref().and_then(|t| image(t, true).1);
+            let maps = m.base_color_tex.as_ref().and_then(|t| images.base(name, &t.name, &t.data));
+            let emissive_map = m.emissive_tex.as_ref().and_then(|t| images.emissive(name, &t.name, &t.data));
             self.mats.push(Mat {
                 name: m.name.clone(),
                 base: [m.color[0], m.color[1], m.color[2]].map(srgb_to_linear),
