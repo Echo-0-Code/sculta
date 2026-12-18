@@ -1300,7 +1300,16 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
     } else {
         return (None, n);
     };
+    let cells = pr.pattern == "cells";
+    // Cells: 1 inside a cell, falling to 0 in a crack.
+    let w = pr.crack_width.max(1e-4);
+    let open = |edge: f32| math::smoothstep(0.5 * w, w, edge);
+    let here = if cells { sky::cells(scale(lp, pr.scale), 5) } else { (1.0, 0.0) };
     let base = pr.colors.map(|[c0, c1]| {
+        if cells {
+            let cell = math::lerp(c0, c1, (0.65 * here.1 + 0.35 * ((coarse[0] - 0.3) / 0.4)).clamp(0.0, 1.0));
+            return math::lerp(pr.crack.unwrap_or(scale(c0, 0.25)), cell, open(here.0));
+        }
         let t = if pr.pattern == "bands" {
             let along = pr.scale * lp[match pr.axis.as_str() { "x" => 0, "y" => 1, _ => 2 }];
             let warp = pr.distortion * (2.0 * coarse[0] - 1.0);
@@ -1314,7 +1323,13 @@ fn procedural(pr: &shot::Procedural, lp: V3, n: V3, xp: &Xform, part: &Part) -> 
         return (base, n);
     }
     let fine = sky::fbm_steps(scale(lp, pr.detail_scale), eps * pr.detail_scale, oct.min(4), 9);
-    let height = |k: usize| coarse[k] + 0.5 * fine[k];
+    let grooves: [f32; 4] = if cells && pr.crack_depth > 0.0 {
+        let at = |d: V3| open(sky::cells(scale(add(lp, d), pr.scale), 5).0);
+        [open(here.0), at([eps, 0.0, 0.0]), at([0.0, eps, 0.0]), at([0.0, 0.0, eps])].map(|o| pr.crack_depth * (o - 1.0))
+    } else {
+        [0.0; 4]
+    };
+    let height = |k: usize| coarse[k] + 0.5 * fine[k] + grooves[k];
     let g = [1, 2, 3].map(|k| (height(k) - height(0)) / eps);
     let g = scale(xp.dir(g), 1.0 / unit);
     let tangential = sub(g, scale(n, dot(n, g)));
