@@ -384,6 +384,33 @@ fn clips_keep_vertex_colours_and_embedded_images() {
 }
 
 #[test]
+fn clips_bend_within_the_shutter() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let json = |shutter: f32| {
+        format!(
+            r#"{{
+          "width": 192, "height": 144, "fps": 24, "frames": [1, 49], "samples": 8, "shutter": {shutter},
+          "models": [{{"glb": "bend.glb", "clip": {{"name": "bend", "speed": 3}}}}],
+          "cameras": [{{"start": 1, "lens": 35, "eye": [9, 0, 1.4], "target": [0, 0, 1.2]}}],
+          "world": {{"color": [0.25, 0.27, 0.32], "ambient": [0.3, 0.3, 0.3]}}
+        }}"#
+        )
+    };
+    let (still, blurred) = (shot(&json(0.0)), shot(&json(1.0)));
+    let scene = sculta_cine::load_scene(&still, &data).expect("the rigged model loads");
+    // Nothing but the clip moves, so only bending can make the shutter count.
+    let (a, b) = (render_rgb(&still, &scene, 5), render_rgb(&blurred, &scene, 5));
+    assert_ne!(a, b, "the swinging arm smears over the shutter");
+    // The smear is the arm seen part of the time: it touches more pixels, fainter.
+    let sky = |p: &[u8]| (p[0] as i32 - a[0] as i32).abs() + (p[1] as i32 - a[1] as i32).abs() + (p[2] as i32 - a[2] as i32).abs();
+    let touched = |img: &[u8]| img.chunks_exact(3).filter(|p| sky(p) > 6).count();
+    assert!(touched(&b) > touched(&a) * 9 / 8, "pixels touched: {} still, {} blurred", touched(&a), touched(&b));
+    // The base does not bend: rows below the elbow are the same.
+    let row = 3 * 192;
+    assert_eq!(a[100 * row..], b[100 * row..], "the unanimated base stays sharp");
+}
+
+#[test]
 fn particles_drift_downwind_and_fade_with_age() {
     let s = shot(&CORNER.replacen(
         '{',
