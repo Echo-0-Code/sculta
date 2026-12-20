@@ -161,6 +161,7 @@ bind("pelvis", "Hips")                                  # a part follows one bon
 bind("torso", ["Hips", "Spine"])                        # or bends along several (nearest two bones, smooth)
 pose("bow", "Spine", (35, 0, 0))                        # named pose: bone, (rx, ry, rz) degrees
 key("wave", 0.5, "ElbowR", (0, 55, 0))                  # clip key: clip, time in seconds, bone, rotation
+spin("run", "Prop", axis=y, rpm=600, duration=2.4)     # steady spin: two keys, 24 turns (no 180° limit)
 ```
 
 Instead of guessing angles, place the end of a limb and let Sculta solve it:

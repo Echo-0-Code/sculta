@@ -11,7 +11,8 @@ The rig spec uses Sculta coordinates (Z up, the same numbers as in the .sculta f
 
 A part bound to one bone moves rigidly with it; a part bound to several is weighted smoothly
 along them. Animation keys are [time_s, x, y, z] rotations in degrees about the model's own axes;
-a key with 7 numbers also offsets the bone. Springs are written to <out>.springs.json for
+a key with 7 numbers also offsets the bone. Keys interpolate the angles as written, so
+0 -> 720 is two full turns: every frame between keys is keyed, as `sculta eval --rigged` does. Springs are written to <out>.springs.json for
 tools/lrd/springs.gd, since glTF cannot carry them. Every mesh part must be bound.
 """
 import json
@@ -20,6 +21,28 @@ import sys
 
 import bpy
 from mathutils import Euler, Vector
+
+
+def sample(keys, t):
+    """Linear interpolation of [t, ...] keys, held outside the first and last (Rig::sample)."""
+    keys = sorted((k + [0.0] * (7 - len(k)) for k in keys), key=lambda k: k[0])
+    if t <= keys[0][0]:
+        return keys[0][1:]
+    if t >= keys[-1][0]:
+        return keys[-1][1:]
+    i = max(j for j, k in enumerate(keys) if k[0] <= t)
+    a, b = keys[i], keys[i + 1]
+    f = (t - a[0]) / (b[0] - a[0]) if b[0] > a[0] else 0.0
+    return [x + (y - x) * f for x, y in zip(a[1:], b[1:])]
+
+
+def key_times(keys):
+    """Every frame from the first key to the last, plus the key times themselves."""
+    first, last = min(k[0] for k in keys), max(k[0] for k in keys)
+    frames = {round(t * FPS) for t in (k[0] for k in keys)}
+    frames.update(range(round(first * FPS), round(last * FPS) + 1))
+    return [f / FPS for f in sorted(frames)]
+
 
 src, spec_path, dst = sys.argv[sys.argv.index("--") + 1:][:3]
 spec = json.load(open(spec_path))
@@ -94,13 +117,20 @@ for name, anim in spec.get("anims", {}).items():
         pose = arm.pose.bones[bone]
         pose.rotation_mode = "QUATERNION"
         rest = arm.data.bones[bone].matrix_local.to_quaternion()
-        for key in keys:
-            frame = 1 + round(key[0] * FPS)
-            turn = Euler([math.radians(a) for a in key[1:4]], "XYZ").to_quaternion()
-            pose.rotation_quaternion = rest.inverted() @ turn @ rest
+        moves = any(len(k) == 7 for k in keys)
+        previous = None
+        for t in key_times(keys):
+            frame = 1 + round(t * FPS)
+            v = sample(keys, t)
+            turn = rest.inverted() @ Euler([math.radians(a) for a in v[0:3]], "XYZ").to_quaternion() @ rest
+            # Keep neighbours in one hemisphere so each frame step takes the short way.
+            if previous is not None and previous.dot(turn) < 0.0:
+                turn.negate()
+            previous = turn
+            pose.rotation_quaternion = turn
             pose.keyframe_insert("rotation_quaternion", frame=frame)
-            if len(key) == 7:
-                pose.location = rest.inverted() @ Vector(key[4:7])
+            if moves:
+                pose.location = rest.inverted() @ Vector(v[3:6])
                 pose.keyframe_insert("location", frame=frame)
     track = arm.animation_data.nla_tracks.new()
     track.name = name

@@ -270,7 +270,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `bone(\"Name\", \"Parent\", (hx,hy,hz), (tx,ty,tz))` — parent \"\" for the root; define parents first. Z-up model coordinates.\n\
              - `bind(\"part\", \"Bone\")` rigid, or `bind(\"part\", [\"A\",\"B\"])` smooth skin to the two nearest bones. Unbound parts stay fixed.\n\
              - `pose(\"name\", \"Bone\", (rx,ry,rz), ...)` — degrees, Euler XYZ like `rot()`, about the bone head on the model's own axes; a child follows its parent. A 6-tuple adds an (ox,oy,oz) offset.\n\
-             - `key(\"clip\", t, \"Bone\", (rx,ry,rz), ...)` — one key per call; keys are linearly interpolated and held outside the first/last key.\n\
+             - `key(\"clip\", t, \"Bone\", (rx,ry,rz), ...)` — one key per call; keys are linearly interpolated as written (no wrapping: 0 then 720 is two turns) and held outside the first/last key.\n\
+             - `spin(\"clip\", \"Prop\", axis=y, rpm=600, duration=2.4, start=0, from=0)` — a steady spin as two keys; `turns=` instead of `rpm`, negative to reverse.\n\
              - `reach(\"pose\", \"ElbowR\", (x,y,z), bend=(x,y,z))` / `reach_key(\"clip\", t, ...)` — IK: turns the bone and its parent (or `chain=N` bones) so its tail lands on the target (model coordinates); `bend` is where the elbow/knee points. Pose ancestors first; an unreachable target is an error. `twist=deg` turns the end bone about its own axis (palm, foot roll) without moving its tip.\n\
              - `limit(\"ElbowR\", min=(x,y,z), max=(x,y,z))` — Euler-degree bounds that `reach` clamps to (a limit wins over the target; check with `--pose`).\n\
              - `bind(part, bones, falloff=4, influences=2)` — higher falloff keeps vertices to one bone; up to 4 influences.\n\
