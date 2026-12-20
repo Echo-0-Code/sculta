@@ -8,8 +8,26 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 | Tiling PBR materials | `tools/lrd/material_maps.py` (MaterialCraft), then `--texture <material>=<folder>` |
 | Baked lighting and AO atlas per room | `sculta-gamedev bake-light` |
 | Skinned models with animation clips | `sculta eval --rigged` |
+| Poses made at runtime (GDScript walks, IK, creatures) baked to a clip for `sculta shot` | `tools/lrd/bake_clip.gd` |
 | Procedural animal skeletons and spring bones | `lrd_animal_actions` (`animal_skeleton.gd`) |
 | Humanoid skeleton and spring bones | `lrd_npc_actions` (`humanoid_skeleton.gd`) |
+
+## Filming poses made at runtime
+
+`sculta shot` plays a `.glb`'s animation clips (`models[].clip`), but a character walked by GDScript or
+posed by IK has no clip to play. `tools/lrd/bake_clip.gd` plays the scene in Godot and records one:
+
+```sh
+godot --path <game> --headless --fixed-fps 30 -s res://tools/bake_clip.gd -- \
+    --scene res://crew.tscn --fps 30 --frames 480 --out /abs/crew_walk.glb --clip Walk [--warmup 30]
+```
+
+Copy the script into the game first (`res://tools/` here). It records every bone's final pose (after IK
+and other `SkeletonModifier3D`s) and every `Node3D`'s local transform, one key per frame, drops tracks
+that never move, and writes the scene with that clip. Then use it in the shot with
+`{"glb": "crew_walk.glb", "clip": {"name": "Walk", "start": <first shot frame>, "loop": false}}` and the
+same `fps`. `--warmup` frames play before recording starts, for walks that need to settle. The scene's
+scripts should step by frame or by `delta`, which `--fixed-fps` keeps at 1/fps.
 
 ## Still done in Blender
 
