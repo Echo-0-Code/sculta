@@ -1135,6 +1135,8 @@ struct Parser<'a> {
     macros: HashMap<String, MacroDef>,
     last_stmt_bare_selector: Option<(usize, String, String)>,
     current_target: Option<String>,
+    /// Line of the statement being evaluated, for errors raised inside macros and lists.
+    stmt_line: usize,
     pending_group: Option<(String, Option<sculta_core::Pivot>)>,
     bool_read_depth: usize,
     consumed_reads: Vec<String>,
@@ -1238,7 +1240,11 @@ impl<'a> Parser<'a> {
                     "script exceeds maximum statement limit ({max_stmts})"
                 ));
             }
+            let mark = sculta_core::boolean::tool_nudge_mark();
             self.parse_stmt()?;
+            if let Some(mark) = mark {
+                self.check_statement_nudges(mark)?;
+            }
             if !matches!(self.peek(), Tok::Newline | Tok::Eof) {
                 return Err(format!(
                     "line {}: unexpected {} after end of statement (one statement per line, or separate with ';')",
@@ -1321,6 +1327,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A strict script fails at the statement whose Boolean needed a shifted tool, naming the
+    /// part it assigns and its line, instead of at the end of the script as 'scene'.
+    fn check_statement_nudges(&mut self, mark: usize) -> Result<(), String> {
+        if !self.scene.strict_manifold {
+            return Ok(());
+        }
+        let events = sculta_core::boolean::tool_nudges_since(mark);
+        if !events.iter().any(|e| e.kind.perturbs_result()) {
+            return Ok(());
+        }
+        let target = self.current_target.clone().unwrap_or_else(|| "result".to_string());
+        let reason = sculta_core::boolean::tool_nudge_warning(&events).unwrap_or_default();
+        let typed = crate::LangError::InvariantViolation {
+            context: format!("line {}: '{target}'", self.stmt_line),
+            part: target,
+            reason,
+        };
+        let msg = typed.to_string();
+        self.invariant_err = Some(typed);
+        Err(msg)
+    }
+
     fn map_scene_err(&mut self, ctx: &str, err: sculta_core::SceneError) -> String {
         let typed = crate::LangError::from_scene(ctx, err);
         let msg = typed.to_string();
@@ -1332,6 +1360,7 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self) -> Result<(), String> {
         let stmt_line = self.line();
+        self.stmt_line = stmt_line;
         self.last_stmt_bare_selector = None;
         self.current_target = None;
         self.pending_group = None;
@@ -3811,13 +3840,73 @@ impl<'a> Parser<'a> {
                     return Ok(Arc::new(first));
                 }
                 let op_id = self.scene.next_op();
-                sculta_core::boolean::boolean_batch(&first, &meshes, BoolOp::Union, None, op_id)
-                    .map(Arc::new)
-                    .map_err(|e| format!("{ctx}: {e}"))
+                let (out, events) = sculta_core::boolean::with_tool_nudge_report(|| {
+                    sculta_core::boolean::boolean_batch(&first, &meshes, BoolOp::Union, None, op_id)
+                })
+                .map_err(|e| format!("{ctx}: {e}"))?;
+                self.accept_list_union_nudges(ctx, &first, &meshes, &events)?;
+                Ok(Arc::new(out))
             }
             Val::Mesh(m) => Ok(m),
             other => other.as_mesh(ctx).map(Arc::new),
         }
+    }
+
+    /// Check the tool shifts of a list union, as a pipe op checks its own. A strict failure names
+    /// the part being assigned, the statement line and the first list item whose union shifts.
+    fn accept_list_union_nudges(
+        &mut self,
+        ctx: &str,
+        first: &PolyMesh,
+        rest: &[PolyMesh],
+        events: &[sculta_core::boolean::ToolNudge],
+    ) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let target = self.current_target.clone().unwrap_or_else(|| "result".to_string());
+        let line = self.stmt_line;
+        let context = format!("line {line}: {target} = [list union]");
+        let Err(err) = self.scene.accept_boolean_nudges(&context, &target, events) else {
+            return Ok(());
+        };
+        let item = self.first_shifting_item(first, rest);
+        let total = rest.len() + 1;
+        let which = match item {
+            Some(2) => format!("list item 2 of {total} needs a shifted tool to join item 1"),
+            Some(i) => format!("list item {i} of {total} needs a shifted tool to join items 1-{}", i - 1),
+            None => format!("the union of the {total} list items needs a shifted tool"),
+        };
+        let via = if ctx.starts_with(&format!("line {line}:")) { String::new() } else { format!(", via {ctx}") };
+        let typed = crate::LangError::InvariantViolation {
+            context: format!("line {line}: '{target}', {which}{via}"),
+            part: target,
+            reason: match err {
+                sculta_core::SceneError::InvariantViolation { reason, .. } => reason,
+                other => other.to_string(),
+            },
+        };
+        let msg = typed.to_string();
+        self.invariant_err = Some(typed);
+        Err(msg)
+    }
+
+    /// Union the items one by one and return the 1-based index of the first whose union needs a
+    /// shifted tool. Only runs after a strict failure.
+    fn first_shifting_item(&mut self, first: &PolyMesh, rest: &[PolyMesh]) -> Option<usize> {
+        let mut acc = first.clone();
+        for (i, item) in rest.iter().enumerate() {
+            let op_id = self.scene.next_op();
+            let (next, events) = sculta_core::boolean::with_tool_nudge_report(|| {
+                sculta_core::boolean::boolean_batch(&acc, std::slice::from_ref(item), BoolOp::Union, None, op_id)
+            })
+            .ok()?;
+            if events.iter().any(|e| e.kind.perturbs_result()) {
+                return Some(i + 2);
+            }
+            acc = next;
+        }
+        None
     }
 
     fn apply_pipe_op(
@@ -5317,6 +5406,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         macros: HashMap::new(),
         last_stmt_bare_selector: None,
         current_target: None,
+        stmt_line: 0,
         pending_group: None,
         bool_read_depth: 0,
         consumed_reads: Vec::new(),

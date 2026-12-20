@@ -5976,6 +5976,17 @@ pub fn with_tool_nudge_report<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<
     result.map(|value| (value, events))
 }
 
+/// How many tool shifts the innermost open report holds, or `None` outside a report. Pair with
+/// [`tool_nudges_since`] to attribute shifts to one step of a longer report.
+pub fn tool_nudge_mark() -> Option<usize> {
+    TOOL_NUDGES.with(|n| n.borrow().as_ref().map(Vec::len))
+}
+
+/// The tool shifts recorded in the innermost open report since `mark`.
+pub fn tool_nudges_since(mark: usize) -> Vec<ToolNudge> {
+    TOOL_NUDGES.with(|n| n.borrow().as_ref().map(|v| v.get(mark..).unwrap_or_default().to_vec()).unwrap_or_default())
+}
+
 // A failed batch must discard the events from earlier successful subgroups.
 fn report_nudges_in_scope<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let mark = TOOL_NUDGES.with(|n| n.borrow().as_ref().map(Vec::len));
