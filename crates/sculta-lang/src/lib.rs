@@ -279,7 +279,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `weight(\"part\", \"Bone\", (x,y,z), radius, strength=1, hardness=0)` — sphere brush moving weight to a bone. Check with `--pose weights` (colour per bone).\n\
              - `spring(\"Root\", \"End\", stiffness=, drag=, gravity=, end_length=)` marks a spring-bone chain for the game.\n\
              - Skinned GLB: `sculta eval --rigged --out model.glb script.sculta` (MCP `export` `rigged: true`) writes skeleton, weights, one animation per clip, `model.glb.springs.json`, and per-bone capsule `model.glb.hitboxes.json` (Godot: `tools/lrd/hitboxes.gd`). `sculta-gamedev rigged x.sculta --out x.glb --tscn x.tscn` (MCP `gamedev_rigged`) adds a CharacterBody3D scene; `compile` drops the skeleton.\n\
-             - CLI: `sculta render --pose NAME|FILE[,..] [--time T[,..] | --frames N] [--cols N] [--view V | --camera FILE] [--rig rig.json] -o out.png script.sculta`; several poses/times make one contact sheet. MCP: `eval`/`export` `pose` + `frames` with a .png path.\n\
+             - CLI: `sculta render --pose NAME|FILE[,..] [--time T[,..] | --frames N] [--cols N] [--frame-to rest|union|x0,y0,z0,x1,y1,z1] [--view V | --camera FILE] [--rig rig.json] -o out.png script.sculta`; several poses/times make one contact sheet, framed on all cells together unless `--frame-to rest` (or a box) fixes the camera. MCP: `eval`/`export` `pose` + `frames` with a .png path.\n\
              - `--rig` takes the same JSON as tools/lrd/rig_model.py (bones, bind, anims) plus optional `poses`; `rest` is always a valid pose."
         ),
         "character" | "characters" | "soft" => Ok(

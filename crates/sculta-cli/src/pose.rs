@@ -1,7 +1,7 @@
-//! `--pose` / `--rig` / `--time` / `--frames` / `--cols`: render a rigged scene in a pose or clip frame.
+//! `--pose` / `--rig` / `--time` / `--frames` / `--cols` / `--frame-to`: render a rigged scene in a pose or clip frame.
 
 use sculta_core::render::Camera;
-use sculta_core::rig::{render_posed_png, Pose, PoseRequest, Rig};
+use sculta_core::rig::{render_posed_png, FrameTo, Pose, PoseRequest, Rig};
 use sculta_core::{Scene, SceneError};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ pub struct PoseOptions {
     /// Sample this many evenly spaced times from the start of the clip to its end.
     pub frames: Option<usize>,
     pub cols: Option<usize>,
+    pub frame_to: Option<FrameTo>,
 }
 
 impl PoseOptions {
@@ -24,6 +25,7 @@ impl PoseOptions {
             || !self.times.is_empty()
             || self.frames.is_some()
             || self.cols.is_some()
+            || self.frame_to.is_some()
     }
 }
 
@@ -98,6 +100,7 @@ pub fn render(
         times: opts.times.clone(),
         frames: opts.frames,
         cols: opts.cols,
+        frame_to: opts.frame_to.unwrap_or_default(),
     };
     let (bytes, notes) = render_posed_png(scene, &rig, &req, size, view, cam.as_ref()).map_err(err)?;
     fs::write(png, bytes).map_err(|e| err(format!("write {}: {e}", png.display())))?;
