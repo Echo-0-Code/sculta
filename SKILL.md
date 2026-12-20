@@ -110,7 +110,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `subsurf(levels=1, crease=false)` — Catmull-Clark subdivision (`crease=true` preserves sharp rims).
   - `extrude(faces, d)` requires a nonzero distance. Use positive `d` to extend a face or negative `d` to cut a pocket.
   - `inset(faces, amt, depth=0)` and `extrude` accept selectors such as `top`, `bottom`, `sides` and `all`.
-  - `mirror(x|y|z)` | `pattern_linear(n, step=(dx,dy,dz))` / `array(n, step=)` | `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)` | `decimate(ratio=0.5, faces=)` (QEM LOD reduction preserving watertightness)
+  - `mirror(x|y|z)` | `pattern_linear(n, step=(dx,dy,dz))` / `array(n, step=)` | `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)` | `decimate(ratio=0.5, faces=, borders=false)` (QEM LOD reduction preserving watertightness; `borders=true` keeps material borders clean)
 - **Soft characters** (`sculta spec --topic character`):
 
 | Op | Example | What it does |
@@ -119,6 +119,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `offset(d, clip=mesh, round=0, voxel_size=)` | `shirt = body \| offset(0.015, clip=box(0.7, 0.7, 0.5, z0=0.9), round=0.01)` | Grow (or with negative `d` shrink) along the normals; `clip` keeps what is inside a closed mesh and `round` softens that hem. Body-following clothes. |
 | `paint(shape, at=, dir=(0,1,0), size=, width=, points=, mat=, color=, up=, rot=, depth=)` | `\| paint("dot", at=[(-0.1,0,1.6),(0.1,0,1.6)], size=0.06, mat="eye", color=(0.1,0.08,0.08))` | Flat decal as its own named material (one GLB primitive per material). Shapes `dot`, `oval`, `ring`, `stroke`, `arc`/`smile`/`brow`, `polygon`. Outline split + refined, stays watertight. |
 | `bind(part, "all", smooth=12)` | `bind("body", "all", smooth=12)` | Automatic weights for one soft mesh: nearest bone (scaled by body thickness) then surface smoothing, max 4 influences; export with `--rigged`. |
+| `bind(part, from=)` | `bind("shirt", from="body")` | A clothing shell copies the weights of the nearest point on the body, so it bends with the skin under it. |
 
 - **Transforms & Relational Placement:**
   - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`

@@ -990,7 +990,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         ],
         "units" | "unit" => &["name", "unit"],
         "bone" => &["name", "parent", "head", "tail"],
-        "bind" => &["part", "bones", "bone", "falloff", "influences", "smooth"],
+        "bind" => &["part", "bones", "bone", "falloff", "influences", "smooth", "from"],
         "weight" => &["part", "bone", "center", "radius", "strength", "hardness"],
         "spring" => &["root", "end", "stiffness", "drag", "gravity", "end_length"],
         "pose" | "key" => &[],
@@ -1065,7 +1065,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "mirror" => &["axis", "union"],
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
-        "decimate" | "lod" => &["ratio", "faces", "target_faces"],
+        "decimate" | "lod" => &["ratio", "faces", "target_faces", "borders"],
         "hull" => &[],
         "smooth" => &["angle", "weighted"],
         "pivot" => &["mode", "at"],
@@ -2634,6 +2634,27 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: bind(part, bone) is missing the part name"))?
                     .as_str(&ctx)?
                     .to_string();
+                // bind("shirt", from="body"): the shirt takes the body's bind and, per vertex, the
+                // weights of the nearest point on the body's surface.
+                if let Some(from) = kw.get("from") {
+                    let from = from.as_str(&ctx)?.to_string();
+                    if from == part {
+                        return Err(format!("{ctx}: bind('{part}', from=...) needs another part"));
+                    }
+                    let Some(bind) = self.scene.rig.bind.get(&from).cloned() else {
+                        return Err(format!("{ctx}: bind('{from}', ...) before taking its weights"));
+                    };
+                    if self.scene.rig.transfer.contains_key(&from) {
+                        return Err(format!("{ctx}: '{from}' takes its own weights from another part; bind from that one"));
+                    }
+                    if pos.get(1).is_some() || kw.contains_key("bones") || kw.contains_key("bone") {
+                        return Err(format!("{ctx}: bind(part, from=...) takes the bones from that part; give no bones"));
+                    }
+                    self.scene.rig.bind.insert(part.clone(), bind);
+                    self.scene.rig.transfer.insert(part, from);
+                    return Ok(Val::Bool(true));
+                }
+                self.scene.rig.transfer.remove(&part);
                 let bones = pos
                     .get(1)
                     .or_else(|| kw.get("bones"))
@@ -4583,7 +4604,9 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .map(|x| x.max(4.0) as usize);
-                sculta_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id)
+                // borders=true keeps the lines between materials (hair, a boot top) clean.
+                let borders = kw.get("borders").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                sculta_core::ops::decimate_mesh_ex(&mesh, ratio, target_faces, borders, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))
             }
             "smooth" => {
