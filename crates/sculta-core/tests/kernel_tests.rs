@@ -1649,22 +1649,23 @@ fn test_issue_82_glb_base_color_srgb_to_linear_roundtrip() {
 }
 
 #[test]
-fn test_issue_93_open_top_requires_flat_top_face() {
+fn test_issue_93_open_top_opens_a_curved_top() {
+    // Upstream #93 refused open_top without a flat top. LRD #93: a curved top (a sphere's cap, a
+    // lying cylinder's crown) is opened along its sharp-free up-facing patch instead.
     let sph = sculta_core::primitives::make_sphere(1.0, 24, 16, 1);
-    let err = sculta_core::ops::shell_solid(&sph, 0.1, true, 2).unwrap_err();
-    assert!(
-        err.contains("open_top=true"),
-        "expected open_top error on sphere, got {err}"
-    );
-    let err2 = sculta_core::deform::solidify_mesh(&sph, 0.1, -1.0, true, 3).unwrap_err();
-    assert!(
-        err2.contains("open_top=true"),
-        "expected open_top error on solidify sphere, got {err2}"
-    );
-
     let mut hcyl = sculta_core::primitives::make_cylinder(1.0, 3.0, 24, 4);
     hcyl.rotate_deg(0.0, 90.0, 0.0);
-    assert!(sculta_core::ops::shell_solid(&hcyl, 0.1, true, 5).is_err());
+    for (name, solid) in [("sphere", &sph), ("lying cylinder", &hcyl)] {
+        let open = sculta_core::ops::shell_solid(solid, 0.1, true, 2).unwrap();
+        let inv = MeshInvariants::compute(&open);
+        assert!(inv.is_valid_solid() && inv.components == 1, "{name}: {inv:?}");
+        assert!(inv.tags.contains_key("rim"), "{name}: the opened top is bridged by a rim");
+        assert!(inv.volume < 0.5 * MeshInvariants::compute(solid).volume, "{name} is hollow");
+    }
+    // A steep spire has no up-facing face at its highest point, so it still says why not.
+    let spire = sculta_core::primitives::make_cone(1.0, 0.0, 2.0, 24, 7);
+    let err = sculta_core::ops::shell_solid(&spire, 0.1, true, 8).unwrap_err();
+    assert!(err.contains("open_top=true found no top face"), "{err}");
 
     // Closed shell (open_top=false) on sphere still works cleanly
     let closed = sculta_core::ops::shell_solid(&sph, 0.1, false, 6).unwrap();
