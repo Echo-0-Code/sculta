@@ -1355,6 +1355,46 @@ pub struct PoseRequest {
     /// Evenly spaced samples from the start of a clip to its end.
     pub frames: Option<usize>,
     pub cols: Option<usize>,
+    /// What every cell is framed on.
+    pub frame_to: FrameTo,
+}
+
+/// The camera of a posed render: fitted to all cells together, to the rest pose, or to a box.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum FrameTo {
+    /// The union of every cell's bounds (the default): nothing is cut off, but one far-flung part
+    /// shrinks everything else.
+    #[default]
+    Union,
+    /// The rest pose's bounds, so the model keeps its size; anything that leaves them is cut.
+    Rest,
+    /// A model-space box `(min, max)`.
+    Box([f64; 3], [f64; 3]),
+}
+
+impl FrameTo {
+    /// `union`, `rest`, or a box `x0,y0,z0,x1,y1,z1`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "union" => return Ok(Self::Union),
+            "rest" => return Ok(Self::Rest),
+            _ => {}
+        }
+        let nums: Vec<f64> = text
+            .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']')
+            .split(',')
+            .map(|v| v.trim().parse::<f64>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("frame-to '{text}': use rest, union, or a box x0,y0,z0,x1,y1,z1"))?;
+        let [x0, y0, z0, x1, y1, z1] = nums[..] else {
+            return Err(format!("frame-to '{text}': a box takes six numbers x0,y0,z0,x1,y1,z1"));
+        };
+        if nums.iter().any(|v| !v.is_finite()) {
+            return Err(format!("frame-to '{text}': box numbers must be finite"));
+        }
+        let (lo, hi) = ([x0.min(x1), y0.min(y1), z0.min(z1)], [x0.max(x1), y0.max(y1), z0.max(z1)]);
+        Ok(Self::Box(lo, hi))
+    }
 }
 
 /// Render the rigged scene as a PNG: one view for one cell, a contact sheet for several.
@@ -1367,7 +1407,7 @@ pub fn render_posed_png(
     view: &str,
     camera: Option<&crate::render::Camera>,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    use crate::render::{render_camera_png_bytes, render_sheet_png_bytes, render_view_png_bytes};
+    use crate::render::{render_camera_png_bytes, render_sheet_png_bytes_framed, render_view_png_bytes};
     if rig.is_empty() {
         return Err("no rig: define bones with bone(...) in the script or pass a rig JSON".into());
     }
@@ -1412,7 +1452,18 @@ pub fn render_posed_png(
     if !unbound.is_empty() {
         notes.push(format!("note: parts with no bind() stay fixed: {}", unbound.join(", ")));
     }
-    let bytes = if meshes.len() == 1 {
+    let frame = match req.frame_to {
+        FrameTo::Union => None,
+        FrameTo::Rest => {
+            let b = rig.posed_mesh(scene, &Pose::new())?.0.aabb();
+            Some((b.min, b.max))
+        }
+        FrameTo::Box(lo, hi) => Some((Vec3::from_array(lo), Vec3::from_array(hi))),
+    };
+    if frame.is_some() && camera.is_some() {
+        return Err("frame-to sets the camera; leave out the camera file, or frame-to".into());
+    }
+    let bytes = if meshes.len() == 1 && frame.is_none() {
         match camera {
             Some(cam) => render_camera_png_bytes(&meshes[0], cam)?,
             None => render_view_png_bytes(&meshes[0], size, view)?,
@@ -1429,7 +1480,13 @@ pub fn render_posed_png(
             meshes.len(),
             cells.iter().enumerate().map(|(i, c)| format!("{}={}", i + 1, c.0)).collect::<Vec<_>>().join(" ")
         ));
-        render_sheet_png_bytes(&meshes, cols, sheet_view, size / cols)?
+        if let Some((lo, hi)) = frame {
+            notes.push(format!(
+                "frame: every cell framed on [{:.3},{:.3},{:.3}]..[{:.3},{:.3},{:.3}]; parts that leave it are cut at the cell edge",
+                lo.x, lo.y, lo.z, hi.x, hi.y, hi.z
+            ));
+        }
+        render_sheet_png_bytes_framed(&meshes, cols, sheet_view, size / cols, frame)?
     };
     Ok((bytes, notes))
 }
