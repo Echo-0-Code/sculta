@@ -20,7 +20,9 @@ chunks named `part_frag0`, `part_frag1`, ... in a `part_frags` group, next to th
 chunk is watertight and together they hold the part's volume; the faces the cuts make are tagged
 `inner` and use a `<material>_inner` material (`inner=` sets its colour, default the outside darkened),
 so stone, wood grain or concrete shows inside when it breaks. `at=` packs small chunks near an impact
-point; `stretch=6, grain=(0,0,1)` makes splinters along a beam. The same `seed` gives the same chunks.
+point; `stretch=6, grain=(0,0,1)` makes splinters along a beam. `pattern="radial"` breaks a pane the
+way glass does: spokes from `at=` (or the middle) and rings around it, across the part's thinnest axis,
+small pieces near the hit and long daggers at the frame. The same `seed` gives the same chunks.
 
 ```sh
 sculta eval --strict --scene --out column.glb <<'EOF'
@@ -28,6 +30,16 @@ column = cyl(0.4, 2.4, z0=0) | mat("stone", color=(0.7,0.68,0.63))
 fracture("column", n=10, seed=4, inner=(0.45,0.42,0.38))
 EOF
 ```
+
+```sh
+sculta eval --strict --scene --out window.glb <<'EOF'
+pane = box(1.0, 0.006, 1.2) | mat("glass", color=(0.75,0.86,0.9,0.25))
+fracture("pane", n=36, seed=2, pattern="radial", at=(0.15,0,0.2), inner=(0.8,0.9,0.92))
+EOF
+```
+
+For panes that break at runtime at any point, lrd_destruction 1.6.0's `LRDGlassPane` cuts the same
+pattern itself; pre-cut glass suits a scripted break or a pane with an odd outline.
 
 In Godot (lrd_destruction 1.5.0 or later) the chunks become the part's shards as they are:
 
