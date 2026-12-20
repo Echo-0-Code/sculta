@@ -644,6 +644,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "pose" | "key" => return None,
         "reach" => 4,
         "reach_key" => 5,
+        "spin" => 5,
         "limit" => 3,
         "undo" => 0,
         "box" => 3,
@@ -804,6 +805,7 @@ const CALL_NAMES: &[&str] = &[
     "key",
     "reach",
     "reach_key",
+    "spin",
     "limit",
     "inst",
     "instance",
@@ -998,6 +1000,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "pose" | "key" => &[],
         "reach" => &["pose", "bone", "target", "bend", "chain", "twist"],
         "reach_key" => &["clip", "time", "bone", "target", "bend", "chain", "twist"],
+        "spin" => &["clip", "bone", "axis", "rpm", "duration", "turns", "start", "from"],
         "limit" => &["bone", "min", "max"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
@@ -2836,6 +2839,45 @@ impl<'a> Parser<'a> {
                     self.scene.rig.reach_pose(&label, &bone, target, bend, chain, twist)
                 };
                 solved.map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Bool(true));
+            }
+            // spin("clip", "Prop", axis=y, rpm=600, duration=2.4) turns a bone steadily: two keys
+            // whose angle runs on past 180 degrees (keys interpolate the angle as written).
+            "spin" => {
+                let usage = "spin(clip, bone, axis=x|y|z, rpm=, duration=) or turns= instead of rpm";
+                let arg = |i: usize, key: &str| {
+                    pos.get(i).or_else(|| kw.get(key)).ok_or(format!("{ctx}: {usage} is missing '{key}'"))
+                };
+                let clip = arg(0, "clip")?.as_str(&ctx)?.to_string();
+                let bone = arg(1, "bone")?.as_str(&ctx)?.to_string();
+                if self.scene.rig.bone(&bone).is_none() {
+                    return Err(format!("{ctx}: unknown bone '{bone}' (define it with bone(...) first)"));
+                }
+                let axis = match arg(2, "axis")?.as_str(&ctx)? {
+                    "x" | "X" => 0,
+                    "y" | "Y" => 1,
+                    "z" | "Z" => 2,
+                    other => return Err(format!("{ctx}: spin axis must be x, y or z, not '{other}'")),
+                };
+                let num = |v: Option<&Val>| v.map(|v| v.as_num(&ctx)).transpose();
+                let duration = arg(4, "duration")?.as_num(&ctx)?;
+                let start = num(kw.get("start"))?.unwrap_or(0.0);
+                let from = num(kw.get("from"))?.unwrap_or(0.0);
+                let turns = match (num(pos.get(3).or_else(|| kw.get("rpm")))?, num(kw.get("turns"))?) {
+                    (Some(rpm), None) => rpm * duration / 60.0,
+                    (None, Some(turns)) => turns,
+                    _ => return Err(format!("{ctx}: give spin either rpm= or turns=, not both or neither")),
+                };
+                let numbers = [duration, start, from, turns];
+                if numbers.iter().any(|v| !v.is_finite()) || duration <= 0.0 || start < 0.0 {
+                    return Err(format!("{ctx}: spin needs finite numbers, duration > 0 and start >= 0"));
+                }
+                let track = self.scene.rig.anims.entry(clip).or_default().tracks.entry(bone).or_default();
+                for (t, deg) in [(start, from), (start + duration, from + 360.0 * turns)] {
+                    let mut k = vec![t, 0.0, 0.0, 0.0];
+                    k[1 + axis] = deg;
+                    track.push(k);
+                }
                 return Ok(Val::Bool(true));
             }
             // pose("name", "Bone", (rx,ry,rz), ...) stores a named pose.
