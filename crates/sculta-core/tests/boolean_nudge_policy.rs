@@ -75,3 +75,53 @@ fn scene_direct_strict_does_not_replace_or_consume_operands() {
         }
     }
 }
+
+/// #94: thin tubes that meet at one point (stays at a masthead) union exactly, without a
+/// shifted tool, whether their ends meet or overlap.
+#[test]
+fn thin_tubes_meeting_at_a_point_union_without_a_shift() {
+    use sculta_core::boolean::{boolean_batch, with_tool_nudge_report, BoolOp};
+    use sculta_core::math::Vec3;
+    use sculta_core::primitives::make_tube;
+    let rnd = |i: u64| {
+        let mut x = i.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51afd7ed558ccd);
+        x ^= x >> 33;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let exact = |a: &sculta_core::PolyMesh, tools: &[sculta_core::PolyMesh]| {
+        let (out, events) = with_tool_nudge_report(|| boolean_batch(a, tools, BoolOp::Union, None, 9)).unwrap();
+        (out, events.iter().any(|e| e.kind.perturbs_result()))
+    };
+    // The dinghy: two shrouds and a forestay ending at the masthead, and the issue's example.
+    let p = Vec3::new(0.0, 1.1, 4.2);
+    let stays = [
+        make_tube(&[p, Vec3::new(-0.78, 0.95, 0.4)], 0.004, 12, false, 1).unwrap(),
+        make_tube(&[p, Vec3::new(0.78, 0.95, 0.4)], 0.004, 12, false, 2).unwrap(),
+        make_tube(&[Vec3::new(0.0, 2.05, 0.55), p], 0.004, 12, false, 3).unwrap(),
+    ];
+    let (out, shifted) = exact(&stays[0], &stays[1..]);
+    assert!(!shifted, "dinghy stays needed a shifted tool");
+    let inv = sculta_core::MeshInvariants::compute(&out);
+    assert!(inv.watertight && inv.non_manifold_edges == 0, "dinghy stays: {inv:?}");
+    let top = Vec3::new(0.0, 0.0, 4.0);
+    let issue = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)]
+        .map(|end| make_tube(&[top, end], 0.004, 12, false, 4).unwrap());
+    assert!(!exact(&issue[0], &issue[1..]).1, "issue #94 example needed a shifted tool");
+
+    // Random pairs from one point, ends meeting or passing it by half a radius.
+    let mut shifted = Vec::new();
+    for k in 0..60u64 {
+        let p = Vec3::new(rnd(k * 7) * 2.0 - 1.0, rnd(k * 7 + 1) * 2.0 - 1.0, 3.0 + rnd(k * 7 + 2));
+        let dir = |s: u64| Vec3::new(rnd(s) * 2.0 - 1.0, rnd(s + 1) * 2.0 - 1.0, -rnd(s + 2) - 0.2);
+        let (da, db) = (dir(k * 7 + 3), dir(k * 7 + 5));
+        let past = if k % 2 == 0 { 0.0 } else { 0.002 };
+        let a = make_tube(&[p - da.normalized() * past, p + da * 3.0], 0.004, 12, false, 1).unwrap();
+        let b = make_tube(&[p + db * 3.0, p - db.normalized() * past], 0.004, 12, false, 2).unwrap();
+        if exact(&a, std::slice::from_ref(&b)).1 {
+            shifted.push(k);
+        }
+    }
+    assert!(shifted.is_empty(), "pairs needing a shifted tool: {shifted:?}");
+}

@@ -3,10 +3,10 @@
 use sculta_core::Scene;
 use sculta_lang::{eval_script_typed, Dialect, LangError};
 
-/// Three stays meeting at one masthead point, the third arriving from the bow.
-const STAYS: &str = "[tube([(0, 1.1, 4.2), (-0.78, 0.95, 0.4)], r=0.004), \
-                     tube([(0, 1.1, 4.2), (0.78, 0.95, 0.4)], r=0.004), \
-                     tube([(0, 2.05, 0.55), (0, 1.1, 4.2)], r=0.004)]";
+/// Three items; the third touches the first a hair off flush, which only a shifted tool joins
+/// (the NEAR contact of tool_nudge_warning.rs). The second is away from both.
+const STAYS: &str = "[box(2, 2, 2), box(0.5, 0.5, 0.5, at=(0, -1, 0)), \
+                     box(1, 1, 1) | rot(0, 0, 0.0000001) | move(1.499999, 1, 1.5)]";
 
 fn strict_err(src: &str) -> LangError {
     let mut s = Scene::new();
