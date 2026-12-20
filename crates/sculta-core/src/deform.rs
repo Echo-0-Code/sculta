@@ -206,6 +206,50 @@ fn subdivide_across_axis(mesh: &PolyMesh, axis: char, steps: usize, op_id: u32) 
     out
 }
 
+/// Faces turning less than this from straight up may belong to a curved top.
+const CURVED_TOP_MIN_UP: f64 = 0.5;
+/// Largest bend between neighbouring faces of one curved top, as the cosine of the angle (40°).
+const CURVED_TOP_MIN_COS: f64 = 0.766;
+
+/// The faces of a curved top: starting from the up-facing faces that touch the highest point
+/// (`z_max`), every face reachable across edges that faces up (normal z above
+/// `CURVED_TOP_MIN_UP`) and bends less than 40° from its neighbour. A sharp edge, such as a hull's
+/// sheer line where deck meets topside, ends the patch.
+fn curved_top_faces(mesh: &PolyMesh, z_max: f64, z_tol: f64) -> std::collections::BTreeSet<usize> {
+    let normals: Vec<Vec3> = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
+    let up = |fi: usize| normals[fi].len_sq() > 1e-12 && normals[fi].normalized().z > CURVED_TOP_MIN_UP;
+    let mut by_edge: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let k = f.verts.len();
+        for ci in 0..k {
+            let (a, b) = (f.verts[ci], f.verts[(ci + 1) % k]);
+            by_edge.entry((a.min(b), a.max(b))).or_default().push(fi);
+        }
+    }
+    let mut top: std::collections::BTreeSet<usize> = (0..mesh.faces.len())
+        .filter(|&fi| up(fi) && mesh.faces[fi].verts.iter().any(|&vi| (mesh.verts[vi].z - z_max).abs() < z_tol))
+        .collect();
+    let mut stack: Vec<usize> = top.iter().copied().collect();
+    while let Some(fi) = stack.pop() {
+        let f = &mesh.faces[fi];
+        let k = f.verts.len();
+        for ci in 0..k {
+            let (a, b) = (f.verts[ci], f.verts[(ci + 1) % k]);
+            for &g in by_edge.get(&(a.min(b), a.max(b))).map_or(&[][..], Vec::as_slice) {
+                if g != fi
+                    && !top.contains(&g)
+                    && up(g)
+                    && normals[fi].normalized().dot(normals[g].normalized()) > CURVED_TOP_MIN_COS
+                {
+                    top.insert(g);
+                    stack.push(g);
+                }
+            }
+        }
+    }
+    top
+}
+
 /// True normal-offset Solidify modifier (angle-weighted vertex pseudonormals + miter clamping).
 /// Works cleanly on concave L-shapes, curved vaults, and open shells without AABB distortion!
 /// When `open_top == true` on a closed solid, removes top faces (`normal.z > 0.85` at `z_max`) first,
@@ -241,7 +285,13 @@ pub fn solidify_mesh(
         keep_faces.push(fi);
     }
     if open_top && skipped_top == 0 {
-        return Err("open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)".into());
+        // No flat top: open the smooth up-facing patch at the highest point instead, such as the
+        // deck of a lofted hull whose sheer rises toward bow and stern.
+        let top = curved_top_faces(mesh, bb.max.z, z_tol);
+        if top.is_empty() {
+            return Err("open_top=true found no top face to open: no flat top, and no up-facing face at the highest point (pass open_top=false)".into());
+        }
+        keep_faces.retain(|fi| !top.contains(fi));
     }
     if keep_faces.is_empty() {
         return Err("solidify: no faces left after removing top".into());

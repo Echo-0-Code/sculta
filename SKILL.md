@@ -106,7 +106,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 - **Booleans:** `add(b, at=)`, `cut(b, at=)`, `intersect(b)` — `at=[...]` runs fast batch CSG.
 - **Features:**
   - `bevel(edges, w, segs=1)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (never guess integer edge indices).
-  - `shell(t, open_top=true)` — hollow solid with wall thickness `t`.
+  - `shell(t, open_top=true)` — hollow solid with wall thickness `t`. `open_top` removes the flat top or, if there is none, the smooth up-facing patch at the highest point (a lofted hull's deck under a rising sheer).
   - `subsurf(levels=1, crease=false)` — Catmull-Clark subdivision (`crease=true` preserves sharp rims).
   - `extrude(faces, d)` requires a nonzero distance. Use positive `d` to extend a face or negative `d` to cut a pocket.
   - `inset(faces, amt, depth=0)` and `extrude` accept selectors such as `top`, `bottom`, `sides` and `all`.
