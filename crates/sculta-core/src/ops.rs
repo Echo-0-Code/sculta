@@ -3170,6 +3170,19 @@ pub fn decimate_mesh(
     target_faces: Option<usize>,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    decimate_mesh_ex(mesh, target_ratio, target_faces, false, op_id)
+}
+
+/// [`decimate_mesh`], optionally keeping the borders between materials where they are: each edge
+/// between two materials adds a heavy quadric for the plane through it square to its faces, so a
+/// collapse can slide along the border but not cut across it (painted hair, a boot top).
+pub fn decimate_mesh_ex(
+    mesh: &PolyMesh,
+    target_ratio: f64,
+    target_faces: Option<usize>,
+    keep_borders: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("decimate: empty mesh".into());
     }
@@ -3178,6 +3191,13 @@ pub fn decimate_mesh(
             "decimate: ratio must be finite and in (0, 1] (got {target_ratio}). Use faces= for an absolute target."
         ));
     }
+    let tidied;
+    let mesh = if keep_borders {
+        tidied = tidy_material_borders(mesh);
+        &tidied
+    } else {
+        mesh
+    };
     let ratio = target_ratio.max(0.05);
     let mut tris = decimation_triangles(mesh);
     let orig_tris = tris.len();
@@ -3195,7 +3215,7 @@ pub fn decimate_mesh(
         } else {
             None
         };
-        let mut out = decimate_to_goal(mesh, tris, goal, op_id, index);
+        let mut out = decimate_to_goal(mesh, tris, goal, op_id, index, keep_borders);
         if !clean {
             return Ok(out);
         }
@@ -3214,6 +3234,74 @@ pub fn decimate_mesh(
         goal = orig_tris - 2 * (collapses / 2);
         tris = decimation_triangles(mesh);
     }
+}
+
+/// Smooths the lines between materials that a voxel blend leaves stepped face by face: a face
+/// most of whose neighbours wear another material takes it (twice over), then each vertex on a
+/// single border line is eased toward the middle of its two neighbours along it, keeping its
+/// distance from the surface small.
+pub fn tidy_material_borders(mesh: &PolyMesh) -> PolyMesh {
+    use std::collections::HashMap;
+    let mut out = mesh.clone();
+    let mut edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::with_capacity(out.faces.len() * 3);
+    for (fi, f) in out.faces.iter().enumerate() {
+        let n = f.verts.len();
+        for i in 0..n {
+            let (a, b) = (f.verts[i], f.verts[(i + 1) % n]);
+            edge_faces.entry(if a < b { (a, b) } else { (b, a) }).or_default().push(fi);
+        }
+    }
+    let mut neighbours: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); out.faces.len()];
+    for side in edge_faces.values() {
+        if side.len() == 2 {
+            neighbours[side[0]].push(side[1]);
+            neighbours[side[1]].push(side[0]);
+        }
+    }
+    for _ in 0..2 {
+        let mats: Vec<u16> = out.faces.iter().map(|f| f.mat_id).collect();
+        for (fi, f) in out.faces.iter_mut().enumerate() {
+            let around = &neighbours[fi];
+            let mut best = (0usize, f.mat_id);
+            for &g in around {
+                let m = mats[g];
+                if m == f.mat_id {
+                    continue;
+                }
+                let count = around.iter().filter(|&&h| mats[h] == m).count();
+                if count > best.0 {
+                    best = (count, m);
+                }
+            }
+            if best.0 * 2 > around.len() {
+                f.mat_id = best.1;
+            }
+        }
+    }
+    // Border lines: per vertex, its neighbours across edges between two materials.
+    let mut along: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); out.verts.len()];
+    let mut crowded = vec![false; out.verts.len()];
+    for (&(a, b), side) in &edge_faces {
+        if side.len() == 2 && out.faces[side[0]].mat_id != out.faces[side[1]].mat_id {
+            for (v, w) in [(a, b), (b, a)] {
+                if along[v].len() < 2 {
+                    along[v].push(w);
+                } else {
+                    crowded[v] = true;
+                }
+            }
+        }
+    }
+    for _ in 0..3 {
+        let verts = out.verts.clone();
+        for v in 0..verts.len() {
+            if along[v].len() == 2 && !crowded[v] {
+                let mid = (verts[along[v][0]] + verts[along[v][1]]) * 0.5;
+                out.verts[v] = verts[v] + (mid - verts[v]) * 0.5;
+            }
+        }
+    }
+    out
 }
 
 type DecimationTri = ([usize; 3], u16, SmallVec<[Tag; 2]>);
@@ -3252,6 +3340,7 @@ fn decimate_to_goal(
     goal: usize,
     op_id: u32,
     mut index: Option<CollapseIndex>,
+    keep_borders: bool,
 ) -> PolyMesh {
     use std::cmp::Ordering;
     use std::collections::{BinaryHeap, HashSet};
@@ -3325,6 +3414,43 @@ fn decimate_to_goal(
         }
         for &vi in t {
             v_tris[vi].push(ti);
+        }
+    }
+    if keep_borders {
+        // Edges between two materials, each with the triangles on either side.
+        let mut edges: std::collections::HashMap<(usize, usize), SmallVec<[usize; 2]>> =
+            std::collections::HashMap::with_capacity(tris.len() * 2);
+        for (ti, (t, _, _)) in tris.iter().enumerate() {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                edges.entry(if a < b { (a, b) } else { (b, a) }).or_default().push(ti);
+            }
+        }
+        // In a fixed order, so the sums (and the result) are the same every run.
+        let mut edges: Vec<_> = edges.into_iter().collect();
+        edges.sort_unstable_by_key(|e| e.0);
+        for ((a, b), side) in edges {
+            if side.len() != 2 || tris[side[0]].1 == tris[side[1]].1 {
+                continue;
+            }
+            let (pa, pb) = (verts[a], verts[b]);
+            let along = pb - pa;
+            let len = along.len();
+            if len < 1e-12 {
+                continue;
+            }
+            for &ti in &side {
+                let t = tris[ti].0;
+                let n = (verts[t[1]] - verts[t[0]]).cross(verts[t[2]] - verts[t[0]]);
+                let fence = n.cross(along);
+                if fence.len() < 1e-12 {
+                    continue;
+                }
+                // Weighted well above a face's own quadric (about its area), by the edge's length.
+                let nw = fence.normalized() * (len * 100.0);
+                let q = Quadric::from_plane(nw.x, nw.y, nw.z, -nw.dot(pa));
+                quadrics[a].add_assign(&q);
+                quadrics[b].add_assign(&q);
+            }
         }
     }
 

@@ -345,7 +345,8 @@ fn add_skin(
         json["nodes"][node]["skin"] = json!(skin);
         let mesh = json["nodes"][node]["mesh"].as_u64().ok_or("mesh node without a mesh")? as usize;
         let prims = json["meshes"][mesh]["primitives"].as_array().map_or(0, Vec::len);
-        let lookup = WeightLookup::new(rig, name, part_mesh);
+        let source = |from: &str| parts.iter().position(|p| p == from).map(|i| (*meshes[i]).clone());
+        let lookup = WeightLookup::new(rig.part_skin_weights(name, part_mesh, &source)?, part_mesh);
         for p in 0..prims {
             let attr = &json["meshes"][mesh]["primitives"][p]["attributes"];
             let position = attr["POSITION"].as_u64().ok_or("primitive without POSITION")? as usize;
@@ -387,8 +388,7 @@ struct WeightLookup {
 impl WeightLookup {
     const CELL: f64 = 1e-4;
 
-    fn new(rig: &Rig, part: &str, mesh: &PolyMesh) -> Self {
-        let weights = rig.mesh_skin_weights(part, mesh);
+    fn new(weights: Vec<Vec<(usize, f64)>>, mesh: &PolyMesh) -> Self {
         let mut cells: std::collections::HashMap<[i64; 3], Vec<(Vec3, usize)>> = std::collections::HashMap::new();
         for (i, &v) in mesh.verts.iter().enumerate() {
             cells.entry(Self::key(v)).or_default().push((v, i));

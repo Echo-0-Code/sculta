@@ -166,3 +166,44 @@ fn smoothed_auto_weights_on_a_blended_body_export_as_a_skin() {
     }
     assert!(blended > 20, "smoothing blends weights across joints ({blended} vertices)");
 }
+
+#[test]
+fn a_shell_bound_from_the_body_bends_with_it() {
+    let s = run(
+        "_hip = sphere(0.2, segs=32, rings=16) | move(0, 0, 0.9)\n\
+         _l = tube([(0.1, 0, 0.9), (0.1, 0, 0.1)], r=0.07, segs=32)\n\
+         _r = tube([(-0.1, 0, 0.9), (-0.1, 0, 0.1)], r=0.07, segs=32)\n\
+         body = blend([_hip, _l, _r], k=0.05, voxel_size=0.02) | mat(\"skin\")\n\
+         shorts = body | offset(0.02, clip=box(1, 1, 0.5, z0=0.5), voxel_size=0.02) | mat(\"pants\")\n\
+         bone(\"pelvis\", \"\", (0, 0, 0.9), (0, 0, 1.05))\n\
+         bone(\"thigh_l\", \"pelvis\", (0.1, 0, 0.85), (0.1, 0, 0.45))\n\
+         bone(\"calf_l\", \"thigh_l\", (0.1, 0, 0.45), (0.1, 0, 0.1))\n\
+         bone(\"thigh_r\", \"pelvis\", (-0.1, 0, 0.85), (-0.1, 0, 0.45))\n\
+         bone(\"calf_r\", \"thigh_r\", (-0.1, 0, 0.45), (-0.1, 0, 0.1))\n\
+         bind(\"body\", \"all\", smooth=8)\n\
+         bind(\"shorts\", from=\"body\")",
+    );
+    assert_eq!(s.rig.transfer["shorts"], "body");
+    assert_eq!(s.rig.bind["shorts"], s.rig.bind["body"]);
+    let out = s.export_rigged_glb(&s.rig).unwrap();
+    let (json, bin) = chunks(&out.bytes);
+    let node = json["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "shorts").unwrap();
+    let mesh = node["mesh"].as_u64().unwrap() as usize;
+    let names: Vec<String> = s.rig.bones.iter().map(|b| b.name.clone()).collect();
+    for prim in json["meshes"][mesh]["primitives"].as_array().unwrap() {
+        let a = &prim["attributes"];
+        let pos = attr(&json, bin, &a["POSITION"], 3, 4, |b| f32::from_le_bytes(b.try_into().unwrap()));
+        let w = attr(&json, bin, &a["WEIGHTS_0"], 4, 4, |b| f32::from_le_bytes(b.try_into().unwrap()));
+        let j = attr(&json, bin, &a["JOINTS_0"], 4, 2, |b| u16::from_le_bytes(b.try_into().unwrap()));
+        for ((p, w), j) in pos.iter().zip(&w).zip(&j) {
+            assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+            // The left leg of the shorts follows the left thigh, as the skin under it does.
+            if p[0] > 0.12 && p[1] < 0.65 {
+                let on_left: f32 = w.iter().zip(j).filter(|(_, &k)| names[k as usize].ends_with("_l")).map(|(x, _)| *x).sum();
+                assert!(on_left > 0.5, "shorts vertex {p:?} mostly on the left leg ({on_left})");
+            }
+        }
+    }
+    let bad = sculta_lang::eval_script(&mut Scene::new(), Dialect::Pipe, "a = sphere(1)\nbone(\"b\", \"\", (0,0,0), (0,0,1))\nbind(\"a\", from=\"nope\")");
+    assert!(bad.is_err(), "the source part must be bound first");
+}

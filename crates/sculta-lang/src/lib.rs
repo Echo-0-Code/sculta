@@ -195,7 +195,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "tangents" => Some("tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z)"),
         "decal_anchor" | "anchor" => Some("decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=)"),
         "vcolor" | "bake_color" => Some("vcolor(color=(r,g,b), low=, high=, axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)"),
-        "decimate" | "lod" => Some("decimate(ratio=0.5, faces=)"),
+        "decimate" | "lod" => Some("decimate(ratio=0.5, faces=, borders=false)"),
         "hull" => Some("hull()"),
         "collider" => Some("collider(part_or_mesh, n=4, name=)"),
         "remesh" => Some("remesh(voxel_size=0.0)"),
@@ -239,7 +239,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2 (auto-emits MikkTSpace glTF `TANGENT`)\n\
              - `tangents(mode=\"mikk\"|\"radial\", origin=, axis=)` — emit glTF `TANGENT` (`VEC4`); `\"radial\"` infers revolution axis for spun-metal anisotropy\n\
              - `vcolor(color=, low=, high=, axis=z, sun=, shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)` — bake per-corner vertex colors (gradients, directional/toon ramps, base/underside AO) exported as glTF 2.0 `COLOR_0`\n\
-             - `decimate(ratio=0.5, faces=)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0\n\
+             - `decimate(ratio=0.5, faces=, borders=false)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0; `borders=true` first smooths the lines between materials, then keeps them in place (painted hair, boot tops)\n\
              - `collider(\"part\", n=4)` — convex decomposition of a concave part into up to n `part_i_convcolonly` hull parts (Godot imports each as a convex collision shape); axis-aligned cuts, hulls always cover the part\n\
              - `hull()` — convex hull of a part (collision proxy). Godot imports `name_convcolonly` as a ConvexPolygonShape3D, `name_col` as a trimesh body: `crate_convcolonly = crate | hull()` with `--scene`"
         ),
@@ -273,6 +273,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `limit(\"ElbowR\", min=(x,y,z), max=(x,y,z))` — Euler-degree bounds that `reach` clamps to (a limit wins over the target; check with `--pose`).\n\
              - `bind(part, bones, falloff=4, influences=2)` — higher falloff keeps vertices to one bone; up to 4 influences.\n\
              - `bind(part, \"all\", smooth=12)` — every bone defined so far, weights seeded on the nearest bone and smoothed over the surface (influences default 4). Best for one blended body; legs never borrow the other leg's bones.\n\
+             - `bind(part, from=\"body\")` — a clothing shell takes the body's bones and, per vertex, the weights of the nearest point on the body's surface, so sleeves follow the arms and shorts the thighs.\n\
              - `weight(\"part\", \"Bone\", (x,y,z), radius, strength=1, hardness=0)` — sphere brush moving weight to a bone. Check with `--pose weights` (colour per bone).\n\
              - `spring(\"Root\", \"End\", stiffness=, drag=, gravity=, end_length=)` marks a spring-bone chain for the game.\n\
              - Skinned GLB: `sculta eval --rigged --out model.glb script.sculta` (MCP `export` `rigged: true`) writes skeleton, weights, one animation per clip, `model.glb.springs.json`, and per-bone capsule `model.glb.hitboxes.json` (Godot: `tools/lrd/hitboxes.gd`). `sculta-gamedev rigged x.sculta --out x.glb --tscn x.tscn` (MCP `gamedev_rigged`) adds a CharacterBody3D scene; `compile` drops the skeleton.\n\
