@@ -565,6 +565,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[bb.len()]
 }
 
+/// The first of `keys` given as a keyword, as a number.
+fn num_kw(kw: &HashMap<String, Val>, keys: &[&str], ctx: &str) -> Result<Option<f64>, String> {
+    keys.iter().find_map(|k| kw.get(*k)).map(|v| v.as_num(ctx)).transpose()
+}
+
 fn check_allowed_kwargs(
     kw: &HashMap<String, Val>,
     allowed: &[&str],
@@ -698,6 +703,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "decal_anchor" | "anchor" => 6,
         "vcolor" | "bake_color" => 1,
         "solidify" | "deform" | "bisect" => 3,
+        "blend" | "offset" | "paint" => 1,
         _ => return None,
     })
 }
@@ -879,6 +885,9 @@ const PIPE_OP_NAMES: &[&str] = &[
     "bisect",
     "pivot",
     "group",
+    "blend",
+    "offset",
+    "paint",
 ];
 
 /// Render commands can look like typos for unrelated functions such as `sin`.
@@ -981,7 +990,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         ],
         "units" | "unit" => &["name", "unit"],
         "bone" => &["name", "parent", "head", "tail"],
-        "bind" => &["part", "bones", "bone", "falloff", "influences"],
+        "bind" => &["part", "bones", "bone", "falloff", "influences", "smooth"],
         "weight" => &["part", "bone", "center", "radius", "strength", "hardness"],
         "spring" => &["root", "end", "stiffness", "drag", "gravity", "end_length"],
         "pose" | "key" => &[],
@@ -1076,6 +1085,12 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "retopo" => &["faces", "iterations", "crease", "quads", "loops"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name", "pivot"],
+        "blend" => &["other", "k", "radius", "smooth", "voxel_size", "voxel"],
+        "offset" => &["d", "dist", "distance", "clip", "round", "voxel_size", "voxel"],
+        "paint" => &[
+            "shape", "at", "dir", "up", "rot", "size", "width", "w", "points", "pts", "sag", "depth",
+            "mat", "material", "color", "roughness", "metallic", "emissive",
+        ],
         _ => return None,
     })
 }
@@ -1152,6 +1167,8 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "uv"
             | "remesh"
             | "bisect"
+            | "offset"
+            | "paint"
     )
 }
 
@@ -2623,6 +2640,10 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("bone"))
                     .ok_or(format!("{ctx}: bind(part, bone) is missing the bone (or a list of bones)"))?;
                 let names: Vec<String> = match bones {
+                    // "all": every bone defined so far.
+                    Val::Str(s) if s == "all" && self.scene.rig.bone("all").is_none() => {
+                        self.scene.rig.bones.iter().map(|b| b.name.clone()).collect()
+                    }
                     Val::List(items) => items
                         .iter()
                         .map(|v| v.as_str(&ctx).map(str::to_string))
@@ -2634,13 +2655,23 @@ impl<'a> Parser<'a> {
                         return Err(format!("{ctx}: unknown bone '{n}' (define it with bone(...) first)"));
                     }
                 }
+                if names.is_empty() {
+                    return Err(format!("{ctx}: bind(part, \"all\") needs bones defined first"));
+                }
                 let bind = if names.len() == 1 {
                     sculta_core::rig::Bind::One(names[0].clone())
                 } else {
                     sculta_core::rig::Bind::Many(names)
                 };
-                if kw.contains_key("falloff") || kw.contains_key("influences") {
+                if kw.contains_key("falloff") || kw.contains_key("influences") || kw.contains_key("smooth") {
                     let mut skin = sculta_core::rig::Skin::default();
+                    if let Some(v) = kw.get("smooth") {
+                        skin.smooth = v.as_num(&ctx)?.clamp(0.0, 500.0) as usize;
+                        // Smoothed weights blend across joints; allow up to four bones by default.
+                        if !kw.contains_key("influences") {
+                            skin.influences = 4;
+                        }
+                    }
                     if let Some(v) = kw.get("falloff") {
                         skin.falloff = v.as_num(&ctx)?;
                     }
@@ -3140,12 +3171,20 @@ impl<'a> Parser<'a> {
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "hull" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "uv_project" | "retopo" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
-            | "bake_color" | "remesh" | "bisect" | "pivot" => {
+            | "bake_color" | "remesh" | "bisect" | "pivot" | "blend" | "offset" | "paint" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
                 let mut rest = pos;
-                let first = rest.remove(0);
+                let mut first = rest.remove(0);
+                // `blend([a, b, c], k=)`: the first mesh is the base, the rest are blended into it.
+                if name == "blend" && rest.is_empty() && !kw.contains_key("other") {
+                    if let Val::List(items) = first {
+                        let mut meshes = mesh_list(items, &ctx)?;
+                        first = Val::Mesh(Arc::new(meshes.remove(0)));
+                        rest.push(Val::List(meshes.into_iter().map(|m| Val::Mesh(Arc::new(m))).collect()));
+                    }
+                }
                 let was_list = matches!(first, Val::List(_));
                 let base = self.mesh_or_union(first, &ctx)?;
                 // `union([a, b, c])` / `add([a, b, c])`: the list is the whole operation.
@@ -3682,6 +3721,169 @@ impl<'a> Parser<'a> {
         let (mut out, certs) = self.apply_pipe_op_certified(mesh, None, op_name, pos, kw, line)?;
         if let Some((si, mf)) = certs {
             out.add_certificates(si, mf);
+        }
+        Ok(out)
+    }
+
+    /// Voxel SDF build behind `blend` and `offset`; picks a voxel size when none is given.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the SdfSpec fields of the two ops that share it")]
+    fn sdf_build(
+        &mut self,
+        ctx: &str,
+        inputs: &[PolyMesh],
+        k: f64,
+        offset: f64,
+        clip: Option<&PolyMesh>,
+        round: f64,
+        voxel: f64,
+        op_id: u32,
+    ) -> Result<PolyMesh, String> {
+        let mut bb = Aabb::empty();
+        for m in inputs {
+            for &v in &m.verts {
+                bb.include(v);
+            }
+        }
+        let diag = bb.size().len().max(1e-4);
+        let voxel = if voxel > 0.0 {
+            voxel
+        } else {
+            let mut v = diag / 100.0;
+            if k > 0.0 {
+                v = v.min(k * 0.5);
+            }
+            if offset != 0.0 {
+                v = v.min(offset.abs() / 1.5);
+            }
+            if round > 0.0 {
+                v = v.min(round * 0.75);
+            }
+            v.max(diag / 400.0)
+        };
+        let spec = sculta_core::sdf::SdfSpec { inputs, k, offset, clip, round, voxel };
+        let (mesh, report) = sculta_core::sdf::build(&spec, op_id).map_err(|e| format!("{ctx}: {e}"))?;
+        if report.coarsened {
+            self.scene.push_warning(format!(
+                "{ctx}: voxel_size {voxel:.4} needed too many cells; used {:.4} ({} nodes)",
+                report.voxel, report.nodes
+            ));
+        }
+        Ok(mesh)
+    }
+
+    /// `paint(shape, at=, dir=, size=, mat=, ...)` on one or more points.
+    fn paint_op(
+        &mut self,
+        ctx: &str,
+        mesh: PolyMesh,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        op_id: u32,
+    ) -> Result<PolyMesh, String> {
+        use sculta_core::paint::{arc_points, paint, PaintSpec, Shape2d};
+        let shape_name = kw
+            .get("shape")
+            .or_else(|| pos.first())
+            .map(|v| v.as_str(ctx))
+            .transpose()?
+            .unwrap_or("circle")
+            .to_lowercase();
+        let size: Option<(f64, f64)> = match kw.get("size") {
+            None => None,
+            Some(Val::List(v)) if v.len() == 2 => Some((v[0].as_num(ctx)?, v[1].as_num(ctx)?)),
+            Some(v) => {
+                let n = v.as_num(ctx)?;
+                Some((n, n))
+            }
+        };
+        let need_size = || size.ok_or(format!("{ctx}: paint(\"{shape_name}\") needs size="));
+        let width = num_kw(kw, &["width", "w"], ctx)?;
+        let points = kw
+            .get("points")
+            .or_else(|| kw.get("pts"))
+            .map(|v| v.as_vec2_list(ctx))
+            .transpose()?
+            .map(|p| p.into_iter().map(|(a, b)| [a, b]).collect::<Vec<_>>());
+        let need_points = || points.clone().ok_or(format!("{ctx}: paint(\"{shape_name}\") needs points=[(u,v),...]"));
+        let shape = match shape_name.as_str() {
+            "circle" | "dot" => Shape2d::Circle { r: need_size()?.0 * 0.5 },
+            "ellipse" | "oval" => {
+                let (w, h) = need_size()?;
+                Shape2d::Ellipse { rx: w * 0.5, ry: h * 0.5 }
+            }
+            "ring" | "rim" => {
+                let (w, h) = need_size()?;
+                let lw = width.unwrap_or(0.15 * w.min(h));
+                Shape2d::Ring { rx: (w - lw) * 0.5, ry: (h - lw) * 0.5, w: lw }
+            }
+            "stroke" | "line" | "capsule" => Shape2d::Stroke { pts: need_points()?, w: width.unwrap_or(0.006) },
+            "arc" | "smile" | "brow" => {
+                let (w, sag) = match (size, num_kw(kw, &["sag"], ctx)?) {
+                    (Some((w, _)), Some(sag)) => (w, sag),
+                    (Some((w, h)), None) if kw.get("size").is_some_and(|v| matches!(v, Val::List(_))) => (w, h),
+                    (Some((w, _)), None) => (w, w * 0.25),
+                    (None, _) => return Err(format!("{ctx}: paint(\"arc\") needs size=width or size=(width, sag)")),
+                };
+                Shape2d::Stroke { pts: arc_points(w, sag, 16), w: width.unwrap_or(0.006) }
+            }
+            "polygon" | "poly" => Shape2d::Polygon { pts: need_points()? },
+            other => {
+                return Err(format!(
+                    "{ctx}: unknown paint shape '{other}' (circle|dot, ellipse|oval, ring, stroke|line, arc|smile|brow, polygon)"
+                ))
+            }
+        };
+        let v3 = |key: &str, default: Vec3| -> Result<Vec3, String> {
+            kw.get(key).map(|v| v.as_vec3(ctx)).transpose().map(|v| v.unwrap_or(default))
+        };
+        let dir = v3("dir", Vec3::Y)?;
+        let up = v3("up", Vec3::Z)?;
+        let rot_deg = num_kw(kw, &["rot"], ctx)?.unwrap_or(0.0);
+        let depth = num_kw(kw, &["depth"], ctx)?.unwrap_or(0.0);
+        let mat_name = kw
+            .get("mat")
+            .or_else(|| kw.get("material"))
+            .map(|v| v.as_str(ctx))
+            .transpose()?
+            .unwrap_or("paint")
+            .to_string();
+        let mut color = kw.get("color").map(|v| v.as_rgba(ctx)).transpose()?.unwrap_or([0.08, 0.07, 0.07, 1.0]);
+        for c in &mut color {
+            *c = c.clamp(0.0, 1.0);
+        }
+        let emissive = match kw.get("emissive") {
+            Some(v) => {
+                let e = v.as_vec3(ctx)?;
+                [e.x as f32, e.y as f32, e.z as f32].map(|c| c.clamp(0.0, 1.0))
+            }
+            None => [0.0; 3],
+        };
+        let material = sculta_core::Material {
+            name: mat_name,
+            color,
+            roughness: num_kw(kw, &["roughness"], ctx)?.unwrap_or(0.6).clamp(0.0, 1.0) as f32,
+            metallic: num_kw(kw, &["metallic"], ctx)?.unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+            emissive,
+            ..sculta_core::Material::default()
+        };
+        let ats = kw
+            .get("at")
+            .ok_or(format!("{ctx}: paint needs at=(x,y,z) or at=[(x,y,z), ...]"))?
+            .as_vec3_list(ctx)?;
+        if ats.len() > MAX_BATCH_POINTS {
+            return Err(format!("{ctx}: {} paint points exceed the limit ({MAX_BATCH_POINTS})", ats.len()));
+        }
+        let mut out = mesh;
+        for at in ats {
+            let spec = PaintSpec { shape: shape.clone(), at, dir, up, rot_deg, depth, material: material.clone() };
+            let (m, n) = paint(&out, &spec, op_id).map_err(|e| format!("{ctx}: {e}"))?;
+            if n == 0 {
+                self.scene.push_warning(format!(
+                    "{ctx}: paint at ({:.3}, {:.3}, {:.3}) is smaller than the faces it falls on and painted nothing; subsurf or use a finer voxel_size first",
+                    at.x, at.y, at.z
+                ));
+            }
+            out = m;
         }
         Ok(out)
     }
@@ -4792,6 +4994,50 @@ impl<'a> Parser<'a> {
                 }
                 sculta_core::ops::op_vcolor(&mesh, &params).map_err(|e| format!("{ctx}: {e}"))
             }
+            "blend" => {
+                let mut inputs = vec![mesh];
+                match pos.first().or_else(|| kw.get("other")) {
+                    Some(Val::List(items)) => {
+                        if !items.is_empty() {
+                            inputs.extend(mesh_list(items.clone(), &ctx)?);
+                        }
+                    }
+                    Some(v) => inputs.push(v.as_mesh(&ctx)?),
+                    None => {}
+                }
+                let k = num_kw(&kw, &["k", "radius", "smooth"], &ctx)?.unwrap_or(0.05);
+                let voxel = num_kw(&kw, &["voxel_size", "voxel"], &ctx)?.unwrap_or(0.0);
+                self.sdf_build(&ctx, &inputs, k, 0.0, None, 0.0, voxel, op_id)
+            }
+            "offset" => {
+                let d = kw
+                    .get("d")
+                    .or_else(|| kw.get("dist"))
+                    .or_else(|| kw.get("distance"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing distance d"))?
+                    .as_num(&ctx)?;
+                let clip = match kw.get("clip") {
+                    Some(Val::List(items)) => {
+                        let mut ms = mesh_list(items.clone(), &ctx)?;
+                        let first = ms.remove(0);
+                        if ms.is_empty() {
+                            Some(first)
+                        } else {
+                            Some(
+                                sculta_core::boolean::boolean_batch(&first, &ms, BoolOp::Union, None, op_id)
+                                    .map_err(|e| format!("{ctx}: clip: {e}"))?,
+                            )
+                        }
+                    }
+                    Some(v) => Some(v.as_mesh(&ctx)?),
+                    None => None,
+                };
+                let round = num_kw(&kw, &["round"], &ctx)?.unwrap_or(0.0);
+                let voxel = num_kw(&kw, &["voxel_size", "voxel"], &ctx)?.unwrap_or(0.0);
+                self.sdf_build(&ctx, std::slice::from_ref(&mesh), 0.0, d, clip.as_ref(), round, voxel, op_id)
+            }
+            "paint" => self.paint_op(&ctx, mesh, &pos, &kw, op_id),
             "remesh" => {
                 let vs = kw
                     .get("voxel_size")

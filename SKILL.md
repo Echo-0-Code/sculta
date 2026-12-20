@@ -35,7 +35,7 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (`npx -y sculta-3d`):
 ```bash
 sculta spec                                       # Print ~485-token core language reference
-sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
+sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene | rig | character
 sculta spec --gbnf                                # Print GBNF grammar for constrained decoding
 sculta lint --json script.sculta                   # Deterministic Layer A lint + contact graph
 
@@ -111,6 +111,15 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `extrude(faces, d)` requires a nonzero distance. Use positive `d` to extend a face or negative `d` to cut a pocket.
   - `inset(faces, amt, depth=0)` and `extrude` accept selectors such as `top`, `bottom`, `sides` and `all`.
   - `mirror(x|y|z)` | `pattern_linear(n, step=(dx,dy,dz))` / `array(n, step=)` | `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)` | `decimate(ratio=0.5, faces=)` (QEM LOD reduction preserving watertightness)
+- **Soft characters** (`sculta spec --topic character`):
+
+| Op | Example | What it does |
+|---|---|---|
+| `blend([a, b, ...], k=0.05, voxel_size=)` / `a \| blend(b_or_list, k=)` | `body = blend([_head, _torso, _arm_l], k=0.08, voxel_size=0.01)` | Smooth union: SDF smooth-min, joins filleted ~`k` wide, watertight; each face keeps its nearest input's material with clean borders. Give inputs 64+ segments. |
+| `offset(d, clip=mesh, round=0, voxel_size=)` | `shirt = body \| offset(0.015, clip=box(0.7, 0.7, 0.5, z0=0.9), round=0.01)` | Grow (or with negative `d` shrink) along the normals; `clip` keeps what is inside a closed mesh and `round` softens that hem. Body-following clothes. |
+| `paint(shape, at=, dir=(0,1,0), size=, width=, points=, mat=, color=, up=, rot=, depth=)` | `\| paint("dot", at=[(-0.1,0,1.6),(0.1,0,1.6)], size=0.06, mat="eye", color=(0.1,0.08,0.08))` | Flat decal as its own named material (one GLB primitive per material). Shapes `dot`, `oval`, `ring`, `stroke`, `arc`/`smile`/`brow`, `polygon`. Outline split + refined, stays watertight. |
+| `bind(part, "all", smooth=12)` | `bind("body", "all", smooth=12)` | Automatic weights for one soft mesh: nearest bone (scaled by body thickness) then surface smoothing, max 4 influences; export with `--rigged`. |
+
 - **Transforms & Relational Placement:**
   - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
@@ -128,6 +137,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
   - `uv` covers `smooth(angle=35)`, `flat()`, `unwrap()`, `tangents()`, `vcolor(color=(0.2,0.5,0.8))` (GLB `COLOR_0`) and `decimate(ratio=)`.
   - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
+  - `character`: `blend([...], k=)`, `offset(d, clip=, round=)`, `paint(shape, at=, size=, mat=)`, `bind(part, "all", smooth=)` — see `examples/cute_camper.sculta`
   - `scene` covers parent nodes (`part | group("roof/panels")`), `pivot("base")` and copies sharing one mesh (`inst(_tile, at=[(0,0,0),(2,0,0)], group="roof/panels")`). Export all copies with `--scene` / `scene: true` across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
 
 ---

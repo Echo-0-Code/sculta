@@ -65,6 +65,7 @@ cargo build --release
 - Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
   - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)` (batch-accelerated when `at=[...]`)
   - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides|all`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`, `decimate(ratio=0.5, faces=)`, `remesh(voxel_size=0.0)`
+  - Soft characters (`sculta spec --topic character`): `blend([a, b, ...], k=0.05, voxel_size=)` smooth union with filleted joins (also `a | blend(b, k=)`); `offset(d, clip=mesh, round=0, voxel_size=)` body-following shells with rounded hems; `paint("dot|oval|ring|stroke|arc|polygon", at=(x,y,z)|[...], dir=(0,1,0), size=, width=, points=, mat="eye", color=)` flat face decals as named materials; `bind(part, "all", smooth=12)` smoothed automatic skin weights. Example: `examples/cute_camper.sculta`
   - Placement: `move(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
   - Materials: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)`
 - Use `part | group("roof/panels")` for nested GLB parents. Use `inst(_tile, at=[(0,0,0),(2,0,0)], group="roof/panels")` for copies sharing one mesh. Export with `--scene`.
