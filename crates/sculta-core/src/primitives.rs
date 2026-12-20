@@ -609,6 +609,9 @@ pub fn make_revolve_with_warning(
     Ok((m, warning))
 }
 
+/// How far from each open end of a long tube an extra ring goes, in tube radii.
+const END_RING_RADII: f64 = 40.0;
+
 /// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames and miter
 /// joints (see `add_sweep_rings`).
 pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, op_id: u32) -> Result<PolyMesh, String> {
@@ -656,6 +659,25 @@ pub fn make_tube_overlapping(
             "tube: path has only {} distinct point(s) after removing repeats (need 2, or 3 for a closed loop)",
             cleaned.len()
         ));
+    }
+    // A long straight end of a thin tube has wall faces hundreds of times longer than wide, and a
+    // Boolean against another tube meeting it there (stays at a masthead) is then often only
+    // solvable with a shifted tool. One extra ring END_RING_RADII radii from each open end keeps
+    // the faces at the junction short; the rest of the run stays one face long.
+    if !closed {
+        let near = END_RING_RADII * radius;
+        let last = cleaned.len() - 1;
+        let (tail_from, tail_to) = (cleaned[last - 1], cleaned[last]);
+        let head_long = (cleaned[1] - cleaned[0]).len() > 2.0 * near;
+        let tail_long = (tail_to - tail_from).len() > 2.0 * near;
+        if tail_long {
+            let ring = tail_to + (tail_from - tail_to).normalized() * near;
+            cleaned.insert(last, ring);
+        }
+        if head_long {
+            let ring = cleaned[0] + (cleaned[1] - cleaned[0]).normalized() * near;
+            cleaned.insert(1, ring);
+        }
     }
     let points: &[Vec3] = &cleaned;
     let ring_segs = ring_segs.clamp(6, 64);
