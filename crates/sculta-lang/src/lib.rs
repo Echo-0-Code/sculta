@@ -198,6 +198,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "decimate" | "lod" => Some("decimate(ratio=0.5, faces=, borders=false)"),
         "hull" => Some("hull()"),
         "collider" => Some("collider(part_or_mesh, n=4, name=)"),
+        "fracture" => Some("fracture(part_or_mesh, n=8, seed=0, name=, inner=(r,g,b), inner_roughness=0.95, at=(x,y,z), grain=(0,0,1), stretch=1)"),
         "remesh" => Some("remesh(voxel_size=0.0)"),
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
         "load_scene" => Some("load_scene(\"path.glb\", yup=, frames=)"),
@@ -241,6 +242,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `vcolor(color=, low=, high=, axis=z, sun=, shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)` — bake per-corner vertex colors (gradients, directional/toon ramps, base/underside AO) exported as glTF 2.0 `COLOR_0`\n\
              - `decimate(ratio=0.5, faces=, borders=false)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0; `borders=true` first smooths the lines between materials, then keeps them in place (painted hair, boot tops)\n\
              - `collider(\"part\", n=4)` — convex decomposition of a concave part into up to n `part_i_convcolonly` hull parts (Godot imports each as a convex collision shape); axis-aligned cuts, hulls always cover the part\n\
+             - `fracture(\"part\", n=8, seed=0, inner=(r,g,b), at=, grain=, stretch=)` — Voronoi-cut a closed part into watertight `part_frag{i}` chunks (group `part_frags`) for game destruction; cut faces tagged `inner` get their own material; `at` packs small chunks near an impact, `stretch` along `grain` makes splinters; same seed, same chunks\n\
              - `hull()` — convex hull of a part (collision proxy). Godot imports `name_convcolonly` as a ConvexPolygonShape3D, `name_col` as a trimesh body: `crate_convcolonly = crate | hull()` with `--scene`"
         ),
         "remesh" => Ok(

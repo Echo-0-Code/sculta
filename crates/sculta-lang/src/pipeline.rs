@@ -672,6 +672,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "tangents" => 4,
         "decal_anchor" | "anchor" => 6,
         "collider" => 2,
+        "fracture" => 2,
         "marker" => 3,
         _ => return None,
     })
@@ -811,6 +812,7 @@ const CALL_NAMES: &[&str] = &[
     "decal_anchor",
     "anchor",
     "collider",
+    "fracture",
     "marker",
     "sqrt",
     "sin",
@@ -1027,6 +1029,10 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "part", "name", "size", "at", "origin", "normal", "up", "mode",
         ],
         "collider" => &["part", "mesh", "n", "pieces", "name"],
+        "fracture" => &[
+            "part", "mesh", "n", "pieces", "seed", "name", "inner", "inner_roughness", "at", "focus", "grain",
+            "stretch",
+        ],
         "marker" => &["name", "at", "pos", "rot", "rotate"],
         _ => return None,
     })
@@ -3161,6 +3167,89 @@ impl<'a> Parser<'a> {
                     self.scene
                         .set_part(format!("{base}_{i}_convcolonly"), h)
                         .map_err(|e| self.map_scene_err(&ctx, e))?;
+                }
+                return Ok(Val::Bool(true));
+            }
+            "fracture" => {
+                let src = kw
+                    .get("part")
+                    .or_else(|| kw.get("mesh"))
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: fracture(part, n=8) needs a part name or mesh"))?
+                    .clone();
+                let (mesh, default_name) = match &src {
+                    Val::Str(pname) => (
+                        self.scene
+                            .get_part(pname)
+                            .map(|m| (**m).clone())
+                            .map_err(|e| self.map_scene_err(&ctx, e))?,
+                        Some(pname.clone()),
+                    ),
+                    other => ((*self.mesh_or_union(other.clone(), &ctx)?).clone(), None),
+                };
+                let base = match kw.get("name") {
+                    Some(v) => v.as_str(&ctx)?.to_string(),
+                    None => default_name.ok_or_else(|| {
+                        format!("{ctx}: fracture(mesh, name=\"rock\") needs name= when given a mesh")
+                    })?,
+                };
+                let n = kw
+                    .get("n")
+                    .or_else(|| kw.get("pieces"))
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(8.0);
+                let max = sculta_core::fracture::MAX_PIECES as f64;
+                if !n.is_finite() || n.fract() != 0.0 || !(2.0..=max).contains(&n) {
+                    return Err(format!("{ctx}: n must be a whole number from 2 to {max} (got {n})"));
+                }
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let focus = kw.get("at").or_else(|| kw.get("focus")).map(|v| v.as_vec3(&ctx)).transpose()?;
+                let grain = kw.get("grain").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::Z);
+                let stretch = kw.get("stretch").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                if !stretch.is_finite() || !(1.0..=12.0).contains(&stretch) {
+                    return Err(format!("{ctx}: stretch must be from 1 to 12 (got {stretch})"));
+                }
+                // Cut faces get their own material: `inner=(r,g,b)`, or the outside colour darkened.
+                let outer = mesh.materials.first().cloned().unwrap_or_default();
+                let color = match kw.get("inner") {
+                    Some(v) => v.as_rgba(&ctx)?,
+                    None => {
+                        let c = outer.color;
+                        [c[0] * 0.62, c[1] * 0.6, c[2] * 0.58, c[3]]
+                    }
+                };
+                let roughness =
+                    kw.get("inner_roughness").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.95) as f32;
+                let inner = sculta_core::Material {
+                    name: format!("{}_inner", if outer.name == "default" { base.as_str() } else { outer.name.as_str() }),
+                    color: color.map(|c| c.clamp(0.0, 1.0)),
+                    metallic: 0.0,
+                    roughness: roughness.clamp(0.0, 1.0),
+                    ..Default::default()
+                };
+                let mut src_mesh = mesh;
+                if src_mesh.materials.is_empty() {
+                    src_mesh.materials.push(outer);
+                }
+                let inner_idx = src_mesh.materials.len() as u16;
+                src_mesh.materials.push(inner);
+                let opts = sculta_core::fracture::FractureOpts {
+                    pieces: n as usize,
+                    seed: seed.abs() as u64,
+                    focus,
+                    stretch,
+                    grain,
+                };
+                let op_id = self.scene.next_op();
+                let chunks = sculta_core::fracture::fracture(&src_mesh, &opts, Some(inner_idx), op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let group = format!("{base}_frags");
+                for (i, c) in chunks.into_iter().enumerate() {
+                    let pname = format!("{base}_frag{i}");
+                    self.scene.set_part(pname.clone(), c).map_err(|e| self.map_scene_err(&ctx, e))?;
+                    self.scene.set_part_group(&pname, &group).map_err(|e| self.map_scene_err(&ctx, e))?;
                 }
                 return Ok(Val::Bool(true));
             }
