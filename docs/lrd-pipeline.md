@@ -5,12 +5,36 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 | Step | Tool |
 | --- | --- |
 | Model, UVs, LODs, colliders, sockets | `sculta`, `sculta-gamedev compile` |
+| Pre-broken chunks for destructible props (lrd_destruction) | `fracture("part", n=8)`, then `LRDFractureBake.from_scene()` |
 | Tiling PBR materials | `tools/lrd/material_maps.py` (MaterialCraft), then `--texture <material>=<folder>` |
 | Baked lighting and AO atlas per room | `sculta-gamedev bake-light` |
 | Skinned models with animation clips | `sculta eval --rigged` |
 | Poses made at runtime (GDScript walks, IK, creatures) baked to a clip for `sculta shot` | `tools/lrd/bake_clip.gd` |
 | Procedural animal skeletons and spring bones | `lrd_animal_actions` (`animal_skeleton.gd`) |
 | Humanoid skeleton and spring bones | `lrd_npc_actions` (`humanoid_skeleton.gd`) |
+
+## Destructible props
+
+`fracture("part", n=8, seed=0, inner=(r,g,b), at=, grain=, stretch=)` cuts a closed part into Voronoi
+chunks named `part_frag0`, `part_frag1`, ... in a `part_frags` group, next to the intact part. Every
+chunk is watertight and together they hold the part's volume; the faces the cuts make are tagged
+`inner` and use a `<material>_inner` material (`inner=` sets its colour, default the outside darkened),
+so stone, wood grain or concrete shows inside when it breaks. `at=` packs small chunks near an impact
+point; `stretch=6, grain=(0,0,1)` makes splinters along a beam. The same `seed` gives the same chunks.
+
+```sh
+sculta eval --strict --scene --out column.glb <<'EOF'
+column = cyl(0.4, 2.4, z0=0) | mat("stone", color=(0.7,0.68,0.63))
+fracture("column", n=10, seed=4, inner=(0.45,0.42,0.38))
+EOF
+```
+
+In Godot (lrd_destruction 1.5.0 or later) the chunks become the part's shards as they are:
+
+```gdscript
+var pieces := preload("res://props/column.glb").instantiate()
+shatter.fracture_bake = LRDFractureBake.from_scene(pieces.get_node("column_frags"))
+```
 
 ## Filming poses made at runtime
 
