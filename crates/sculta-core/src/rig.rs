@@ -71,11 +71,21 @@ pub struct Skin {
     pub falloff: f64,
     /// Bones per vertex, 1 to 4.
     pub influences: usize,
+    /// Surface smoothing passes. Above 0, each vertex starts fully on its nearest bound bone and
+    /// the weights are then averaged with neighbouring vertices this many times, so they blend only
+    /// where the surface runs from one bone's region to the next (a leg never borrows from the
+    /// other leg just because it is close in space). `falloff` is then unused.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smooth: usize,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 impl Default for Skin {
     fn default() -> Self {
-        Self { falloff: 4.0, influences: 2 }
+        Self { falloff: 4.0, influences: 2, smooth: 0 }
     }
 }
 
@@ -224,6 +234,96 @@ fn pose_entry(values: &[f64], ctx: &str) -> Result<[f64; 6], String> {
     Ok(out)
 }
 
+fn normalise(w: &mut [(usize, f64)]) {
+    let total: f64 = w.iter().map(|(_, x)| x).sum();
+    if total > 0.0 {
+        for (_, x) in w {
+            *x /= total;
+        }
+    }
+}
+
+/// How far the surface lies from each bone: the median distance of rays cast from three points
+/// along the bone in eight directions square to it. Bones with no hits get the median of the rest.
+fn bone_thickness(mesh: &PolyMesh, bones: &[&Bone]) -> Vec<f64> {
+    let mut tris: Vec<[Vec3; 3]> = Vec::new();
+    for fi in 0..mesh.faces.len() {
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            tris.push([mesh.verts[a], mesh.verts[b], mesh.verts[c]]);
+        }
+    }
+    let ray = |o: Vec3, d: Vec3| -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for [p0, p1, p2] in &tris {
+            let (e1, e2) = (*p1 - *p0, *p2 - *p0);
+            let pv = d.cross(e2);
+            let det = e1.dot(pv);
+            if det.abs() < 1e-14 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let tv = o - *p0;
+            let u = tv.dot(pv) * inv;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let qv = tv.cross(e1);
+            let v = d.dot(qv) * inv;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = e2.dot(qv) * inv;
+            if t > 1e-6 && best.is_none_or(|b| t < b) {
+                best = Some(t);
+            }
+        }
+        best
+    };
+    let raw: Vec<Option<f64>> = bones
+        .iter()
+        .map(|b| {
+            let (a, c) = (Vec3::from_array(b.head), Vec3::from_array(b.tail));
+            let axis = (c - a).normalized();
+            let side = if axis.cross(Vec3::Z).len_sq() > 1e-6 { axis.cross(Vec3::Z) } else { axis.cross(Vec3::X) };
+            let s1 = side.normalized();
+            let s2 = axis.cross(s1).normalized();
+            let mut hits: Vec<f64> = Vec::new();
+            for t in [0.25, 0.5, 0.75] {
+                let o = a + (c - a) * t;
+                for k in 0..8 {
+                    let ang = k as f64 * PI / 4.0;
+                    if let Some(h) = ray(o, s1 * ang.cos() + s2 * ang.sin()) {
+                        hits.push(h);
+                    }
+                }
+            }
+            if hits.len() < 4 {
+                return None;
+            }
+            hits.sort_by(f64::total_cmp);
+            Some(hits[hits.len() / 2])
+        })
+        .collect();
+    let mut known: Vec<f64> = raw.iter().flatten().copied().collect();
+    known.sort_by(f64::total_cmp);
+    let fallback = known.get(known.len() / 2).copied().unwrap_or(1.0);
+    let lo = fallback * 0.2;
+    raw.into_iter().map(|r| r.unwrap_or(fallback).max(lo).max(1e-6)).collect()
+}
+
+/// Distance from `p` to bone `a -> b` for picking the bone that owns a vertex: the part of the
+/// offset that runs past either end of the bone counts double. A chubby body's flank sits closer to
+/// the top of a thigh than to the spine, but it lies beside the spine and above the thigh.
+fn owner_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let len = ab.len().max(1e-9);
+    let axis = ab * (1.0 / len);
+    let t = (p - a).dot(axis);
+    let past = if t < 0.0 { -t } else { (t - len).max(0.0) };
+    let perp = ((p - a) - axis * t).len();
+    (perp * perp + 4.0 * past * past).sqrt()
+}
+
 fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     let ab = b - a;
     let t = ((p - a).dot(ab) / ab.len_sq().max(1e-9)).clamp(0.0, 1.0);
@@ -352,8 +452,14 @@ impl Rig {
         // Relative to the closest bone, so a steep falloff cannot underflow to nothing.
         let w: Vec<f64> = near.iter().map(|(d, _)| (closest / d.max(1e-4)).powf(skin.falloff)).collect();
         let total: f64 = w.iter().sum();
-        let mut out: Vec<(usize, f64)> = near.iter().zip(w).map(|(&(_, i), wi)| (i, wi / total)).collect();
+        let out: Vec<(usize, f64)> = near.iter().zip(w).map(|(&(_, i), wi)| (i, wi / total)).collect();
 
+        self.apply_brushes(part, p, out)
+    }
+
+    /// Weight brushes of `part` applied to the weights of point `p`, then the four largest kept.
+    fn apply_brushes(&self, part: &str, p: Vec3, mut out: Vec<(usize, f64)>) -> Vec<(usize, f64)> {
+        let index = |name: &str| self.bones.iter().position(|b| b.name == name);
         for brush in self.weights.iter().filter(|b| b.part == part) {
             let Some(bone) = index(&brush.bone) else { continue };
             let reach = (p - Vec3::from_array(brush.center)).len() / brush.radius;
@@ -374,11 +480,78 @@ impl Rig {
         out.retain(|(_, w)| *w > 1e-6);
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out.truncate(4);
-        let total: f64 = out.iter().map(|(_, w)| w).sum();
-        for (_, weight) in &mut out {
-            *weight /= total;
-        }
+        normalise(&mut out);
         out
+    }
+
+    /// Skin weights of every vertex of `mesh` (part `part`, model space). With `smooth` passes the
+    /// weights are diffused over the surface; otherwise this is [`Rig::skin_weights`] per vertex.
+    pub fn mesh_skin_weights(&self, part: &str, mesh: &PolyMesh) -> Vec<Vec<(usize, f64)>> {
+        let Some(bind) = self.bind.get(part) else { return vec![Vec::new(); mesh.verts.len()] };
+        let skin = self.skin.get(part).copied().unwrap_or_default();
+        if skin.smooth == 0 || bind.bones().len() < 2 {
+            return mesh.verts.iter().map(|&v| self.skin_weights(part, v)).collect();
+        }
+        let bones: Vec<usize> =
+            bind.bones().iter().filter_map(|n| self.bones.iter().position(|b| &b.name == n)).collect();
+        let nb = bones.len();
+        // Start hard on the nearest bone, distance measured in units of how thick the body is
+        // around each bone: a big head owns its whole surface even where an arm bone runs closer.
+        let thick = bone_thickness(mesh, &bones.iter().map(|&i| &self.bones[i]).collect::<Vec<_>>());
+        let mut w: Vec<f64> = vec![0.0; mesh.verts.len() * nb];
+        for (vi, &p) in mesh.verts.iter().enumerate() {
+            let near = bones
+                .iter()
+                .enumerate()
+                .map(|(j, &i)| {
+                    let b = &self.bones[i];
+                    (owner_distance(p, Vec3::from_array(b.head), Vec3::from_array(b.tail)) / thick[j], j)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or(0, |n| n.1);
+            w[vi * nb + near] = 1.0;
+        }
+        // Vertex neighbours along face edges.
+        let mut nbrs: Vec<Vec<usize>> = vec![Vec::new(); mesh.verts.len()];
+        for f in &mesh.faces {
+            let n = f.verts.len();
+            for i in 0..n {
+                let (a, b) = (f.verts[i], f.verts[(i + 1) % n]);
+                if !nbrs[a].contains(&b) {
+                    nbrs[a].push(b);
+                }
+                if !nbrs[b].contains(&a) {
+                    nbrs[b].push(a);
+                }
+            }
+        }
+        let mut next = w.clone();
+        for _ in 0..skin.smooth.min(500) {
+            for (vi, nb_list) in nbrs.iter().enumerate() {
+                if nb_list.is_empty() {
+                    continue;
+                }
+                let inv = 1.0 / nb_list.len() as f64;
+                for j in 0..nb {
+                    let avg: f64 = nb_list.iter().map(|&u| w[u * nb + j]).sum::<f64>() * inv;
+                    next[vi * nb + j] = 0.5 * w[vi * nb + j] + 0.5 * avg;
+                }
+            }
+            std::mem::swap(&mut w, &mut next);
+        }
+        let limit = skin.influences.clamp(1, 4);
+        mesh.verts
+            .iter()
+            .enumerate()
+            .map(|(vi, &p)| {
+                let mut out: Vec<(usize, f64)> =
+                    (0..nb).map(|j| (bones[j], w[vi * nb + j])).filter(|x| x.1 > 1e-6).collect();
+                out.sort_by(|a, b| b.1.total_cmp(&a.1));
+                out.truncate(limit);
+                normalise(&mut out);
+                self.apply_brushes(part, p, out)
+            })
+            .collect()
     }
 
     /// The scene coloured by skin weight, one colour per bone, for checking a bind. Unbound
@@ -398,11 +571,10 @@ impl Rig {
         let mut out: Option<PolyMesh> = None;
         for node in scene.placed_nodes() {
             let mut mesh = node.world_mesh().into_owned();
-            let colors: Vec<[f32; 3]> = mesh
-                .verts
-                .iter()
-                .map(|&v| {
-                    let weights = self.skin_weights(node.name, v);
+            let all = self.mesh_skin_weights(node.name, &mesh);
+            let colors: Vec<[f32; 3]> = all
+                .into_iter()
+                .map(|weights| {
                     if weights.is_empty() {
                         return [0.45; 3];
                     }
@@ -456,8 +628,8 @@ impl Rig {
                 continue;
             }
             let mesh = node.world_mesh();
-            for &v in &mesh.verts {
-                let w = self.skin_weights(node.name, v);
+            let all = self.mesh_skin_weights(node.name, &mesh);
+            for (&v, w) in mesh.verts.iter().zip(all) {
                 if let Some(&(i, wt)) = w.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
                     if wt >= 0.5 {
                         owned[i].push(v);
@@ -944,9 +1116,10 @@ impl Rig {
                         *v = a.apply(*v);
                     }
                 } else {
-                    for v in &mut mesh.verts {
+                    let all = self.mesh_skin_weights(node.name, &mesh);
+                    for (v, weights) in mesh.verts.iter_mut().zip(all) {
                         let mut p = Vec3::new(0.0, 0.0, 0.0);
-                        for (i, weight) in self.skin_weights(node.name, *v) {
+                        for (i, weight) in weights {
                             p += world[i].apply(*v) * weight;
                         }
                         *v = p;
@@ -1178,9 +1351,9 @@ mod tests {
         };
         let auto = weight(&rig, 0);
         assert!(auto > 0.5 && auto < 1.0, "{auto}");
-        rig.skin.insert("limb".into(), Skin { falloff: 40.0, influences: 2 });
+        rig.skin.insert("limb".into(), Skin { falloff: 40.0, influences: 2, smooth: 0 });
         assert!(weight(&rig, 0) > auto);
-        rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 1 });
+        rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 1, smooth: 0 });
         assert_eq!(weight(&rig, 0), 1.0);
         rig.weights.push(Brush { part: "limb".into(), bone: "Elbow".into(), center: [0.8, 0.3, 0.0], radius: 0.5, strength: 1.0, hardness: 0.0 });
         assert_eq!(weight(&rig, 1), 1.0);
@@ -1200,5 +1373,44 @@ mod tests {
         let unknown = r#"{"bones":[{"name":"a","head":[0,0,0],"tail":[1,0,0]}],"bind":{"p":"zz"}}"#;
         assert!(Rig::from_json(unknown).unwrap_err().contains("unknown bone 'zz'"));
         assert!(arm().pose_named("nope", 0.0).unwrap_err().contains("wave (clip)"));
+    }
+
+    #[test]
+    fn owner_distance_counts_overshoot_double() {
+        let (a, b) = (Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0));
+        assert!((owner_distance(Vec3::new(0.3, 0.0, 0.5), a, b) - 0.3).abs() < 1e-12);
+        assert!((owner_distance(Vec3::new(0.0, 0.0, 1.5), a, b) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn smoothed_weights_blend_across_the_joint_and_sum_to_one() {
+        let mut limb = crate::primitives::make_cylinder(0.1, 2.0, 24, 1);
+        // Subdivide along the length by stacking: a remesh gives an evenly spaced surface.
+        limb = crate::remesh::remesh_voxel(&limb, 0.05, 1).expect("remesh");
+        limb.translate(Vec3::new(0.0, 0.0, 1.0));
+        let mut rig = Rig::default();
+        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0] });
+        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0] });
+        rig.bind.insert("limb".into(), Bind::Many(vec!["a".into(), "b".into()]));
+        rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 4, smooth: 10 });
+        let w = rig.mesh_skin_weights("limb", &limb);
+        let mut mixed = 0;
+        for (v, wv) in limb.verts.iter().zip(&w) {
+            assert!((wv.iter().map(|x| x.1).sum::<f64>() - 1.0).abs() < 1e-9);
+            let on_b = wv.iter().find(|x| x.0 == 1).map_or(0.0, |x| x.1);
+            if v.z < 0.6 {
+                assert!(on_b < 0.05, "far from the joint stays on a: {v:?} {wv:?}");
+            }
+            if v.z > 1.4 {
+                assert!(on_b > 0.95, "far side stays on b: {v:?} {wv:?}");
+            }
+            if (v.z - 1.0).abs() < 0.08 && on_b > 0.2 && on_b < 0.8 {
+                mixed += 1;
+            }
+        }
+        assert!(mixed > 0, "the joint blends");
+        rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 2, smooth: 0 });
+        let plain = rig.mesh_skin_weights("limb", &limb);
+        assert_eq!(plain[0], rig.skin_weights("limb", limb.verts[0]));
     }
 }

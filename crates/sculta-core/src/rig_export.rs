@@ -146,7 +146,7 @@ fn rigged(scene: &Scene, rig: &Rig) -> Result<RiggedGlb, String> {
     let (mut json, mut bin) = split_glb(&glb)?;
     let k = unit.meters_per_unit();
     let mut unbound = Vec::new();
-    add_skin(rig, &names, k, &mut json, &mut bin, &mut unbound)?;
+    add_skin(rig, &names, &meshes, k, &mut json, &mut bin, &mut unbound)?;
     let clips = add_clips(rig, k, &mut json, &mut bin)?;
     Ok(RiggedGlb {
         bytes: join_glb(&glb, json, bin)?,
@@ -293,6 +293,7 @@ fn positions(json: &Value, bin: &[u8], index: usize) -> Result<Vec<[f32; 3]>, St
 fn add_skin(
     rig: &Rig,
     parts: &[String],
+    meshes: &[Arc<PolyMesh>],
     k: f64,
     json: &mut Value,
     bin: &mut Vec<u8>,
@@ -331,7 +332,7 @@ fn add_skin(
         json!({"name": "Skeleton", "skeleton": skeleton, "joints": joints, "inverseBindMatrices": inverse}),
     );
 
-    for name in parts {
+    for (name, part_mesh) in parts.iter().zip(meshes) {
         if !rig.bind.contains_key(name) {
             unbound.push(name.clone());
             continue;
@@ -344,6 +345,7 @@ fn add_skin(
         json["nodes"][node]["skin"] = json!(skin);
         let mesh = json["nodes"][node]["mesh"].as_u64().ok_or("mesh node without a mesh")? as usize;
         let prims = json["meshes"][mesh]["primitives"].as_array().map_or(0, Vec::len);
+        let lookup = WeightLookup::new(rig, name, part_mesh);
         for p in 0..prims {
             let attr = &json["meshes"][mesh]["primitives"][p]["attributes"];
             let position = attr["POSITION"].as_u64().ok_or("primitive without POSITION")? as usize;
@@ -355,7 +357,7 @@ fn add_skin(
                 let model = Vec3::new(x / k, -z / k, y / k);
                 let mut j = [0u16; 4];
                 let mut w = [0.0f64; 4];
-                for (slot, (bone, weight)) in rig.skin_weights(name, model).into_iter().enumerate() {
+                for (slot, (bone, weight)) in lookup.get(rig, name, model).into_iter().enumerate() {
                     // glTF wants joint 0 wherever the weight is zero.
                     if weight as f32 > 0.0 {
                         j[slot] = bone as u16;
@@ -373,6 +375,51 @@ fn add_skin(
         }
     }
     Ok(())
+}
+
+/// Per-vertex weights of a part's mesh, found again from the written (f32) positions. Smoothed
+/// weights depend on the mesh, not just the point, so they are computed once per part.
+struct WeightLookup {
+    cells: std::collections::HashMap<[i64; 3], Vec<(Vec3, usize)>>,
+    weights: Vec<Vec<(usize, f64)>>,
+}
+
+impl WeightLookup {
+    const CELL: f64 = 1e-4;
+
+    fn new(rig: &Rig, part: &str, mesh: &PolyMesh) -> Self {
+        let weights = rig.mesh_skin_weights(part, mesh);
+        let mut cells: std::collections::HashMap<[i64; 3], Vec<(Vec3, usize)>> = std::collections::HashMap::new();
+        for (i, &v) in mesh.verts.iter().enumerate() {
+            cells.entry(Self::key(v)).or_default().push((v, i));
+        }
+        Self { cells, weights }
+    }
+
+    fn key(v: Vec3) -> [i64; 3] {
+        [v.x, v.y, v.z].map(|c| (c / Self::CELL).floor() as i64)
+    }
+
+    fn get(&self, rig: &Rig, part: &str, p: Vec3) -> Vec<(usize, f64)> {
+        let k = Self::key(p);
+        let mut best: Option<(f64, usize)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &(v, i) in self.cells.get(&[k[0] + dx, k[1] + dy, k[2] + dz]).into_iter().flatten() {
+                        let d = (v - p).len_sq();
+                        if best.is_none_or(|b| d < b.0) {
+                            best = Some((d, i));
+                        }
+                    }
+                }
+            }
+        }
+        match best {
+            Some((_, i)) => self.weights[i].clone(),
+            None => rig.skin_weights(part, p),
+        }
+    }
 }
 
 /// Every key time plus a steady grid, so angle-by-angle interpolation survives the trip to

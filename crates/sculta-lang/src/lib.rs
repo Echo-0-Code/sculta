@@ -181,7 +181,7 @@ add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor)"#;
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint)"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -204,6 +204,9 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "load_solid" => Some("load_solid(\"path.glb\", yup=)"),
         "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=)"),
         "group" => Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])"),
+        "blend" => Some("blend([a, b, ...], k=0.05, voxel_size=) | a | blend(b_or_list, k=, voxel_size=)"),
+        "offset" => Some("offset(d, clip=mesh, round=0, voxel_size=)"),
+        "paint" => Some("paint(\"dot|oval|ring|stroke|arc|polygon\", at=(x,y,z)|[...], dir=(0,1,0), size=d|(w,h), width=, points=[(u,v),...], mat=\"name\", color=(r,g,b), up=(0,0,1), rot=0, depth=0)"),
         "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),
         _ => None,
     }
@@ -269,13 +272,22 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `reach(\"pose\", \"ElbowR\", (x,y,z), bend=(x,y,z))` / `reach_key(\"clip\", t, ...)` — IK: turns the bone and its parent (or `chain=N` bones) so its tail lands on the target (model coordinates); `bend` is where the elbow/knee points. Pose ancestors first; an unreachable target is an error. `twist=deg` turns the end bone about its own axis (palm, foot roll) without moving its tip.\n\
              - `limit(\"ElbowR\", min=(x,y,z), max=(x,y,z))` — Euler-degree bounds that `reach` clamps to (a limit wins over the target; check with `--pose`).\n\
              - `bind(part, bones, falloff=4, influences=2)` — higher falloff keeps vertices to one bone; up to 4 influences.\n\
+             - `bind(part, \"all\", smooth=12)` — every bone defined so far, weights seeded on the nearest bone and smoothed over the surface (influences default 4). Best for one blended body; legs never borrow the other leg's bones.\n\
              - `weight(\"part\", \"Bone\", (x,y,z), radius, strength=1, hardness=0)` — sphere brush moving weight to a bone. Check with `--pose weights` (colour per bone).\n\
              - `spring(\"Root\", \"End\", stiffness=, drag=, gravity=, end_length=)` marks a spring-bone chain for the game.\n\
              - Skinned GLB: `sculta eval --rigged --out model.glb script.sculta` (MCP `export` `rigged: true`) writes skeleton, weights, one animation per clip, `model.glb.springs.json`, and per-bone capsule `model.glb.hitboxes.json` (Godot: `tools/lrd/hitboxes.gd`). `sculta-gamedev rigged x.sculta --out x.glb --tscn x.tscn` (MCP `gamedev_rigged`) adds a CharacterBody3D scene; `compile` drops the skeleton.\n\
              - CLI: `sculta render --pose NAME|FILE[,..] [--time T[,..] | --frames N] [--cols N] [--view V | --camera FILE] [--rig rig.json] -o out.png script.sculta`; several poses/times make one contact sheet. MCP: `eval`/`export` `pose` + `frames` with a .png path.\n\
              - `--rig` takes the same JSON as tools/lrd/rig_model.py (bones, bind, anims) plus optional `poses`; `rest` is always a valid pose."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, rig)")),
+        "character" | "characters" | "soft" => Ok(
+            "Sculta-Pipe // Soft Characters: Smooth Union, Painted Faces, Clothing Shells:\n\
+             - `body = blend([head, torso, arm_l, ...], k=0.06, voxel_size=0.01)` (or `a | blend(b_or_list, k=)`) — smooth union: per-voxel signed distance to each closed input, combined with polynomial smooth-min, so every join is a fillet about `k` wide instead of a crease. Watertight. Each face keeps the material of the input it lies closest to, and material borders are split along the line where they meet, so a shirt-coloured torso and skin-coloured head stay two clean regions. Inputs are rebuilt from their mesh, so give spheres and tubes 64+ segments or their facets show. ~0.5-5 s for a 10-20 primitive figure at voxel 0.01; voxel_size defaults to min(size/100, k/2).\n\
+             - `shirt = body | offset(0.015, clip=box(...), round=0.01)` — grow a surface along its normals (the iso-surface at distance d; negative shrinks). `clip=` keeps only what lies inside a closed mesh (or a list, unioned) and `round=` rounds that cut into a soft hem. Use `clip=box(...) | cut(sphere(...))` to keep a collar clear of the head.\n\
+             - `| paint(\"dot\", at=(x,y,z), dir=(0,1,0), size=0.03, mat=\"eye\", color=(r,g,b))` — project a flat 2D shape along `dir` onto the first surface it meets and give those faces their own named material (the GLB carries one primitive per material, so a game can recolour by name). Faces the outline crosses are split along it (and refined near it), so edges are clean and the mesh stays watertight. Shapes: `dot`/`circle` (size = diameter), `oval`/`ellipse` (size=(w,h)), `ring` (size=(w,h) outer, width=line), `stroke`/`line` (points=[(u,v),...] relative to at, width=), `arc`/`smile`/`brow` (size=(width, sag); negative sag arches up), `polygon` (points=). `at=[...]` paints several (eyes, freckles). `dir` defaults to (0,1,0), which is what the front view looks along; `u` runs to screen right, `v` up (`up=` changes it, `rot=` turns the shape). `depth=0.002` insets the paint (negative embosses).\n\
+             - Rig a single soft mesh: `bind(\"body\", \"all\", smooth=12)` — every vertex starts on its nearest bone (distance scaled by how thick the body is around each bone, so a big head keeps its surface) and weights are then averaged over the surface 12 times, up to 4 influences. `weight(...)` brushes still apply. Export with `sculta eval --rigged`.\n\
+             - Recipe: `blend` the body from soft primitives with k 0.05-0.1, `paint` the face, `offset` + `clip` clothes, `smooth(80)`, then bones + `bind(..., smooth=)`. See examples/cute_camper.sculta."
+        ),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, rig, character)")),
     }
 }
 
