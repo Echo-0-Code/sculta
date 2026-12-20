@@ -270,7 +270,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `bone(\"Name\", \"Parent\", (hx,hy,hz), (tx,ty,tz))` — parent \"\" for the root; define parents first. Z-up model coordinates.\n\
              - `bind(\"part\", \"Bone\")` rigid, or `bind(\"part\", [\"A\",\"B\"])` smooth skin to the two nearest bones. Unbound parts stay fixed.\n\
              - `pose(\"name\", \"Bone\", (rx,ry,rz), ...)` — degrees, Euler XYZ like `rot()`, about the bone head on the model's own axes; a child follows its parent. A 6-tuple adds an (ox,oy,oz) offset.\n\
-             - `key(\"clip\", t, \"Bone\", (rx,ry,rz), ...)` — one key per call; keys are linearly interpolated and held outside the first/last key.\n\
+             - `key(\"clip\", t, \"Bone\", (rx,ry,rz), ...)` — one key per call; keys are linearly interpolated as written (no wrapping: 0 then 720 is two turns) and held outside the first/last key.\n\
+             - `spin(\"clip\", \"Prop\", axis=y, rpm=600, duration=2.4, start=0, from=0)` — a steady spin as two keys; `turns=` instead of `rpm`, negative to reverse.\n\
              - `reach(\"pose\", \"ElbowR\", (x,y,z), bend=(x,y,z))` / `reach_key(\"clip\", t, ...)` — IK: turns the bone and its parent (or `chain=N` bones) so its tail lands on the target (model coordinates); `bend` is where the elbow/knee points. Pose ancestors first; an unreachable target is an error. `twist=deg` turns the end bone about its own axis (palm, foot roll) without moving its tip.\n\
              - `limit(\"ElbowR\", min=(x,y,z), max=(x,y,z))` — Euler-degree bounds that `reach` clamps to (a limit wins over the target; check with `--pose`).\n\
              - `bind(part, bones, falloff=4, influences=2)` — higher falloff keeps vertices to one bone; up to 4 influences.\n\
@@ -279,7 +280,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `weight(\"part\", \"Bone\", (x,y,z), radius, strength=1, hardness=0)` — sphere brush moving weight to a bone. Check with `--pose weights` (colour per bone).\n\
              - `spring(\"Root\", \"End\", stiffness=, drag=, gravity=, end_length=)` marks a spring-bone chain for the game.\n\
              - Skinned GLB: `sculta eval --rigged --out model.glb script.sculta` (MCP `export` `rigged: true`) writes skeleton, weights, one animation per clip, `model.glb.springs.json`, and per-bone capsule `model.glb.hitboxes.json` (Godot: `tools/lrd/hitboxes.gd`). `sculta-gamedev rigged x.sculta --out x.glb --tscn x.tscn` (MCP `gamedev_rigged`) adds a CharacterBody3D scene; `compile` drops the skeleton.\n\
-             - CLI: `sculta render --pose NAME|FILE[,..] [--time T[,..] | --frames N] [--cols N] [--view V | --camera FILE] [--rig rig.json] -o out.png script.sculta`; several poses/times make one contact sheet. MCP: `eval`/`export` `pose` + `frames` with a .png path.\n\
+             - CLI: `sculta render --pose NAME|FILE[,..] [--time T[,..] | --frames N] [--cols N] [--frame-to rest|union|x0,y0,z0,x1,y1,z1] [--view V | --camera FILE] [--rig rig.json] -o out.png script.sculta`; several poses/times make one contact sheet, framed on all cells together unless `--frame-to rest` (or a box) fixes the camera. MCP: `eval`/`export` `pose` + `frames` with a .png path.\n\
              - `--rig` takes the same JSON as tools/lrd/rig_model.py (bones, bind, anims) plus optional `poses`; `rest` is always a valid pose."
         ),
         "character" | "characters" | "soft" => Ok(

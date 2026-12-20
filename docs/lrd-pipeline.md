@@ -173,6 +173,7 @@ bind("pelvis", "Hips")                                  # a part follows one bon
 bind("torso", ["Hips", "Spine"])                        # or bends along several (nearest two bones, smooth)
 pose("bow", "Spine", (35, 0, 0))                        # named pose: bone, (rx, ry, rz) degrees
 key("wave", 0.5, "ElbowR", (0, 55, 0))                  # clip key: clip, time in seconds, bone, rotation
+spin("run", "Prop", axis=y, rpm=600, duration=2.4)     # steady spin: two keys, 24 turns (no 180° limit)
 ```
 
 Instead of guessing angles, place the end of a limb and let Sculta solve it:
@@ -205,6 +206,7 @@ sculta render --pose wave --frames 4 --view front --size 1024 -o wave_sheet.png 
 | `--time T[,..]` | Seconds to sample a clip at (default 0). |
 | `--frames N` | N evenly spaced samples, first key to last key. |
 | `--cols N` | Contact sheet columns (default up to 4). |
+| `--frame-to rest\|union\|x0,y0,z0,x1,y1,z1` | Frame every cell on the rest pose, on all cells together (default), or on a box. A fixed frame keeps the model the same size when a projectile flies far; parts that leave it are cut at the cell edge. |
 | `--rig rig.json` | Use a JSON rig instead of the script's. |
 | `--view`, `--camera` | As for any render. A sheet is one view (default `front`), laid out on one shared scale so a figure does not change size between cells. `--camera` is for a single pose. |
 

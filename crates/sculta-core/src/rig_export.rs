@@ -20,6 +20,10 @@ use std::sync::Arc;
 const FPS: f64 = 30.0;
 /// Longest clip that is written, so a stray key time cannot allocate without bound.
 const MAX_CLIP_SECONDS: f64 = 600.0;
+/// Largest turn between two samples of a rotation channel.
+const MAX_STEP_DEGREES: f64 = 90.0;
+/// Most samples in one clip.
+const MAX_SAMPLES: usize = 200_000;
 
 /// A rigged export and what the caller should know about it.
 pub struct RiggedGlb {
@@ -431,6 +435,25 @@ fn sample_times(clip: &Clip) -> Result<Vec<f64>, String> {
     }
     let mut times: Vec<f64> = (0..=(length * FPS).floor() as usize).map(|i| i as f64 / FPS).collect();
     times.extend(clip.tracks.values().flatten().filter_map(|k| k.first().copied()));
+    // A fast spin (`spin`, or keys far apart in angle) gets extra samples so no step turns more
+    // than MAX_STEP_DEGREES: quaternion keys take the short way, and a step near 180 degrees
+    // would play backwards.
+    for keys in clip.tracks.values() {
+        let mut keys: Vec<&Vec<f64>> = keys.iter().filter(|k| k.len() >= 4).collect();
+        keys.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        for pair in keys.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let turn = (1..4).map(|i| (b[i] - a[i]).abs()).fold(0.0, f64::max);
+            let steps = (turn / MAX_STEP_DEGREES).ceil();
+            if steps > 1.0 && b[0] > a[0] {
+                if !steps.is_finite() || times.len() as f64 + steps > MAX_SAMPLES as f64 {
+                    return Err(format!("rig: a clip turns too fast to export (over {MAX_SAMPLES} samples)"));
+                }
+                let n = steps as usize;
+                times.extend((1..n).map(|i| a[0] + (b[0] - a[0]) * i as f64 / n as f64));
+            }
+        }
+    }
     times.push(length);
     times.retain(|t| (0.0..=length).contains(t));
     times.sort_by(f64::total_cmp);
@@ -530,5 +553,20 @@ mod tests {
         let times = sample_times(&clip).unwrap();
         assert_eq!(times.len(), 3);
         assert!((times[2] - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fast_spins_are_sampled_finer_than_a_quarter_turn() {
+        // 3000 rpm for 0.1 s: 1800 degrees, 600 a frame at 30 fps.
+        let clip: Clip = serde_json::from_str(r#"{"tracks":{"b":[[0,0,0,0],[0.1,0,0,1800]]}}"#).unwrap();
+        let times = sample_times(&clip).unwrap();
+        let mut previous = 0.0;
+        for &t in &times[1..] {
+            let step = 1800.0 * (t - previous) / 0.1;
+            assert!(step <= MAX_STEP_DEGREES + 1e-6, "{step} degrees between {previous} and {t}");
+            previous = t;
+        }
+        let silly: Clip = serde_json::from_str(r#"{"tracks":{"b":[[0,0,0,0],[1,0,0,1e12]]}}"#).unwrap();
+        assert!(sample_times(&silly).is_err());
     }
 }

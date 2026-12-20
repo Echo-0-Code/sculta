@@ -142,6 +142,20 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `character`: `blend([...], k=)`, `offset(d, clip=, round=)`, `paint(shape, at=, size=, mat=)`, `bind(part, "all", smooth=)` — see `examples/cute_camper.sculta`
   - `scene` covers parent nodes (`part | group("roof/panels")`), `pivot("base")` and copies sharing one mesh (`inst(_tile, at=[(0,0,0),(2,0,0)], group="roof/panels")`). Export all copies with `--scene` / `scene: true` across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
 
+### Rig conventions
+
+Load the full rig syntax with `sculta spec --topic rig`. These are the sign and orientation rules a rig depends on:
+
+- **Key rotations turn about the world axes at the bone's head**, whatever direction the bone points. `key("open", 1, "Lid", (-90, 0, 0))` tips a lid hinged along X back the same way wherever its tail points.
+- **Positive `rx` turns +Y toward +Z, and so +Z toward −Y** (right-hand rule; likewise `ry` turns +Z toward +X, `rz` turns +X toward +Y). `pose("nod", "Head", (20, 0, 0))` tips a head that faces +Y upward.
+- **A wheel bone along ±X with negative `rx` rolls forward (+Y)**, for left and right wheels alike. `key("drive", 1, "WheelL", (-90, 0, 0), "WheelR", (-90, 0, 0))`
+- **Keys are `(rx, ry, rz)` or `(rx, ry, rz, ox, oy, oz)`: exactly 3 or 6 values**, degrees then an offset in model units. `key("lift", 0.5, "Arm", (0, 0, 0, 0, 0, 0.2))`
+- **Keys interpolate each angle as written, with no wrapping**, so `0 → 720` is two full turns. Both `sculta eval --rigged` and the Blender bridge sample between keys (every frame, and finer for fast spins). For a steady spin, use `spin("run", "Prop", axis=y, rpm=600, duration=2.4)` (or `turns=2` instead of `rpm`), which writes the two keys. Through the Blender bridge, a spin must stay under 180° per frame (900 rpm at 30 fps).
+- **`cone(r0, r1, h)` is centred on the origin with `r0` at −Z.** `cone(1, 0, 2)` has its point at `z = 1`.
+- **`torus(R, r)` lies in the XY plane.** Use `torus(1, 0.1) | rot(90, 0, 0)` for a wheel rim that rolls along Y.
+- **`rot` and `scale` act about the origin.** Build at the origin, then rotate, then move: `cyl(0.3, 0.1) | rot(0, 90, 0) | move(1, 0, 0.3)`.
+- **`render --view right` puts +Y on the right** of the image (camera on +X looking toward −X, Z up). `sculta render --scene --view right --pose drive --frames 4 -o drive.png cart.sculta`
+
 ---
 
 ## 4. Verified Recipes
