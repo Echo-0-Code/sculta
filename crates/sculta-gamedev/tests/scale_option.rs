@@ -36,3 +36,29 @@ fn rejects_bad_scale() {
     o.scale = -1.0;
     assert!(compile_game_mesh(&mesh, &o).is_err());
 }
+
+#[test]
+fn sockets_follow_scale_in_sidecars() {
+    use sculta_gamedev::{build_asset_manifest, SocketSpec};
+    let mesh = make_box(2.0, 2.0, 4.0, 0);
+    let mut o = opts();
+    o.scale = 2.0;
+    o.sockets = vec![SocketSpec { name: "hand".into(), position: [1.0, 0.0, 0.0] }];
+    let c = compile_game_mesh(&mesh, &o).expect("compile");
+    let m = build_asset_manifest("scaled.glb", &c.report, &o.sockets, None);
+    let expected = 2.0 + c.report.pivot_offset[0];
+    assert!((m.sockets_yup[0].position_zup[0] - expected).abs() < 1e-9, "{:?}", m.sockets_yup[0]);
+}
+
+#[test]
+fn glb_length_is_4_byte_aligned_with_odd_triangle_count() {
+    use sculta_core::PolyMesh;
+    let mut m = PolyMesh::new();
+    let a = m.add_vert(sculta_core::math::Vec3::new(0.0, 0.0, 0.0));
+    let b = m.add_vert(sculta_core::math::Vec3::new(1.0, 0.0, 0.0));
+    let c = m.add_vert(sculta_core::math::Vec3::new(0.0, 1.0, 0.0));
+    let _ = m.add_face(vec![a, b, c], 0, None);
+    let o = opts();
+    let out = compile_game_mesh(&m, &o).expect("compile");
+    assert_eq!(out.glb.len() % 4, 0, "GLB length {} not 4-byte aligned", out.glb.len());
+}

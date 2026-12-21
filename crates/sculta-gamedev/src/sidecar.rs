@@ -52,7 +52,7 @@ pub fn build_asset_manifest(
     let sockets_yup = sockets
         .iter()
         .map(|s| {
-            let p = Vec3::new(s.position[0], s.position[1], s.position[2]) + pivot;
+            let p = Vec3::new(s.position[0], s.position[1], s.position[2]) * report.model_scale + pivot;
             ManifestSocket {
                 name: report.engine.format_socket_name(&s.name),
                 position_zup: [p.x, p.y, p.z],
@@ -145,7 +145,7 @@ pub fn generate_godot_tscn(
     let pv = Vec3::new(pv[0], pv[1], pv[2]);
     for sock in sockets {
         let sname = GameEngine::Godot.format_socket_name(&sock.name);
-        let p = Vec3::new(sock.position[0], sock.position[1], sock.position[2]) + pv;
+        let p = Vec3::new(sock.position[0], sock.position[1], sock.position[2]) * report.model_scale + pv;
         let _ = writeln!(
             out,
             "\n[node name=\"{sname}\" type=\"Marker3D\" parent=\".\"]\n\

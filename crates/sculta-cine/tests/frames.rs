@@ -830,3 +830,14 @@ fn vertex_colours_tint_the_base_colour() {
     let key = |sc: &Scene| sculta_cine::Renderer::bare(&s, sc).frame_key(1);
     assert_ne!(key(&plain), key(&painted), "paint changes the frame key");
 }
+
+#[test]
+fn frames_before_first_cut_use_earliest_cut() {
+    let s = shot(&SHOT.replace(
+        r#"[{"start": 1,"#,
+        r#"[{"start": 5, "lens": 50, "eye": [-10, 0, 0], "target": [-20, 0, 0]}, {"start": 3,"#,
+    ));
+    assert_eq!(s.camera_at(1).start, 3);
+    assert_eq!(s.camera_at(4).start, 3);
+    assert_eq!(s.camera_at(5).start, 5);
+}

@@ -147,12 +147,19 @@ impl CompileOptions {
     }
 }
 
+fn default_model_scale() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompileReport {
     pub engine: GameEngine,
     pub asset_name: String,
     pub pivot: PivotMode,
     pub pivot_offset: [f64; 3],
+    /// Uniform factor applied to the model and its sockets (`scale` or `target_height`).
+    #[serde(default = "default_model_scale")]
+    pub model_scale: f64,
     /// Bounding-box diagonal of LOD0 in model units, used to place LOD switch distances.
     pub lod0_extent: f64,
     pub glb_bytes: usize,
@@ -1731,6 +1738,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
         asset_name: opts.asset_name.clone(),
         pivot: opts.pivot,
         pivot_offset: [pivot_delta.x, pivot_delta.y, pivot_delta.z],
+        model_scale,
         lod0_extent: bbox_diagonal(&working),
         glb_bytes: glb.len(),
         quantized: opts.quantize,

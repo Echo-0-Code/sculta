@@ -132,8 +132,10 @@ impl NurbsSurface {
         ctrl_pts: Vec<Vec<Vec3>>,
         weights: Option<Vec<Vec<f64>>>,
     ) -> Result<Self> {
-        let knots_u = expand_step_knots(mults_u, unique_knots_u)?;
-        let knots_v = expand_step_knots(mults_v, unique_knots_v)?;
+        let nu = ctrl_pts.len();
+        let nv = ctrl_pts.first().map_or(0, Vec::len);
+        let knots_u = expand_step_knots(mults_u, unique_knots_u, nu, degree_u)?;
+        let knots_v = expand_step_knots(mults_v, unique_knots_v, nv, degree_v)?;
         Self::new(degree_u, degree_v, knots_u, knots_v, ctrl_pts, weights)
     }
 
@@ -310,13 +312,25 @@ impl NurbsSurface {
     }
 }
 
-fn expand_step_knots(mults: &[usize], unique: &[f64]) -> Result<Vec<f64>> {
+fn expand_step_knots(mults: &[usize], unique: &[f64], n_ctrl: usize, degree: usize) -> Result<Vec<f64>> {
     if mults.len() != unique.len() || mults.is_empty() {
         return Err(CadError::Nurbs(
             "STEP knot multiplicities and knot values must be non-empty with equal length".into(),
         ));
     }
-    let total: usize = mults.iter().sum();
+    let expected = n_ctrl
+        .checked_add(degree)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| CadError::Nurbs("NURBS control count overflows".into()))?;
+    let total = mults
+        .iter()
+        .try_fold(0usize, |acc, &m| acc.checked_add(m))
+        .ok_or_else(|| CadError::Nurbs("STEP knot multiplicities overflow".into()))?;
+    if total != expected {
+        return Err(CadError::Nurbs(format!(
+            "STEP knot multiplicity total {total} != n_ctrl ({n_ctrl}) + degree ({degree}) + 1"
+        )));
+    }
     let mut out = Vec::with_capacity(total);
     for (&m, &k) in mults.iter().zip(unique.iter()) {
         for _ in 0..m {
