@@ -1646,18 +1646,24 @@ impl PolyMesh {
         }
     }
 
+    /// Reverse one face's winding (and its per-corner attributes).
+    pub fn flip_face(&mut self, fi: usize) {
+        let f = &mut self.faces[fi];
+        f.verts.reverse();
+        if f.uvs.len() == f.verts.len() {
+            f.uvs.reverse();
+        }
+        if f.colors.len() == f.verts.len() {
+            f.colors.reverse();
+        }
+        if let Some(sr) = f.surface {
+            f.surface = Some(sr.flipped());
+        }
+    }
+
     pub fn flip_winding(&mut self) {
-        for f in &mut self.faces {
-            f.verts.reverse();
-            if f.uvs.len() == f.verts.len() {
-                f.uvs.reverse();
-            }
-            if f.colors.len() == f.verts.len() {
-                f.colors.reverse();
-            }
-            if let Some(sr) = f.surface {
-                f.surface = Some(sr.flipped());
-            }
+        for fi in 0..self.faces.len() {
+            self.flip_face(fi);
         }
     }
 

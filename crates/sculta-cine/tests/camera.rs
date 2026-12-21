@@ -94,3 +94,16 @@ fn lens_keys_must_stay_in_range() {
         assert_eq!(parse(&camera_shot([0.0; 3], camera)).validate().is_ok(), ok, "{camera}");
     }
 }
+
+#[test]
+fn empty_keys_are_rejected() {
+    for camera in [r#""lens": []"#, r#""fov_y": {"keys": []}"#, r#""lens": 50, "roll": []"#] {
+        assert!(serde_json::from_str::<Shot>(&camera_shot([0.0; 3], camera)).is_err(), "{camera}");
+    }
+}
+
+#[test]
+fn backwards_keys_are_rejected() {
+    assert!(serde_json::from_str::<Shot>(&camera_shot([0.0; 3], r#""lens": [[11, 80], [1, 20]]"#)).is_err());
+    assert!(serde_json::from_str::<Shot>(&camera_shot([0.0; 3], r#""lens": [[1, 20], [11, 80]]"#)).is_ok());
+}

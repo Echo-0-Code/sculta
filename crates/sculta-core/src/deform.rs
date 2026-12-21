@@ -997,6 +997,56 @@ fn solidify_trimmed_z_caps(
 }
 
 /// x, y or z in either case, as mirror and align take it. Any other letter used to mean z.
+/// Shell label per face (edge-connected component) and the number of shells.
+fn shell_ids(mesh: &PolyMesh) -> (Vec<usize>, usize) {
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let nf = mesh.faces.len();
+    let mut parent: Vec<usize> = (0..nf).collect();
+    let mut first_face: HashMap<(usize, usize), usize> = HashMap::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        for i in 0..n {
+            let key = edge_key(f.verts[i], f.verts[(i + 1) % n]);
+            if let Some(&other) = first_face.get(&key) {
+                let ra = find(&mut parent, other);
+                let rb = find(&mut parent, fi);
+                parent[rb] = ra;
+            } else {
+                first_face.insert(key, fi);
+            }
+        }
+    }
+    let mut label_of_root = vec![usize::MAX; nf];
+    let mut shell = vec![0usize; nf];
+    let mut count = 0usize;
+    for fi in 0..nf {
+        let r = find(&mut parent, fi);
+        if label_of_root[r] == usize::MAX {
+            label_of_root[r] = count;
+            count += 1;
+        }
+        shell[fi] = label_of_root[r];
+    }
+    (shell, count)
+}
+
+/// Signed volume (divergence theorem, origin at 0) of each shell.
+fn shell_signed_volumes(mesh: &PolyMesh, shell: &[usize], count: usize) -> Vec<f64> {
+    let mut vol6 = vec![0.0f64; count];
+    for fi in 0..mesh.faces.len() {
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            vol6[shell[fi]] += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
+        }
+    }
+    vol6.iter().map(|v| v / 6.0).collect()
+}
+
 fn check_axis(axis: char) -> Result<(), String> {
     match axis.to_ascii_lowercase() {
         'x' | 'y' | 'z' => Ok(()),
@@ -1029,6 +1079,8 @@ pub fn deform_simple(
 
     // Subdivide along longitudinal axis for smooth curvature
     let mut out = subdivide_across_axis(mesh, axis, auto_steps, op_id);
+    let (shell, n_shells) = shell_ids(&out);
+    let vol_before = shell_signed_volumes(&out, &shell, n_shells);
     let bb = out.aabb();
     let c = bb.center();
     let sz = bb.size();
@@ -1110,7 +1162,13 @@ pub fn deform_simple(
         other => return Err(format!("deform: unknown mode '{other}' (expected bend|twist|taper|curve|lattice)")),
     }
 
-    out.ensure_outward_winding();
+    let vol_after = shell_signed_volumes(&out, &shell, n_shells);
+    for fi in 0..out.faces.len() {
+        let sh = shell[fi];
+        if vol_before[sh] * vol_after[sh] < 0.0 {
+            out.flip_face(fi);
+        }
+    }
     Ok(out)
 }
 

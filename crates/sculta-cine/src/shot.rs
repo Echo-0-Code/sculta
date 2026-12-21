@@ -833,7 +833,7 @@ impl<T: serde::de::DeserializeOwned> Keys<T> {
             }
             _ => return Err(shape),
         };
-        let keys = list
+        let keys: Vec<(f32, T, Ease)> = list
             .iter()
             .enumerate()
             .map(|(i, k)| {
@@ -848,6 +848,12 @@ impl<T: serde::de::DeserializeOwned> Keys<T> {
                 Ok((f, value, ease))
             })
             .collect::<Result<_, String>>()?;
+        if keys.is_empty() {
+            return Err(format!("keys need at least one [frame, {what}] entry"));
+        }
+        if keys.windows(2).any(|w| w[1].0 < w[0].0) {
+            return Err("keys must be listed in increasing frame order".to_string());
+        }
         Ok(Keys { keys })
     }
 }
@@ -1153,7 +1159,12 @@ impl Shot {
             .iter()
             .filter(|c| c.start <= f)
             .max_by_key(|c| c.start)
-            .unwrap_or(&self.cameras[0])
+            .unwrap_or_else(|| {
+                self.cameras
+                    .iter()
+                    .min_by_key(|c| c.start)
+                    .expect("validate() requires a camera")
+            })
     }
 }
 

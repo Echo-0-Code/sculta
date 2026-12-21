@@ -84,8 +84,12 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             i += 1;
             continue;
         }
-        if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '\n' {
-            i += 2;
+        if c == '\\'
+            && i + 1 < chars.len()
+            && (chars[i + 1] == '\n'
+                || (chars[i + 1] == '\r' && i + 2 < chars.len() && chars[i + 2] == '\n'))
+        {
+            i += if chars[i + 1] == '\n' { 2 } else { 3 };
             line += 1;
             continue;
         }
@@ -3494,8 +3498,14 @@ impl<'a> Parser<'a> {
                     .as_str(&ctx)?;
                 let h = get_num_any(1, &["size", "h", "height"], Some(0.5))?;
                 let d = get_num_any(2, &["depth", "d", "t"], Some(0.1))?;
-                sculta_core::primitives::make_text_3d(txt, h, d, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                let mesh = sculta_core::primitives::make_text_3d(txt, h, d, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if txt.chars().any(|c| c.is_ascii_lowercase()) {
+                    self.scene.push_warning(format!(
+                        "{ctx}: lowercase letters in \"{txt}\" are drawn as capitals (the built-in font has capitals only)"
+                    ));
+                }
+                mesh
             }
             "gear" => {
                 let teeth = whole_count_named(
@@ -3811,6 +3821,14 @@ impl<'a> Parser<'a> {
             let mut inst = o;
             if p.len_sq() > 1e-12 {
                 inst.translate(p);
+            }
+            // Box cut that reduces to one half-space: exact direct clip, general Boolean otherwise.
+            if kind == BoolOp::Difference {
+                if let Some(direct) =
+                    sculta_core::remesh::box_difference_direct(mesh.as_ref(), &inst, op_id)
+                {
+                    return Ok((direct, (false, true)));
+                }
             }
             match Arc::try_unwrap(mesh) {
                 Ok(owned) => sculta_core::boolean::boolean_op_owned_certified(
@@ -4150,13 +4168,24 @@ impl<'a> Parser<'a> {
                 {
                     rgba[3] = av.as_num(&ctx)? as f32;
                 }
+                if rgba.iter().any(|c| !(0.0..=1.0).contains(c)) {
+                    self.scene.push_warning(format!(
+                        "{ctx}: colour/alpha {rgba:?} outside 0..1 is clamped; colour channels are 0..1, divide 0-255 values by 255"
+                    ));
+                }
                 rgba = [
                     rgba[0].clamp(0.0, 1.0),
                     rgba[1].clamp(0.0, 1.0),
                     rgba[2].clamp(0.0, 1.0),
                     rgba[3].clamp(0.0, 1.0),
                 ];
-                let emissive = if let Some(ev) = kw.get("emissive") {
+                for (label, v) in [("metallic", metallic), ("roughness", roughness)] {
+                    if !(0.0..=1.0).contains(&v) {
+                        self.scene
+                            .push_warning(format!("{ctx}: {label}={v} outside 0..1 is clamped"));
+                    }
+                }
+                let emissive =if let Some(ev) = kw.get("emissive") {
                     let v = ev.as_vec3(&ctx)?;
                     [
                         (v.x as f32).clamp(0.0, 1.0),
@@ -4249,6 +4278,11 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("a"))
                 {
                     rgba[3] = av.as_num(&ctx)? as f32;
+                }
+                if rgba.iter().any(|c| !(0.0..=1.0).contains(c)) {
+                    self.scene.push_warning(format!(
+                        "{ctx}: colour/alpha {rgba:?} outside 0..1 is clamped; colour channels are 0..1, divide 0-255 values by 255"
+                    ));
                 }
                 rgba = [
                     rgba[0].clamp(0.0, 1.0),

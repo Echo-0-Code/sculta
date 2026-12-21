@@ -809,6 +809,60 @@ fn bisect_plane_direct(
     }
 }
 
+/// Exact fast path for `mesh - tool` when `tool` is an axis-aligned closed box that spans
+/// `mesh` on all axes but one, so the difference is one half-space clip (same kernel as
+/// `bisect_mesh`). Returns `None` for any other case, including when the direct cap fails,
+/// and the caller then uses the general Boolean unchanged.
+pub fn box_difference_direct(mesh: &PolyMesh, tool: &PolyMesh, op_id: u32) -> Option<PolyMesh> {
+    if mesh.verts.is_empty() || mesh.faces.is_empty() || tool.faces.is_empty() {
+        return None;
+    }
+    // Operand must be closed: an open operand would keep its boundary uncapped here.
+    if !MeshInvariants::compute(mesh).watertight {
+        return None;
+    }
+    // Tool must be a closed solid that fills its bounding box (box => volume == bbox volume).
+    if !MeshInvariants::compute(tool).watertight {
+        return None;
+    }
+    let tb = tool.aabb();
+    let (tmin, tmax) = (tb.min, tb.max);
+    let vol_box = (tmax.x - tmin.x) * (tmax.y - tmin.y) * (tmax.z - tmin.z);
+    if !(vol_box > 0.0) || (tool.signed_volume().abs() - vol_box).abs() > 1e-9 * vol_box {
+        return None;
+    }
+    let mb = mesh.aabb();
+    let lo = [tmin.x, tmin.y, tmin.z];
+    let hi = [tmax.x, tmax.y, tmax.z];
+    let mn = [mb.min.x, mb.min.y, mb.min.z];
+    let mx = [mb.max.x, mb.max.y, mb.max.z];
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    // (normal, offset, clear_inner) in `bisect_mesh` convention.
+    let mut plane: Option<(Vec3, f64, bool)> = None;
+    for k in 0..3 {
+        // Mesh strictly inside this slab: this axis imposes no cut.
+        if mn[k] > lo[k] && mx[k] < hi[k] {
+            continue;
+        }
+        if plane.is_some() {
+            return None; // crosses two or more slabs: general case
+        }
+        if mn[k] > lo[k] && mn[k] < hi[k] && mx[k] > hi[k] {
+            // Only the top face cuts: keep n·x >= hi.
+            plane = Some((axes[k], hi[k], true));
+        } else if mx[k] < hi[k] && mx[k] > lo[k] && mn[k] < lo[k] {
+            // Only the bottom face cuts: keep n·x <= lo.
+            plane = Some((axes[k], lo[k], false));
+        } else {
+            return None; // coplanar, touching, or spanning both faces
+        }
+    }
+    let (normal, offset, clear_inner) = plane?;
+    let dir = if clear_inner { -normal } else { normal };
+    let d_plane = if clear_inner { -offset } else { offset };
+    bisect_plane_direct(mesh, dir, d_plane, op_id)
+}
+
 /// Cuts `mesh` along plane `n · x = offset`, keeping `n · x <= offset`
 /// (or `n · x >= offset` when `clear_inner == true`). If an original open boundary
 /// is retained, the clipped surface is returned uncapped.
