@@ -1,0 +1,74 @@
+# Cute camper: a soft chibi body on the Unhappy Campers 1.8 m humanoid skeleton.
+#   blend   - smooth union: no creases where the head, torso and limbs meet
+#   paint   - flat painted face: dot eyes + highlights, brows, smile, blush, freckles
+#   offset  - shirt and shorts shells grown off the body, clipped with rounded hems
+#   bone/bind(smooth=) - skinned export with surface-smoothed automatic weights
+# Z-up, faces -Y. Build:  sculta eval --scene --strict --out camper.glb examples/cute_camper.sculta
+# Skinned:               sculta eval --rigged --out camper_rigged.glb examples/cute_camper.sculta
+
+SKIN = (1.0, 0.80, 0.66)
+_s = 64
+
+# --- body blobs (all skin; boots and hair keep their own colour through the blend) ---
+_head  = sphere(0.265, segs=96, rings=48) | scale(1.06, 0.97, 0.94) | move(0, 0.0, 1.71) | mat("skin", color=SKIN, roughness=0.7)
+_hair  = sphere(0.285, segs=96, rings=48) | scale(1.07, 0.99, 0.9) | move(0, 0.025, 1.765) | cut(box(1, 0.4, 0.5, at=(0, -0.24, 1.65))) | cut(box(1, 1, 0.6, at=(0, 0, 1.43))) | mat("hair", color=(0.42, 0.24, 0.14), roughness=0.8)
+_torso = sphere(0.25, segs=_s, rings=32) | scale(1.0, 0.82, 1.25) | move(0, 0.01, 1.14) | mat("skin", color=SKIN, roughness=0.7)
+_hips  = sphere(0.23, segs=_s, rings=32) | scale(1.08, 0.86, 0.75) | move(0, 0.02, 0.88) | mat("skin", color=SKIN, roughness=0.7)
+_armL  = tube([(0.17, 0.05, 1.43), (0.46, 0.07, 1.45), (0.68, 0.066, 1.452)], r=0.072, segs=_s) | mat("skin", color=SKIN, roughness=0.7)
+_armR  = _armL | mirror(x)
+_handL = sphere(0.085, segs=_s, rings=32) | scale(1.15, 0.9, 1.0) | move(0.75, 0.065, 1.452) | mat("skin", color=SKIN, roughness=0.7)
+_handR = _handL | mirror(x)
+_legL  = tube([(0.115, 0.036, 0.95), (0.115, 0.04, 0.54), (0.115, 0.06, 0.16)], r=0.1, segs=_s) | mat("skin", color=SKIN, roughness=0.7)
+_legR  = _legL | mirror(x)
+_bootL = sphere(0.125, segs=_s, rings=32) | scale(1.0, 1.4, 0.72) | move(0.118, -0.025, 0.085) | mat("boots", color=(0.35, 0.22, 0.14), roughness=0.85)
+_bootR = _bootL | mirror(x)
+
+body = blend([_head, _hair, _torso, _hips, _armL, _armR, _handL, _handR,
+              _legL, _legR, _bootL, _bootR], k=0.09, voxel_size=0.011)
+  # face (looking along +Y at the front of the head)
+  | paint("oval", at=[(-0.105, 0, 1.665), (0.105, 0, 1.665)], size=(0.08, 0.1), mat="eye", color=(0.09, 0.06, 0.06), roughness=0.3)
+  | paint("dot", at=[(-0.088, 0, 1.693), (0.122, 0, 1.693)], size=0.028, mat="eye_shine", color=(1, 1, 1), roughness=0.2)
+  | paint("brow", at=[(-0.108, 0, 1.762), (0.108, 0, 1.762)], size=(0.064, -0.012), width=0.013, mat="hair")
+  | paint("smile", at=(0, 0, 1.603), size=(0.06, 0.022), width=0.013, mat="mouth", color=(0.55, 0.18, 0.2))
+  | paint("oval", at=[(-0.175, 0, 1.610), (0.175, 0, 1.610)], size=(0.085, 0.048), mat="blush", color=(1.0, 0.62, 0.6))
+  | paint("dot", at=[(-0.175, 0, 1.642), (-0.15, 0, 1.632), (-0.2, 0, 1.630), (0.175, 0, 1.642), (0.15, 0, 1.632), (0.2, 0, 1.630)], size=0.011, mat="freckle", color=(0.72, 0.45, 0.3))
+  | smooth(80)
+
+# --- clothes: shells grown off the body, clipped to a region, hems rounded ---
+_collar = sphere(0.3, segs=_s, rings=32) | scale(1.06, 0.97, 0.94) | move(0, 0.0, 1.71)
+shirt = body | offset(0.02, clip=box(0.7, 0.7, 0.56, z0=0.9) | cut(_collar), round=0.014, voxel_size=0.009)
+  | mat("shirt", color=(0.93, 0.48, 0.2), roughness=0.8)
+  | paint("dot", at=(0.1, 0, 1.28), size=0.07, mat="shirt_badge", color=(1.0, 0.9, 0.45))
+  | smooth(80)
+shorts = body | offset(0.024, clip=box(0.66, 0.7, 0.32, z0=0.62), round=0.016, voxel_size=0.009)
+  | mat("shorts", color=(0.45, 0.5, 0.3), roughness=0.85) | smooth(80)
+
+# --- skeleton: Unhappy Campers humanoid (glTF Y-up (x, y, z) -> Sculta (x, -z, y)) ---
+bone("pelvis", "", (0, 0.043, 0.9491), (0, 0.0069, 1.072))
+bone("spine_01", "pelvis", (0, 0.0069, 1.072), (0, -0.0039, 1.1778))
+bone("spine_02", "spine_01", (0, -0.0039, 1.1778), (0, -0.0069, 1.3109))
+bone("spine_03", "spine_02", (0, -0.0069, 1.3109), (0, 0.0414, 1.5205))
+bone("neck_01", "spine_03", (0, 0.0414, 1.5205), (0, 0.0174, 1.5998))
+bone("Head", "neck_01", (0, 0.0174, 1.5998), (0, 0.0174, 1.92))
+bone("clavicle_l", "spine_03", (0.0314, -0.0335, 1.4953), (0.212, 0.0654, 1.4555))
+bone("upperarm_l", "clavicle_l", (0.212, 0.0654, 1.4555), (0.463, 0.073, 1.4555))
+bone("lowerarm_l", "upperarm_l", (0.463, 0.073, 1.4555), (0.7065, 0.0654, 1.4555))
+bone("hand_l", "lowerarm_l", (0.7065, 0.0654, 1.4555), (0.85, 0.0654, 1.4555))
+bone("clavicle_r", "spine_03", (-0.0314, -0.0335, 1.4953), (-0.212, 0.0654, 1.4555))
+bone("upperarm_r", "clavicle_r", (-0.212, 0.0654, 1.4555), (-0.463, 0.073, 1.4555))
+bone("lowerarm_r", "upperarm_r", (-0.463, 0.073, 1.4555), (-0.7065, 0.0654, 1.4555))
+bone("hand_r", "lowerarm_r", (-0.7065, 0.0654, 1.4555), (-0.85, 0.0654, 1.4555))
+bone("thigh_l", "pelvis", (0.1143, 0.036, 0.9712), (0.1143, 0.0361, 0.5424))
+bone("calf_l", "thigh_l", (0.1143, 0.0361, 0.5424), (0.1143, 0.0875, 0.0865))
+bone("foot_l", "calf_l", (0.1143, 0.0875, 0.0865), (0.1143, -0.0547, 0.0152))
+bone("ball_l", "foot_l", (0.1143, -0.0547, 0.0152), (0.1143, -0.15, 0.0152))
+bone("thigh_r", "pelvis", (-0.1143, 0.036, 0.9712), (-0.1143, 0.0361, 0.5424))
+bone("calf_r", "thigh_r", (-0.1143, 0.0361, 0.5424), (-0.1143, 0.0875, 0.0865))
+bone("foot_r", "calf_r", (-0.1143, 0.0875, 0.0865), (-0.1143, -0.0547, 0.0152))
+bone("ball_r", "foot_r", (-0.1143, -0.0547, 0.0152), (-0.1143, -0.15, 0.0152))
+bind("body", "all", smooth=12)
+bind("shirt", "all", smooth=12)
+bind("shorts", "all", smooth=12)
+# The big head overhangs the shoulders; a brush keeps all of it on Head.
+weight("body", "Head", (0, 0.01, 1.74), 0.33, hardness=0.75)
+pose("wave", "upperarm_r", (0, 50, 0), "lowerarm_r", (0, 50, 0), "upperarm_l", (0, 70, 0), "thigh_l", (30, 0, 0), "calf_l", (-40, 0, 0), "Head", (0, -12, 0))

@@ -35,7 +35,7 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (`npx -y sculta-3d`):
 ```bash
 sculta spec                                       # Print ~485-token core language reference
-sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
+sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene | rig | character
 sculta spec --gbnf                                # Print GBNF grammar for constrained decoding
 sculta lint --json script.sculta                   # Deterministic Layer A lint + contact graph
 
@@ -106,11 +106,21 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 - **Booleans:** `add(b, at=)`, `cut(b, at=)`, `intersect(b)` — `at=[...]` runs fast batch CSG.
 - **Features:**
   - `bevel(edges, w, segs=1)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (never guess integer edge indices).
-  - `shell(t, open_top=true)` — hollow solid with wall thickness `t`.
+  - `shell(t, open_top=true)` — hollow solid with wall thickness `t`. `open_top` removes the flat top or, if there is none, the smooth up-facing patch at the highest point (a lofted hull's deck under a rising sheer).
   - `subsurf(levels=1, crease=false)` — Catmull-Clark subdivision (`crease=true` preserves sharp rims).
   - `extrude(faces, d)` requires a nonzero distance. Use positive `d` to extend a face or negative `d` to cut a pocket.
   - `inset(faces, amt, depth=0)` and `extrude` accept selectors such as `top`, `bottom`, `sides` and `all`.
-  - `mirror(x|y|z)` | `pattern_linear(n, step=(dx,dy,dz))` / `array(n, step=)` | `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)` | `decimate(ratio=0.5, faces=)` (QEM LOD reduction preserving watertightness)
+  - `mirror(x|y|z)` | `pattern_linear(n, step=(dx,dy,dz))` / `array(n, step=)` | `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)` | `decimate(ratio=0.5, faces=, borders=false)` (QEM LOD reduction preserving watertightness; `borders=true` keeps material borders clean)
+- **Soft characters** (`sculta spec --topic character`):
+
+| Op | Example | What it does |
+|---|---|---|
+| `blend([a, b, ...], k=0.05, voxel_size=)` / `a \| blend(b_or_list, k=)` | `body = blend([_head, _torso, _arm_l], k=0.08, voxel_size=0.01)` | Smooth union: SDF smooth-min, joins filleted ~`k` wide, watertight; each face keeps its nearest input's material with clean borders. Give inputs 64+ segments. |
+| `offset(d, clip=mesh, round=0, voxel_size=)` | `shirt = body \| offset(0.015, clip=box(0.7, 0.7, 0.5, z0=0.9), round=0.01)` | Grow (or with negative `d` shrink) along the normals; `clip` keeps what is inside a closed mesh and `round` softens that hem. Body-following clothes. |
+| `paint(shape, at=, dir=(0,1,0), size=, width=, points=, mat=, color=, up=, rot=, depth=)` | `\| paint("dot", at=[(-0.1,0,1.6),(0.1,0,1.6)], size=0.06, mat="eye", color=(0.1,0.08,0.08))` | Flat decal as its own named material (one GLB primitive per material). Shapes `dot`, `oval`, `ring`, `stroke`, `arc`/`smile`/`brow`, `polygon`. Outline split + refined, stays watertight. |
+| `bind(part, "all", smooth=12)` | `bind("body", "all", smooth=12)` | Automatic weights for one soft mesh: nearest bone (scaled by body thickness) then surface smoothing, max 4 influences; export with `--rigged`. |
+| `bind(part, from=)` | `bind("shirt", from="body")` | A clothing shell copies the weights of the nearest point on the body, so it bends with the skin under it. |
+
 - **Transforms & Relational Placement:**
   - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
@@ -128,7 +138,23 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
   - `uv` covers `smooth(angle=35)`, `flat()`, `unwrap()`, `tangents()`, `vcolor(color=(0.2,0.5,0.8))` (GLB `COLOR_0`) and `decimate(ratio=)`.
   - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
+  - `fracture("part", n=8, seed=, inner=(r,g,b), at=, grain=, stretch=)`: watertight Voronoi chunks `part_frag{i}` (group `part_frags`) for game destruction; cut faces tagged `inner`
+  - `character`: `blend([...], k=)`, `offset(d, clip=, round=)`, `paint(shape, at=, size=, mat=)`, `bind(part, "all", smooth=)` — see `examples/cute_camper.sculta`
   - `scene` covers parent nodes (`part | group("roof/panels")`), `pivot("base")` and copies sharing one mesh (`inst(_tile, at=[(0,0,0),(2,0,0)], group="roof/panels")`). Export all copies with `--scene` / `scene: true` across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
+
+### Rig conventions
+
+Load the full rig syntax with `sculta spec --topic rig`. These are the sign and orientation rules a rig depends on:
+
+- **Key rotations turn about the world axes at the bone's head**, whatever direction the bone points. `key("open", 1, "Lid", (-90, 0, 0))` tips a lid hinged along X back the same way wherever its tail points.
+- **Positive `rx` turns +Y toward +Z, and so +Z toward −Y** (right-hand rule; likewise `ry` turns +Z toward +X, `rz` turns +X toward +Y). `pose("nod", "Head", (20, 0, 0))` tips a head that faces +Y upward.
+- **A wheel bone along ±X with negative `rx` rolls forward (+Y)**, for left and right wheels alike. `key("drive", 1, "WheelL", (-90, 0, 0), "WheelR", (-90, 0, 0))`
+- **Keys are `(rx, ry, rz)` or `(rx, ry, rz, ox, oy, oz)`: exactly 3 or 6 values**, degrees then an offset in model units. `key("lift", 0.5, "Arm", (0, 0, 0, 0, 0, 0.2))`
+- **Keys interpolate each angle as written, with no wrapping**, so `0 → 720` is two full turns. Both `sculta eval --rigged` and the Blender bridge sample between keys (every frame, and finer for fast spins). For a steady spin, use `spin("run", "Prop", axis=y, rpm=600, duration=2.4)` (or `turns=2` instead of `rpm`), which writes the two keys. Through the Blender bridge, a spin must stay under 180° per frame (900 rpm at 30 fps).
+- **`cone(r0, r1, h)` is centred on the origin with `r0` at −Z.** `cone(1, 0, 2)` has its point at `z = 1`.
+- **`torus(R, r)` lies in the XY plane.** Use `torus(1, 0.1) | rot(90, 0, 0)` for a wheel rim that rolls along Y.
+- **`rot` and `scale` act about the origin.** Build at the origin, then rotate, then move: `cyl(0.3, 0.1) | rot(0, 90, 0) | move(1, 0, 0.3)`.
+- **`render --view right` puts +Y on the right** of the image (camera on +X looking toward −X, Z up). `sculta render --scene --view right --pose drive --frames 4 -o drive.png cart.sculta`
 
 ---
 

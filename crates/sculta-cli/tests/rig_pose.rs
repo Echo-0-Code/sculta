@@ -108,3 +108,82 @@ fn rest_pose_glb_export_is_unchanged_by_a_rig() {
     assert!(sculta(&["eval", "--scene", "-o", without.to_str().unwrap()], &plain).status.success());
     assert_eq!(std::fs::read(with).unwrap(), std::fs::read(without).unwrap());
 }
+
+/// A catapult whose shot flies 60 m downrange in its release clip (#96).
+const CATAPULT: &str = r#"
+frame = box(1.2, 2.0, 0.4, at=(0, 0, 0.2)) | mat("green", color=(0.1, 0.8, 0.1))
+arm = box(0.15, 1.8, 0.15, at=(0, 0, 1.0)) | mat("wood", color=(0.5, 0.35, 0.2))
+shot = sphere(0.15, segs=12, at=(0, -0.9, 1.2)) | mat("stone", color=(0.1, 0.1, 0.9))
+bone("Root", "", (0, 0, 0), (0, 0, 0.4))
+bone("Arm", "Root", (0, 0, 1.0), (0, -0.9, 1.0))
+bone("Shot", "Root", (0, -0.9, 1.2), (0, -0.9, 1.4))
+bind("frame", "Root")
+bind("arm", "Arm")
+bind("shot", "Shot")
+key("release", 0, "Arm", (0, 0, 0), "Shot", (0, 0, 0))
+key("release", 1, "Arm", (-80, 0, 0), "Shot", (0, 0, 0, 0, 60, 20))
+"#;
+
+/// Green (frame) pixels of each cell of a decoded sheet: runs of columns holding green pixels,
+/// left to right (cells are separated by a gap).
+fn green_per_cell(png: &[u8], cols: usize) -> Vec<usize> {
+    let cells = green_runs(png);
+    assert_eq!(cells.len(), cols, "expected {cols} green blobs, got {cells:?}");
+    cells
+}
+
+fn green_runs(png: &[u8]) -> Vec<usize> {
+    let img = sculta_cine::sky::decode_image(png, false).unwrap();
+    let mut per_column = vec![0usize; img.w];
+    for (i, p) in img.px.iter().enumerate() {
+        if p[1] > 2.0 * p[0] + 0.05 && p[1] > 2.0 * p[2] + 0.05 {
+            per_column[i % img.w] += 1;
+        }
+    }
+    let mut cells = Vec::new();
+    let mut run = 0;
+    for &n in per_column.iter().chain([&0]) {
+        if n > 0 {
+            run += n;
+        } else if run > 0 {
+            cells.push(run);
+            run = 0;
+        }
+    }
+    cells
+}
+
+fn catapult_sheet(extra: &[&str], png: &str) -> Vec<u8> {
+    let out = tmp(png);
+    let _ = std::fs::remove_file(&out);
+    let mut a = vec!["render", "--view", "right", "--pose", "release", "--frames", "4", "--cols", "4", "--size", "512"];
+    a.extend_from_slice(extra);
+    a.extend_from_slice(&["-o", out.to_str().unwrap()]);
+    let run = sculta(&a, CATAPULT);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    std::fs::read(out).unwrap()
+}
+
+#[test]
+fn frame_to_rest_keeps_the_machine_the_same_size_in_every_cell() {
+    let union: usize = green_runs(&catapult_sheet(&[], "union_sheet.png")).iter().sum();
+    let rest = green_per_cell(&catapult_sheet(&["--frame-to", "rest"], "rest_sheet.png"), 4);
+    // The frame never moves, so with a fixed camera it covers the same pixels in every cell
+    // (to within 3%: cells sit at sub-pixel offsets).
+    assert!(rest.iter().all(|&n| n > 0 && n.abs_diff(rest[0]) * 33 < rest[0]), "rest framing: {rest:?}");
+    // Framed on all cells, the 60 m throw shrinks the machine to a speck.
+    assert!(rest[0] > 20 * (union / 4).max(1), "rest {rest:?} vs union total {union}");
+    let boxed = green_per_cell(&catapult_sheet(&["--frame-to", "-0.6,-1,0,0.6,1,1.9"], "box_sheet.png"), 4);
+    assert!(boxed.iter().all(|&n| n > 0 && n.abs_diff(boxed[0]) * 33 < boxed[0]), "box framing: {boxed:?}");
+    let default = catapult_sheet(&[], "union3_sheet.png");
+    assert_eq!(catapult_sheet(&["--frame-to", "union"], "union2_sheet.png"), default, "union is the default");
+}
+
+#[test]
+fn frame_to_rejects_bad_values() {
+    let out = tmp("bad_frame.png");
+    for bad in ["sideways", "1,2,3", "0,0,0,1,1,nan"] {
+        let run = sculta(&["render", "--pose", "release", "--frames", "2", "--frame-to", bad, "-o", out.to_str().unwrap()], CATAPULT);
+        assert_eq!(run.status.code(), Some(2), "{bad}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+}

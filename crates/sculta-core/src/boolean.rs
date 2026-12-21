@@ -2873,13 +2873,13 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
     // New vertex per extra fan, keyed by the fan's DSU root (lookup only, so order-independent).
     let mut extra: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut split_any = false;
-    for fi in 0..mesh.faces.len() {
+    for (fi, &b) in base[..mesh.faces.len()].iter().enumerate() {
         for k in 0..mesh.faces[fi].verts.len() {
             let v = mesh.faces[fi].verts[k];
             if v >= nv || blocked[v] {
                 continue;
             }
-            let r = crate::invariants::dsu_find(&mut parent, base[fi] + k as u32);
+            let r = crate::invariants::dsu_find(&mut parent, b + k as u32);
             if first_root[v] == NONE {
                 first_root[v] = r;
             } else if first_root[v] != r {
@@ -5974,6 +5974,17 @@ pub fn with_tool_nudge_report<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<
     let events = TOOL_NUDGES.with(|n| n.borrow_mut().take().unwrap_or_default());
     drop(scope);
     result.map(|value| (value, events))
+}
+
+/// How many tool shifts the innermost open report holds, or `None` outside a report. Pair with
+/// [`tool_nudges_since`] to attribute shifts to one step of a longer report.
+pub fn tool_nudge_mark() -> Option<usize> {
+    TOOL_NUDGES.with(|n| n.borrow().as_ref().map(Vec::len))
+}
+
+/// The tool shifts recorded in the innermost open report since `mark`.
+pub fn tool_nudges_since(mark: usize) -> Vec<ToolNudge> {
+    TOOL_NUDGES.with(|n| n.borrow().as_ref().map(|v| v.get(mark..).unwrap_or_default().to_vec()).unwrap_or_default())
 }
 
 // A failed batch must discard the events from earlier successful subgroups.

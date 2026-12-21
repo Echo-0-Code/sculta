@@ -64,7 +64,8 @@ cargo build --release
   - `load("path.glb|obj|stl", yup=)` (import mesh or uploaded asset key in `sculta-server`)
 - Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
   - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)` (batch-accelerated when `at=[...]`)
-  - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides|all`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`, `decimate(ratio=0.5, faces=)`, `remesh(voxel_size=0.0)`
+  - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)` (opens a flat top, or else the smooth up-facing patch at the highest point, such as a lofted hull's deck), `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides|all`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`, `decimate(ratio=0.5, faces=)`, `remesh(voxel_size=0.0)`
+  - Soft characters (`sculta spec --topic character`): `blend([a, b, ...], k=0.05, voxel_size=)` smooth union with filleted joins (also `a | blend(b, k=)`); `offset(d, clip=mesh, round=0, voxel_size=)` body-following shells with rounded hems; `paint("dot|oval|ring|stroke|arc|polygon", at=(x,y,z)|[...], dir=(0,1,0), size=, width=, points=, mat="eye", color=)` flat face decals as named materials; `bind(part, "all", smooth=12)` smoothed automatic skin weights; `bind(shell, from="body")` copies the body's weights onto clothes; `decimate(faces=, borders=true)` keeps material borders clean. Example: `examples/cute_camper.sculta`
   - Placement: `move(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
   - Materials: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)`
 - Use `part | group("roof/panels")` for nested GLB parents. Use `inst(_tile, at=[(0,0,0),(2,0,0)], group="roof/panels")` for copies sharing one mesh. Export with `--scene`.
@@ -74,6 +75,20 @@ cargo build --release
   - `section(part, z)` — exact 2D cross-section loop count, area, perimeter, XY bounds
   - `features(part)` (alias `facts(part)`) — compile & cache compact CAD facts (planar mounting regions, cylindrical bores/bosses with axis/radius/center/height, XYZ symmetry, opposite-wall thickness); also available via MCP `inspect({ part })` and CLI `sculta inspect <file.(glb|obj|stl)>`
   - `del("name")` — remove a named part from `scene.parts`
+
+## Rig conventions
+
+Load the full rig syntax with `sculta spec --topic rig`. These are the sign and orientation rules a rig depends on:
+
+- **Key rotations turn about the world axes at the bone's head**, whatever direction the bone points. `key("open", 1, "Lid", (-90, 0, 0))` tips a lid hinged along X back the same way wherever its tail points.
+- **Positive `rx` turns +Y toward +Z, and so +Z toward −Y** (right-hand rule; likewise `ry` turns +Z toward +X, `rz` turns +X toward +Y). `pose("nod", "Head", (20, 0, 0))` tips a head that faces +Y upward.
+- **A wheel bone along ±X with negative `rx` rolls forward (+Y)**, for left and right wheels alike. `key("drive", 1, "WheelL", (-90, 0, 0), "WheelR", (-90, 0, 0))`
+- **Keys are `(rx, ry, rz)` or `(rx, ry, rz, ox, oy, oz)`: exactly 3 or 6 values**, degrees then an offset in model units. `key("lift", 0.5, "Arm", (0, 0, 0, 0, 0, 0.2))`
+- **Keys interpolate each angle as written, with no wrapping**, so `0 → 720` is two full turns. Both `sculta eval --rigged` and the Blender bridge sample between keys (every frame, and finer for fast spins). For a steady spin, use `spin("run", "Prop", axis=y, rpm=600, duration=2.4)` (or `turns=2` instead of `rpm`), which writes the two keys. Through the Blender bridge, a spin must stay under 180° per frame (900 rpm at 30 fps).
+- **`cone(r0, r1, h)` is centred on the origin with `r0` at −Z.** `cone(1, 0, 2)` has its point at `z = 1`.
+- **`torus(R, r)` lies in the XY plane.** Use `torus(1, 0.1) | rot(90, 0, 0)` for a wheel rim that rolls along Y.
+- **`rot` and `scale` act about the origin.** Build at the origin, then rotate, then move: `cyl(0.3, 0.1) | rot(0, 90, 0) | move(1, 0, 0.3)`.
+- **`render --view right` puts +Y on the right** of the image (camera on +X looking toward −X, Z up). `sculta render --scene --view right --pose drive --frames 4 -o drive.png cart.sculta`
 
 ## Supported Runtimes & Deployment Targets
 

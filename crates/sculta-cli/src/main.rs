@@ -46,7 +46,7 @@ SHOT FILE KEYS (docs/shot.md):
   shading              "adaptive" (default): reuse a spot's colour across sub-frames once they agree;
                        "full": shade every sub-frame (exact, slower; use it for references)"#;
 
-const POSE_OPTIONS: &str = "[--rig rig.json] [--pose NAME|FILE[,..]] [--time T[,..] | --frames N] [--cols N]";
+const POSE_OPTIONS: &str = "[--rig rig.json] [--pose NAME|FILE[,..]] [--time T[,..] | --frames N] [--cols N] [--frame-to rest|union|BOX]";
 const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso|uv]";
 
 fn command_usage(cmd: &str) -> Option<String> {
@@ -98,6 +98,9 @@ fn print_help() {
            --time T[,T..]        Seconds to sample a clip at (default 0)\n\
            --frames N            Sample the clip at N evenly spaced times, first to last key\n\
            --cols N              Contact sheet columns (default: up to 4); a sheet uses one --view (default front)\n\
+           --frame-to rest|union|x0,y0,z0,x1,y1,z1\n\
+                                 Frame every cell on the rest pose, on all cells together (default), or on a\n\
+                                 box, so the camera stays put; parts leaving a fixed frame are cut\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n\
@@ -207,7 +210,7 @@ fn main() {
                     }
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
-                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene|rig)");
+                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene|rig|character)");
                             process::exit(2);
                         }
                         topic = Some(args[i + 1].clone());
@@ -486,7 +489,7 @@ fn main() {
                 })));
                 i += 2;
             }
-            "--rig" | "--pose" | "--time" | "--frames" | "--cols" if is_lint_cmd || is_draw_cmd => {
+            "--rig" | "--pose" | "--time" | "--frames" | "--cols" | "--frame-to" if is_lint_cmd || is_draw_cmd => {
                 eprintln!("ERR: {} applies to `sculta render` and `sculta eval`", args[i]);
                 process::exit(2);
             }
@@ -518,6 +521,21 @@ fn main() {
                             eprintln!("ERR: invalid --time '{t}': expected a number of seconds");
                             process::exit(2);
                         }
+                    }
+                }
+                i += 2;
+            }
+            "--frame-to" => {
+                let parsed = option_value(&args, i).map(sculta_core::rig::FrameTo::parse);
+                match parsed {
+                    Some(Ok(f)) => pose_opts.frame_to = Some(f),
+                    Some(Err(e)) => {
+                        eprintln!("ERR: {e}");
+                        process::exit(2);
+                    }
+                    None => {
+                        eprintln!("ERR: --frame-to requires rest, union, or a box x0,y0,z0,x1,y1,z1");
+                        process::exit(2);
                     }
                 }
                 i += 2;
@@ -699,11 +717,12 @@ fn main() {
         || !pose_opts.times.is_empty()
         || pose_opts.frames.is_some()
         || pose_opts.cols.is_some()
+        || pose_opts.frame_to.is_some()
         || (pose_opts.rig.is_some() && !rigged);
     if draws_pose {
         let has_png = out_paths.iter().chain(render_path.iter()).any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")));
         if !has_png {
-            eprintln!("ERR: --pose/--rig/--time/--frames/--cols draw a PNG: add --render preview.png (or --out preview.png)");
+            eprintln!("ERR: --pose/--rig/--time/--frames/--cols/--frame-to draw a PNG: add --render preview.png (or --out preview.png)");
             process::exit(2);
         }
         if pose_opts.poses.is_empty() && (pose_opts.frames.is_some() || !pose_opts.times.is_empty()) {

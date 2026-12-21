@@ -20,6 +20,10 @@ use std::sync::Arc;
 const FPS: f64 = 30.0;
 /// Longest clip that is written, so a stray key time cannot allocate without bound.
 const MAX_CLIP_SECONDS: f64 = 600.0;
+/// Largest turn between two samples of a rotation channel.
+const MAX_STEP_DEGREES: f64 = 90.0;
+/// Most samples in one clip.
+const MAX_SAMPLES: usize = 200_000;
 
 /// A rigged export and what the caller should know about it.
 pub struct RiggedGlb {
@@ -146,7 +150,7 @@ fn rigged(scene: &Scene, rig: &Rig) -> Result<RiggedGlb, String> {
     let (mut json, mut bin) = split_glb(&glb)?;
     let k = unit.meters_per_unit();
     let mut unbound = Vec::new();
-    add_skin(rig, &names, k, &mut json, &mut bin, &mut unbound)?;
+    add_skin(rig, &names, &meshes, k, &mut json, &mut bin, &mut unbound)?;
     let clips = add_clips(rig, k, &mut json, &mut bin)?;
     Ok(RiggedGlb {
         bytes: join_glb(&glb, json, bin)?,
@@ -293,6 +297,7 @@ fn positions(json: &Value, bin: &[u8], index: usize) -> Result<Vec<[f32; 3]>, St
 fn add_skin(
     rig: &Rig,
     parts: &[String],
+    meshes: &[Arc<PolyMesh>],
     k: f64,
     json: &mut Value,
     bin: &mut Vec<u8>,
@@ -331,7 +336,7 @@ fn add_skin(
         json!({"name": "Skeleton", "skeleton": skeleton, "joints": joints, "inverseBindMatrices": inverse}),
     );
 
-    for name in parts {
+    for (name, part_mesh) in parts.iter().zip(meshes) {
         if !rig.bind.contains_key(name) {
             unbound.push(name.clone());
             continue;
@@ -344,6 +349,8 @@ fn add_skin(
         json["nodes"][node]["skin"] = json!(skin);
         let mesh = json["nodes"][node]["mesh"].as_u64().ok_or("mesh node without a mesh")? as usize;
         let prims = json["meshes"][mesh]["primitives"].as_array().map_or(0, Vec::len);
+        let source = |from: &str| parts.iter().position(|p| p == from).map(|i| (*meshes[i]).clone());
+        let lookup = WeightLookup::new(rig.part_skin_weights(name, part_mesh, &source)?, part_mesh);
         for p in 0..prims {
             let attr = &json["meshes"][mesh]["primitives"][p]["attributes"];
             let position = attr["POSITION"].as_u64().ok_or("primitive without POSITION")? as usize;
@@ -355,7 +362,7 @@ fn add_skin(
                 let model = Vec3::new(x / k, -z / k, y / k);
                 let mut j = [0u16; 4];
                 let mut w = [0.0f64; 4];
-                for (slot, (bone, weight)) in rig.skin_weights(name, model).into_iter().enumerate() {
+                for (slot, (bone, weight)) in lookup.get(rig, name, model).into_iter().enumerate() {
                     // glTF wants joint 0 wherever the weight is zero.
                     if weight as f32 > 0.0 {
                         j[slot] = bone as u16;
@@ -375,6 +382,50 @@ fn add_skin(
     Ok(())
 }
 
+/// Per-vertex weights of a part's mesh, found again from the written (f32) positions. Smoothed
+/// weights depend on the mesh, not just the point, so they are computed once per part.
+struct WeightLookup {
+    cells: std::collections::HashMap<[i64; 3], Vec<(Vec3, usize)>>,
+    weights: Vec<Vec<(usize, f64)>>,
+}
+
+impl WeightLookup {
+    const CELL: f64 = 1e-4;
+
+    fn new(weights: Vec<Vec<(usize, f64)>>, mesh: &PolyMesh) -> Self {
+        let mut cells: std::collections::HashMap<[i64; 3], Vec<(Vec3, usize)>> = std::collections::HashMap::new();
+        for (i, &v) in mesh.verts.iter().enumerate() {
+            cells.entry(Self::key(v)).or_default().push((v, i));
+        }
+        Self { cells, weights }
+    }
+
+    fn key(v: Vec3) -> [i64; 3] {
+        [v.x, v.y, v.z].map(|c| (c / Self::CELL).floor() as i64)
+    }
+
+    fn get(&self, rig: &Rig, part: &str, p: Vec3) -> Vec<(usize, f64)> {
+        let k = Self::key(p);
+        let mut best: Option<(f64, usize)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &(v, i) in self.cells.get(&[k[0] + dx, k[1] + dy, k[2] + dz]).into_iter().flatten() {
+                        let d = (v - p).len_sq();
+                        if best.is_none_or(|b| d < b.0) {
+                            best = Some((d, i));
+                        }
+                    }
+                }
+            }
+        }
+        match best {
+            Some((_, i)) => self.weights[i].clone(),
+            None => rig.skin_weights(part, p),
+        }
+    }
+}
+
 /// Every key time plus a steady grid, so angle-by-angle interpolation survives the trip to
 /// quaternion keys.
 fn sample_times(clip: &Clip) -> Result<Vec<f64>, String> {
@@ -384,6 +435,25 @@ fn sample_times(clip: &Clip) -> Result<Vec<f64>, String> {
     }
     let mut times: Vec<f64> = (0..=(length * FPS).floor() as usize).map(|i| i as f64 / FPS).collect();
     times.extend(clip.tracks.values().flatten().filter_map(|k| k.first().copied()));
+    // A fast spin (`spin`, or keys far apart in angle) gets extra samples so no step turns more
+    // than MAX_STEP_DEGREES: quaternion keys take the short way, and a step near 180 degrees
+    // would play backwards.
+    for keys in clip.tracks.values() {
+        let mut keys: Vec<&Vec<f64>> = keys.iter().filter(|k| k.len() >= 4).collect();
+        keys.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        for pair in keys.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let turn = (1..4).map(|i| (b[i] - a[i]).abs()).fold(0.0, f64::max);
+            let steps = (turn / MAX_STEP_DEGREES).ceil();
+            if steps > 1.0 && b[0] > a[0] {
+                if !steps.is_finite() || times.len() as f64 + steps > MAX_SAMPLES as f64 {
+                    return Err(format!("rig: a clip turns too fast to export (over {MAX_SAMPLES} samples)"));
+                }
+                let n = steps as usize;
+                times.extend((1..n).map(|i| a[0] + (b[0] - a[0]) * i as f64 / n as f64));
+            }
+        }
+    }
     times.push(length);
     times.retain(|t| (0.0..=length).contains(t));
     times.sort_by(f64::total_cmp);
@@ -483,5 +553,20 @@ mod tests {
         let times = sample_times(&clip).unwrap();
         assert_eq!(times.len(), 3);
         assert!((times[2] - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fast_spins_are_sampled_finer_than_a_quarter_turn() {
+        // 3000 rpm for 0.1 s: 1800 degrees, 600 a frame at 30 fps.
+        let clip: Clip = serde_json::from_str(r#"{"tracks":{"b":[[0,0,0,0],[0.1,0,0,1800]]}}"#).unwrap();
+        let times = sample_times(&clip).unwrap();
+        let mut previous = 0.0;
+        for &t in &times[1..] {
+            let step = 1800.0 * (t - previous) / 0.1;
+            assert!(step <= MAX_STEP_DEGREES + 1e-6, "{step} degrees between {previous} and {t}");
+            previous = t;
+        }
+        let silly: Clip = serde_json::from_str(r#"{"tracks":{"b":[[0,0,0,0],[1,0,0,1e12]]}}"#).unwrap();
+        assert!(sample_times(&silly).is_err());
     }
 }

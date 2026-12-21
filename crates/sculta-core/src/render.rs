@@ -1584,6 +1584,59 @@ fn quad_view_specs(extents: Vec3, size: usize) -> [ViewSpec<'static>; 4] {
 }
 
 /// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) directly to PNG bytes.
+/// `mesh` cut to the slab `lo <= p . axis <= hi` of each `(axis, lo, hi)`: faces inside are kept
+/// as they are, faces outside dropped, and faces across an edge clipped there (losing their UVs
+/// and vertex colours). The result is open where it was cut; it is only for drawing.
+fn clip_to_window(mesh: &PolyMesh, window: &[(Vec3, f64, f64)]) -> PolyMesh {
+    let inside = |p: Vec3| window.iter().all(|&(axis, lo, hi)| (lo..=hi).contains(&p.dot(axis)));
+    let mut out = mesh.clone();
+    out.faces.clear();
+    for face in &mesh.faces {
+        let pts: Vec<Vec3> = face.verts.iter().map(|&vi| mesh.verts[vi]).collect();
+        if pts.iter().all(|&p| inside(p)) {
+            out.faces.push(face.clone());
+            continue;
+        }
+        let mut poly = pts;
+        for &(axis, lo, hi) in window {
+            for (sign, limit) in [(1.0, lo), (-1.0, hi)] {
+                // Keep sign * (p . axis - limit) >= 0 (Sutherland-Hodgman).
+                let dist = |p: Vec3| sign * (p.dot(axis) - limit);
+                let mut next = Vec::with_capacity(poly.len() + 2);
+                for k in 0..poly.len() {
+                    let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+                    let (da, db) = (dist(a), dist(b));
+                    if da >= 0.0 {
+                        next.push(a);
+                    }
+                    if (da >= 0.0) != (db >= 0.0) {
+                        next.push(a + (b - a) * (da / (da - db)));
+                    }
+                }
+                poly = next;
+                if poly.len() < 3 {
+                    break;
+                }
+            }
+            if poly.len() < 3 {
+                break;
+            }
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        let first = out.verts.len();
+        out.verts.extend_from_slice(&poly);
+        let mut cut = face.clone();
+        cut.verts = (first..first + poly.len()).collect();
+        cut.uvs.clear();
+        cut.colors.clear();
+        out.faces.push(cut);
+    }
+    out.compact_unused_verts();
+    out
+}
+
 pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result<Vec<u8>, String> {
     render_view_png_with_options(mesh, size, view, PreviewOptions::default())
 }
@@ -2570,6 +2623,19 @@ pub fn render_sheet_png_bytes(
     view: &str,
     cell_px: usize,
 ) -> Result<Vec<u8>, String> {
+    render_sheet_png_bytes_framed(frames, cols, view, cell_px, None)
+}
+
+/// [`render_sheet_png_bytes`] framed on a fixed model-space box `(min, max)` instead of the union
+/// of every frame, so the camera neither moves nor zooms out when something flies far away. Faces
+/// that cross a cell's window are cut at its edge rather than drawn into its neighbour.
+pub fn render_sheet_png_bytes_framed(
+    frames: &[PolyMesh],
+    cols: usize,
+    view: &str,
+    cell_px: usize,
+    frame: Option<(Vec3, Vec3)>,
+) -> Result<Vec<u8>, String> {
     if frames.is_empty() {
         return Err("contact sheet has no frames".into());
     }
@@ -2578,28 +2644,58 @@ pub fn render_sheet_png_bytes(
     let rows = frames.len().div_ceil(cols);
     let (mut u0, mut u1, mut v0, mut v1) =
         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-    for m in frames {
-        if m.verts.is_empty() {
-            return Err("cannot render empty mesh".into());
+    let mut depth = 0.0;
+    if let Some((lo, hi)) = frame {
+        if !(lo.is_finite() && hi.is_finite()) || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return Err("sheet frame box needs finite min <= max on every axis".into());
         }
-        let (a, b, c, d, _, _) = project_view_bounds(&m.verts, &cam);
-        (u0, u1, v0, v1) = (u0.min(a), u1.max(b), v0.min(c), v1.max(d));
+        let corners: Vec<Vec3> = (0..8)
+            .map(|k| Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z }))
+            .collect();
+        let (a, b, c, d, e, f) = project_view_bounds(&corners, &cam);
+        (u0, u1, v0, v1, depth) = (a, b, c, d, 0.5 * (e + f));
+    } else {
+        for m in frames {
+            if m.verts.is_empty() {
+                return Err("cannot render empty mesh".into());
+            }
+            let (a, b, c, d, _, _) = project_view_bounds(&m.verts, &cam);
+            (u0, u1, v0, v1) = (u0.min(a), u1.max(b), v0.min(c), v1.max(d));
+        }
     }
     let pitch_u = (u1 - u0).max(1e-9) * 1.12;
     let pitch_v = (v1 - v0).max(1e-9) * 1.12;
+    // Half the gap between cells: a framed cell keeps what fits in its window plus this margin.
+    let (pad_u, pad_v) = (0.05 * (u1 - u0).max(1e-9), 0.05 * (v1 - v0).max(1e-9));
     let mut all: Option<PolyMesh> = None;
     for (i, m) in frames.iter().enumerate() {
         let (col, row) = ((i % cols) as f64, (i / cols) as f64);
-        let moved = crate::rig::translated(m, cam.right * (col * pitch_u) - cam.up * (row * pitch_v));
+        let shift = cam.right * (col * pitch_u) - cam.up * (row * pitch_v);
+        let moved = if frame.is_some() {
+            let window = [(cam.right, u0 - pad_u, u1 + pad_u), (cam.up, v0 - pad_v, v1 + pad_v)];
+            let mut kept = clip_to_window(m, &window);
+            // Two unused corners pin the cell's window, so an emptied or partly empty cell keeps its
+            // place and the sheet keeps the box's framing.
+            for (u, v) in [(u0, v0), (u1, v1)] {
+                kept.verts.push(cam.right * u + cam.up * v + cam.fwd * depth);
+            }
+            crate::rig::translated(&kept, shift)
+        } else {
+            crate::rig::translated(m, shift)
+        };
         match &mut all {
             None => all = Some(moved),
             Some(acc) => acc.append_mesh(&moved),
         }
+    }
+    let all = all.expect("non-empty");
+    if all.faces.is_empty() {
+        return Err("nothing in the sheet frame box: every face lies outside it".into());
     }
     let cell_px = cell_px.clamp(64, 2048 / cols);
     let width = cell_px * cols;
     let height = ((cell_px as f64 * rows as f64 * pitch_v / pitch_u).round() as usize).clamp(64, 2048);
     let vp = (0, 0, width as i32, height as i32);
     let options = PreviewOptions { hide_labels: true, ..PreviewOptions::default() };
-    render_framebuffer(&all.expect("non-empty"), width, height, &[("", cam, vp)], options, None)
+    render_framebuffer(&all, width, height, &[("", cam, vp)], options, None)
 }
