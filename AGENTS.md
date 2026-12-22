@@ -44,7 +44,7 @@ If your agent already has a shell tool, you don't even need MCP—pipe scripts d
 ```bash
 # 1. Read the compact zero-shot language spec (~485 o200k tokens) and optional topics
 sculta spec
-sculta spec --topic deform   # also: curves, uv, remesh, scene
+sculta spec --topic deform   # also: curves, uv, remesh, scene, rig, character
 
 # 2. Build, verify watertightness + zero-overhead critique, export CAD/mesh, and render a 4-view preview in ~15 ms
 #    (Add --scene for multi-part scripts so ALL named parts export/render together!)
@@ -63,10 +63,10 @@ sculta lint --json script.sculta
 Example compact diagnostic returned to the agent (~85 tokens):
 ```text
 OK [6.92ms] parts=1
-- flange: V=265 F=546 WT=ok NM=0 B=0 g=5 vol=2.576 bbox=[-2.00,-1.00,-0.20]..[2.00,1.00,0.20] size=[4.00,2.00,0.40]
-  tags: back(2) bottom(196) front(2) left(2) right(2) side(146) top(196)
+- flange: V=328 F=672 WT=ok NM=0 B=0 g=5 vol=2.576 bbox=[-2.00,-1.00,-0.20]..[2.00,1.00,0.20] size=[4.00,2.00,0.40]
+  tags: back(2) bottom(172) front(2) left(2) right(2) side(320) top(172)
 diff: +flange (vol=2.576)
-query: section(part, z=0.000): loops=6 area=6.4393 perim=21.4096 xy=[-2.000,-1.000]..[2.000,1.000] size=[4.000,2.000]
+query: section(flange, z=0.000): loops=6 area=6.4393 perim=21.4096 xy=[-2.000,-1.000]..[2.000,1.000] size=[4.000,2.000]
 ```
 
 ### Export two named parts in one GLB

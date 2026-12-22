@@ -8,6 +8,33 @@
 
 Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview workflow for AI agents with a single pure-Rust binary—trading the 953 MB desktop stack and brittle `bpy` scripting for a compact declarative pipe language (`Sculta-Pipe`), semantic edge/face selectors, strict-by-default manifold CSG booleans, transactional snapshots, and a built-in zero-GPU studio renderer.
 
+## LRD fork
+
+This is Lost Rabbit Digital's fork of Sculta, developed for our game-development pipeline. It is licensed GPL-3.0-or-later, the same as upstream (see [License](#license)). Upstream is `wrong-nebula/sculta`. This fork is `Lost-Rabbit-Digital/sculta`, at version `0.4.6` (`sculta --version`).
+
+Capabilities in this repo beyond the upstream core:
+
+- **Rigs, poses and clips:** `sculta eval --rigged` writes a skinned `.glb` with skeleton and animation clips. `sculta render --rig`, `--pose` and `--frames` sample poses into single images or contact sheets. `sculta spec --topic rig` is the rig reference.
+- **Shot renderer:** `sculta shot SHOT.json` renders animated shots (camera tracks and part keys) from Sculta scenes, many frames per process.
+- **Game-asset compiler:** `sculta-gamedev` compiles scripts and meshes into engine-ready `.glb` files with LODs, convex colliders, `.tscn` and manifest output, and a QA gate. Targets are Godot 4, Unity, Unreal Engine 5, Three.js and Bevy. It also has a `bake-light` command.
+- **Language features for games:** `fracture()` makes watertight Voronoi chunks for destruction, `retopo` retopologizes a mesh, and `character`/`soft` build soft-character modelling.
+- **Print and CAD addons:** `sculta-print` (3D printing DFM and `.3mf`) and `sculta-cad` (STEP/NURBS import and CNC DFM).
+
+Workspace crates (`Cargo.toml`, `members`):
+
+| Crate | Role |
+|---|---|
+| `sculta-core` | Mesh kernel, booleans, UVs, rigs, preview renderer, import/export |
+| `sculta-lang` | `Sculta-Pipe` / `Sculta-DSL` parser, evaluator and GBNF grammar |
+| `sculta-cli` | The `sculta` binary |
+| `sculta-mcp` | The `sculta-mcp` stdio MCP server |
+| `sculta-wasm` | WebAssembly core (`wasm/sculta.wasm`) |
+| `sculta-cine` | Shot renderer behind `sculta shot` |
+| `sculta-server` | Opt-in headless HTTP worker (`cargo build --release -p sculta-server`) |
+| `sculta-gamedev` | Opt-in game-asset compiler and MCP server |
+| `sculta-print` | Opt-in 3D printing DFM addon |
+| `sculta-cad` | Opt-in CAD, NURBS and CNC addon |
+
 | Metric | Stock Headless Blender 5.3 (`bpy`) | **Sculta** | Improvement |
 |---|---:|---:|---:|
 | **Cold-Start Eval + GLB Export** | 1,306.8 ms | **15.3 ms** 8-model suite (`3.9 ms` batch flange) | **~77×–89× faster** |
@@ -47,7 +74,7 @@ EOF
 ### Option 2 — Build Native Rust Binary (~1.7–1.8 MB)
 
 ```bash
-git clone https://github.com/wrong-nebula/sculta.git
+git clone https://github.com/Lost-Rabbit-Digital/sculta.git
 cd sculta
 cargo build --release
 ./target/release/sculta eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
@@ -229,7 +256,7 @@ Start from the [**Documentation Hub (`docs/README.md`)**](docs/README.md) or jum
 | CLI flags, exit codes, and native vs WASM parity | [Reference: CLI (`sculta` and `sculta`)](docs/reference/cli.md) |
 | `Sculta-Pipe`, `Sculta-DSL`, units, and format matrix | [Reference: Language, units, and formats](docs/reference/language-and-formats.md) |
 | MCP schemas, JS/TS/Edge API, and HTTP endpoints & limits | [Reference: MCP, JS/TS/Edge, and HTTP APIs](docs/reference/apis.md) |
-| Design rationale, 6-crate workspace, and transactional kernel | [Why Sculta exists](docs/explanation/why-sculta.md) · [Architecture](docs/explanation/architecture.md) |
+| Design rationale, 10-crate workspace, and transactional kernel | [Why Sculta exists](docs/explanation/why-sculta.md) · [Architecture](docs/explanation/architecture.md) |
 
 ---
 

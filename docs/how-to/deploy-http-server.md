@@ -31,6 +31,8 @@ Expected response:
 {"status":"ok","version":"0.4.6","workers":4}
 ```
 
+`GET /spec` returns the Sculta-Pipe language reference as text. An unknown route returns a JSON error that lists the valid endpoints.
+
 ## Option B: Deploy the `FROM scratch` Docker image (AWS, Cloudflare, Cloud Run, Fly.io)
 
 The repository [`Dockerfile`](../../Dockerfile) builds static `musl` binaries (`sculta-server` and `sculta` using `--profile static-release`) and copies them into `FROM scratch` (`< 5 MB` final image) with `SCULTA_BIND=0.0.0.0:8080` and port `8080` exposed:

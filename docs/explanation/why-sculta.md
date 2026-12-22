@@ -25,7 +25,7 @@ Sculta represents solids as double-precision (`f64`) polyhedral meshes and runs 
 
 ### Copy-on-write transactions for safe exploration
 
-Exploratory modeling naturally involves failed booleans or overly aggressive bevels. Because `Scene` stores each named part behind an `Arc<PolyMesh>`, taking a snapshot before an evaluation or on an explicit checkpoint clones only smart pointers in `O(1)` time. If a script errors or fails strict verification, `Scene` restores both the previous mesh pointers and the previous length unit automatically, leaving prior valid work untouched.
+Exploratory modeling naturally involves failed booleans or overly aggressive bevels. Because `Scene` stores each named part behind a shared pointer (`Arc`), taking a snapshot before an evaluation or on an explicit checkpoint clones only smart pointers in `O(1)` time. If a script errors or fails strict verification, `Scene` restores both the previous mesh pointers and the previous length unit automatically, leaving prior valid work untouched.
 
 ### Compact textual observations over blind execution
 
@@ -33,14 +33,24 @@ Instead of returning silent success or forcing an agent to render and decode ima
 
 ## Why Sculta enforces strict contributor budgets
 
-Sculta's [`CONTRIBUTING.md`](../../CONTRIBUTING.md) treats four constraints as non-negotiable architectural invariants rather than cosmetic targets:
+Sculta's [`CONTRIBUTING.md`](../../CONTRIBUTING.md) treats these constraints as architectural invariants rather than cosmetic targets:
 
-- **Small binary footprint (`~1.3–1.8 MB` native, `~0.8 MB` WASM)**: Zero heavy C++ geometry kernels, no GPU driver stack, and no runtime dependencies in the npm package keep cold starts in milliseconds across laptops, edge workers, AWS Lambda, CI containers, and air-gapped VMs.
-- **Sub-800-token MCP surface (`723` `o200k` tokens)**: Every tool schema attached to an MCP session consumes context on every turn of a conversation. Keeping the core MCP interface to four tools (`eval`, `inspect`, `tx`, `export`) and deferring niche operators behind on-demand `inspect(topic)` queries preserves context headroom for actual user tasks.
+- **Small core binary**: `CONTRIBUTING.md` (line 41) sets the budget at about `1.7–1.8 MB` native and `0.8 MB` WASM. A release build of `sculta.exe` from current `main` on Windows measured `7,538,176` bytes on 2026-12-21 (`ls -l`), which is above the native budget. The WASM size was not measured for this document.
+- **Compact MCP surface**: Every tool schema attached to an MCP session consumes context on every turn of a conversation. The core MCP interface has four tools (`eval`, `inspect`, `tx`, `export`), and `CONTRIBUTING.md` sets its token budget below `800` `o200k` tokens. Niche operators sit behind on-demand `inspect(topic)` queries, which keeps context headroom for actual user tasks.
 - **Strict manifoldness by default**: Opting out of watertightness requires an explicit choice rather than happening silently.
-- **Opt-in crates for specialized surfaces**: Capabilities such as the HTTP microservice (`sculta-server`), WebAssembly bindings (`sculta-wasm`), and planned domain addons stay outside Cargo's `default-members` so users who only need the core CLI or MCP server never pay their compile-time or dependency cost.
+- **Opt-in crates for specialized surfaces**: The HTTP microservice (`sculta-server`), WebAssembly bindings (`sculta-wasm`), and the domain addons (`sculta-cine`, `sculta-gamedev`, `sculta-print`, `sculta-cad`) stay outside Cargo's `default-members`, so users who only need the core CLI or MCP server do not pay their compile-time or dependency cost. One exception: `sculta-cli` depends on `sculta-cine`, so the default `sculta` binary includes `sculta shot` (`crates/sculta-cli/Cargo.toml`).
+
+## What the LRD fork adds
+
+This repository is Lost Rabbit Digital's fork of `wrong-nebula/sculta`. The upstream credit and the GPL licence text are unchanged. The fork stays under `GPL-3.0-or-later`, which is set once for the whole workspace in the root `Cargo.toml` (`[workspace.package]`) and matches `upstream/main`. Remotes, commit counts, licence notes, syncing and test results are in [`docs/lrd-fork.md`](../lrd-fork.md).
+
+Main additions that `upstream/main` does not have:
+
+- **Animated shot renderer** (`crates/sculta-cine`, `sculta shot`): camera tracks, keyed part transforms, lights and post effects. See [`docs/shot.md`](../shot.md).
+- **Game-asset compiler** (`crates/sculta-gamedev`): LOD, collider, socket, Godot sidecar and baked-lighting commands (`src/main.rs` dispatch).
+- **Rigging in the core** (`crates/sculta-core/src/rig.rs`, `rig_export.rs`): bones, poses, clips and skinned GLB export (`sculta eval --rigged`).
 
 ## Further reading
 
-- [Architecture](architecture.md) for how the six Rust crates, transactional kernel, and four runtime surfaces fit together.
+- [Architecture](architecture.md) for how the ten workspace crates, transactional kernel, and runtime surfaces fit together.
 - [Extended Benchmark Report](../EXTENDED_BENCHMARK_REPORT.md) and [Independent Automated Verification Report](../VERIFICATION_REPORT.md) for empirical measurements comparing Sculta against headless `bpy`.

@@ -53,7 +53,7 @@ No global install is required. Verify that `npx` can resolve and run `sculta`:
 npx -y sculta-3d --version
 ```
 
-**Check:** Prints `sculta <version>` (for example `sculta 0.4.4`).
+**Check:** Prints `sculta <version>` (for example `sculta 0.4.6`).
 
 If the person wants a persistent local CLI without `npx` startup overhead, ask before running `npm install -g sculta-3d`.
 

@@ -1,9 +1,9 @@
-# CLI reference (sculta and sculta)
+# CLI reference (native `sculta` and npm `sculta`)
 
 Sculta ships two command-line executables backed by the same `sculta-lang` and `sculta-core` crates (`v0.4.6`):
 
 - `sculta`: native Rust binary compiled from `crates/sculta-cli/src/main.rs`.
-- `sculta` (alias `sculta` inside the npm package): Node.js (`>=18.0.0`) WebAssembly wrapper at `bin/sculta.mjs`.
+- npm `sculta` (also installed under the package name `sculta-3d`): Node.js (`>=18.0.0`) WebAssembly wrapper at `bin/sculta.mjs` (`package.json` `bin`).
 
 ## Subcommands
 
@@ -13,7 +13,8 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `lint` | Yes | Yes | Evaluate a script and run deterministic Layer A craftsmanship lint + pairwise assembly contact graph. |
 | `render` | Yes | Yes | Evaluate a script and render a software PNG preview (`--out preview.png` required; pass `--scene` for all parts). |
 | `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
-| `inspect` | Yes | No | Inspect invariants and features of a mesh file. |
+| `inspect` | Yes | No | Inspect invariants and features of a mesh file (`.glb`, `.obj`, `.stl`). See [inspect](#inspect). |
+| `shot` | Yes | No | Render every frame of an animated shot file (`SHOT.json`) in one process. See [shot](#shot). |
 | `spec` | Yes | Yes | Print the compiled `Sculta-Pipe` or `Sculta-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
 | `mcp` | Separate binary (`sculta-mcp`) | Yes (`sculta mcp` / `sculta-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
 | `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`sculta 0.4.6`). |
@@ -36,12 +37,23 @@ Run `sculta spec` for the language reference.
 | `--pivot <origin\|center\|base>` | `origin` | Yes | Yes | Default glTF node origin for every part (`.glb`/`.blend`): geometry is written relative to the pivot and the node is translated to it, so world placement is unchanged. `base` is the bottom centre engines expect. A script `pivot(...)` statement or `part \| pivot(...)` overrides it. Part pivots disable mesh deduplication. [Group origins](language-and-formats.md#group-origins-in-scene-glbs) are independent. |
 | `--smooth <deg>` | `35` | Yes | Yes | Auto-smooth angle for parts that never call `smooth()` / `flat()` (`0` = flat). A script `smooth(...)` / `flat()` statement overrides it. |
 | `--scene` | Disabled | Yes | Yes | Export/render/draw ALL named parts together (`.glb`/`.blend` nodes, multi-object `.obj`/`.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg`). Without `--scene`, only the last-modified part exports (a stderr `NOTE:` warns when `parts > 1`). |
-| `--out`, `-o <path>` | None | Yes | Yes | Export mesh (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.blend` via Blender bridge). |
+| `--out`, `-o <path>` | None | Yes | Yes | Export mesh (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.blend` via Blender bridge). Repeat the flag or separate paths with commas (`-o a.obj,a.stl`). A `.png` path writes a `--size` preview; any other extension (for example `.svg` or `.fbx`) exits `1`. |
 | `--render <path.png>` | None | Yes | Yes | Render PNG preview alongside `eval`. |
-| `--view <view>` | `quad` | Yes | Yes | Camera view for `--render` / `render`: `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
+| `--view <view>` | `quad` | Yes | Yes | Camera view for `--render` / `render`: `quad`, `front`, `back`, `right`, `left`, `top`, `iso`, and `uv` (UV layout; verified on native only). Any other name is an error (exit `1`). |
 | `--size <px>` | `512` | Yes | Yes | Output PNG dimension in pixels (`quad` renders 4-view preview at `size`). |
 | `--draw <path.svg>` | None | Yes | Yes | Emit 3-view orthographic SVG engineering drawing. |
-| `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. |
+| `--profile <general\|mechanical\|print>` | `general` | Yes | No | Lint thresholds for `--critique` and `lint` (see [Lint codes](#lint-codes)). Implies `--critique`. |
+| `--raw-box` | Disabled | Yes | Yes | Report an un-beveled 6-face box as `RAW_BOX` (info). |
+| `--contact-tolerance <LEN>` | per profile | Yes | No | Absolute `NEAR_GAP` window in model units. Must be a positive finite number, else exit `2`. |
+| `--report-disjoint` | Disabled | Yes | No | Also list `DISJOINT` pairs in the contact graph. |
+| `--no-fs` | Allowed | Yes | No | Refuse host-disk `load()` / `import()`. |
+| `--allow-import-dir <DIR>`, `--fs-root <DIR>` | None | Yes | No | Folder that `load()` / `import()` may read from (`--fs-root .` loads a file from the current folder). |
+| `--max-statements <N>` | `4096` | Yes | No | Script statement limit; `0` = no limit. Exceeding it exits `1`. |
+| `--max-macro-calls <N>` | `2048` | Yes | No | Total macro-call limit; `0` = no limit. |
+| `--rig <rig.json>` | Script's own rig | Yes | No | Rig JSON that replaces the rig defined in the script. Pose options draw a PNG; see [Pose, rig and clip rendering](#pose-rig-and-clip-rendering). |
+| `--pose <NAME\|FILE[,..]>`, `--time <T[,..]>`, `--frames <N>`, `--cols <N>`, `--frame-to <rest\|union\|BOX>` | see section | Yes | No | Posed PNG renders (need `--render` / `--out` with a `.png` path). Only `eval` and `render`; rejected by `lint` and `draw`. |
+| `--rigged` | Disabled | Yes | No | `eval` only. Write a skinned `.glb` (implies `--scene`). See [Pose, rig and clip rendering](#pose-rig-and-clip-rendering). |
+| `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. Use `--` before a file name that starts with `-`. |
 
 ## `render`, `draw`, and `spec` options
 
@@ -49,8 +61,8 @@ Run `sculta spec` for the language reference.
 
 The default `quad` shows front, right, top and isometric views. When a projected bounding box is more than 8 times as wide as it is tall or vice versa, that panel switches to an alternate isometric view (`ISO-B`, `ISO-L`, then `ISO-F` in panel order). To inspect a thin edge directly, request a single view such as `--view front`.
 
-- Native: `sculta render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
-- Native explicit camera: `sculta render --camera frame.json --out preview.png scene.sculta`.
+- Native: `sculta render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso|uv] [--size 512] --out preview.png [file|-]`
+- Native explicit camera: `sculta render --camera frame.json --out preview.png scene.sculta`. `--camera` is accepted by `render` only (on `eval` it is an unknown flag, exit `2`) and cannot be combined with `--size` or `--view` (exit `2`). A camera that fails to parse, has an unknown field, has a width or height outside `1..2048`, or has zero or two projection parameters exits `1`.
   One file describes one frame, e.g.
   `{"eye":[3,-4,2],"target":[0,0,0],"up":[0,0,1],"width":800,"height":600,"ortho_height":4}`.
   Vectors use Sculta scene units and axes (Z up). Supply exactly one vertical projection
@@ -66,21 +78,97 @@ The default `quad` shows front, right, top and isometric views. When a projected
 
 ### `spec`
 
-- Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene>] [--gbnf]` (also accepts topic as a positional argument, e.g. `sculta spec deform`).
+- Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene|rig|character>] [--gbnf]` (also accepts topic as a positional argument, e.g. `sculta spec deform`). Aliases: `pose` = `rig`, `characters` and `soft` = `character`, `normals` = `uv`. An unknown topic exits `2`. Source: `crates/sculta-lang/src/lib.rs` `spec_topic`.
+
+## Output formats
+
+- Text (stdout, default): `OK [<ms>ms] parts=<n>`, then one line per part with `V` (vertices), `F` (faces), `WT` (watertight), `NM` (non-manifold edges), `B` (boundary edges), `g` (genus), `vol`, `bbox` and `size`, a `tags:` line, and a final `diff:` line. Example from `sculta eval box.sculta` (a 1 m cube):
+
+  ```
+  OK [0.27ms] parts=1
+  - body: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=1.000 bbox=[-0.50,-0.50,-0.50]..[0.50,0.50,0.50] size=[1.00,1.00,1.00]
+    tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
+  diff: +body (vol=1.000)
+  ```
+
+- `--json` (stdout, one line): `ok`, `boolean_approximate`, `elapsed_ms`, `parts` (part name to invariants), `diff`, `warnings`, `text`. `--critique` adds a `lint` object.
+- `lint` text (stdout): `OK lint: 0 findings`, or `LINT: <n> finding(s)` followed by `- [SEVERITY|CODE] part: message` lines. A `contacts:` line lists the pairs when there are any (seen with two overlapping boxes: `contacts: a<->b=INTERSECTING`). `lint --json` (stdout) has the keys `clean`, `findings` (`code`, `severity` as `warn` or `info`, `part`, `message`), `contacts` (`a`, `b`, `kind`, `min_distance`), `warnings` and `boolean_approximate`.
+- Errors: text mode writes `ERR: <message>` to stderr. With `--json`, stdout gets `{"ok":false,"error":"..."}` instead, and the exit code is unchanged (`1` or `3`). Usage errors (exit `2`) are always text on stderr.
+- Notes on stderr: `NOTE:` when a scene has several objects but `--scene` is absent (under `--json` the same note is also added to `warnings`), and when `--scene` includes consumed helper parts. Text-mode lint warnings are printed as `WARN:` on stderr.
+- Pose renders print a `sheet:` legend line on stdout, one entry per cell (for example `sheet: 4 cells, 4 per row ...: 1=wave@0.000s ...`). `--json` suppresses it.
+- `inspect` text starts with `OK [<ms>ms]`. `inspect --json` has the keys `ok`, `elapsed_ms`, `part`, `unit`, `invariants`, `features` and `text`, plus `parts` for a multi-node `.glb`.
+
+## inspect
+
+```
+sculta inspect [--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
+```
+
+`inspect` reads an existing mesh and reports its invariants and features (planes, cylinders, symmetry, wall thickness). Example with a 1 m cube exported by `eval`:
+
+```
+sculta eval -o box.glb box.sculta
+sculta inspect box.glb
+```
+
+A missing input file exits `1`. A missing file argument or an unknown unit exits `2`. `--yup` / `--no-yup` set the glTF up-axis handling on import.
+
+## Pose, rig and clip rendering
+
+Rigs are defined inside the script with `bone`, `bind`, `pose` and `key`; `sculta spec --topic rig` lists them. `examples/rig/humanoid.sculta` is a working rig.
+
+```
+sculta render --pose wave --frames 4 --view front -o wave.png examples/rig/humanoid.sculta
+sculta render --pose cheer,bow --cols 2 --view front -o sheet.png examples/rig/humanoid.sculta
+sculta render --pose wave --time 0,0.5 --view front -o times.png examples/rig/humanoid.sculta
+sculta render --rig rig.json --pose pose.json --view front -o posed.png examples/rig/humanoid.sculta
+sculta eval --rigged -o humanoid.glb examples/rig/humanoid.sculta
+```
+
+- `--pose NAME|FILE[,..]`: `rest`, a pose or clip name from the rig, or a pose JSON file `{"Bone": [rx, ry, rz]}` (degrees). A comma list makes a contact sheet, one cell per pose and time.
+- `--time T[,..]`: seconds to sample a clip at (default `0`). `--frames N` (`1` to `64`) samples N evenly spaced times from the first to the last key. Both need `--pose`.
+- `--cols N` (`1` to `64`): sheet columns. The default is up to 4.
+- `--frame-to rest|union|x0,y0,z0,x1,y1,z1`: how the camera is framed. `union` (default) fits every cell together, `rest` fits the rest pose so the model keeps its size (parts that leave the frame are cut), and a box keeps the camera fixed. Any other value exits `2`.
+- Posed renders need a PNG output (`--render` or `-o x.png`) and show all parts; otherwise they exit `2`.
+- `--rig FILE` replaces the rig defined in the script. Its JSON keys (`crates/sculta-core/src/rig.rs`): `bones` (`name`, `parent`, `head`, `tail`), `bind` (part to one bone, or a list of bones for smooth skinning), `poses` (name to `{bone: [rx, ry, rz]}`), `anims` (name to `{length?, tracks: {bone: [[t, rx, ry, rz], ...]}}`), and optional `springs`, `skin`, `weights`, `limits` and `transfer`.
+- `--rigged` (`eval` only, implies `--scene`): writes a skinned `.glb`. It needs `-o model.glb` (a `.png` may be added) and exits `2` otherwise. It also writes two sidecars named after the full output path: `<out>.springs.json` (the spring-bone settings; `[]` when the rig has none) and `<out>.hitboxes.json` (bone hitboxes and a body capsule). For `-o humanoid.glb` they are `humanoid.glb.springs.json` and `humanoid.glb.hitboxes.json` (`crates/sculta-core/src/rig_export.rs:55-66`). Parts with no `bind` are exported static, and a `NOTE:` lists them.
+
+## shot
+
+```
+sculta shot SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--timings] [--compare PATTERN]
+```
+
+`shot` loads a shot file once and renders its frames in parallel. The shot file format is in [`docs/shot.md`](../shot.md). Output paths take `%04d` or `####` for the frame number. Minimal example (a shot of `box.glb`, 160x90, frames 1 to 3):
+
+```
+sculta shot shot.json -o frames/f_%04d.png
+sculta shot shot.json -o stills/s_%04d.png --frames 2
+sculta shot shot.json -o frames/f_%04d.png --changed
+```
+
+- `--frames A..B|N[,..]`: frames to render (default: the shot's `frames` range).
+- `--threads N`: worker threads (default: all cores).
+- `--changed`: skip frames whose inputs are unchanged and whose file exists. Per-frame keys go in a keys file beside the frames (`frames/f_keys.txt` for `f_%04d.png`).
+- `--draft`: 2 samples and shadow maps of at most 1024, for look checks.
+- `--timings`: CPU time per stage, per frame and on average.
+- `--compare PATTERN`: after rendering, PSNR and worst pixel against the same frame of `PATTERN`.
+- Success prints `OK frames=<n> parts=<n> tris=<n> load=<s> render=<s> (<ms>/frame wall, <n> threads)`.
+- Every `shot` error exits `1`, including usage errors such as a missing `-o`, an unknown option or a bad `--frames` item.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Evaluation and all requested exports/renders succeeded. |
-| `1` | Script syntax/evaluation error, export error, or file I/O error. |
+| `0` | Evaluation and all requested exports/renders succeeded. With `--no-strict`, invariant failures also exit `0`. |
+| `1` | Script syntax/evaluation error, export error, file I/O error, `shot` error, camera error, or `--max-statements` exceeded. |
 | `2` | Invalid CLI argument, missing required flag value, or unknown subcommand. |
-| `3` | Strict manifold/invariant check failed (`--strict` auto-rollback or `obs.ok == false`, e.g. `WT!=ok`, `NM>0`, self-intersection). |
+| `3` | Strict manifold/invariant check failed (`--strict` auto-rollback or `obs.ok == false`, e.g. `WT!=ok`, `NM>0`, self-intersection). Example: `a = box(1,1,1) \| cut(box(1,1,1))` exits `3` under the default `--strict` and `0` with `--no-strict`. |
 
 ## Lint codes
 
 `sculta lint`, `eval --critique`, MCP `inspect({ lint: true })` and JS `session.lint()` report these codes.
-Thresholds appear in the order `general` (default), `mechanical` and `print`. Select a profile with `--profile`.
+Thresholds appear in the order `general` (default), `mechanical` and `print`. Select a profile with `--profile` (native CLI only; the npm CLI rejects `--profile` and always uses `general`). Lint findings never change the exit code: `lint` exits `0` with warnings and `3` only on a strict invariant failure.
 
 Even a clean `sculta lint --profile print` report can miss an unsupported shelf.
 Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to check overhangs, bridges, cantilevers and bed adhesion.
@@ -107,6 +195,10 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | --- | --- | --- | --- |
 | `BLENDER_BIN` | Native `sculta`/`sculta-mcp` and Node `sculta`/`sculta-mcp` | `blender` on `PATH` (or macOS `/Applications/Blender.app/Contents/MacOS/Blender`) | Path to local Blender binary invoked when exporting `.blend`. |
 | `SCULTA_BIN` | `sandbox/sculta.py` | Auto-discovered | Explicit path to static `sculta` binary in air-gapped Python sandboxes. |
+| `SCULTA_MCP_ROOT` | Native `sculta-mcp`, npm `sculta-mcp` / `sculta mcp` | Unrestricted | `DIR[:DIR]` folders that MCP file arguments must stay inside. Same as repeated `--root DIR`. |
+| `SCULTA_MCP_LOG` | Native `sculta-mcp`, npm `sculta-mcp` / `sculta mcp` | Off | Session journal file. Same as `--log FILE`. |
+| `SCULTA_BIND` | `sculta-server` | `127.0.0.1:8080` | TCP `host:port` the HTTP server binds to. Same as `--bind`. |
+| `SCULTA_WORKERS` | `sculta-server` | `available_parallelism().clamp(1, 8)` | HTTP worker threads, clamped to `1..=64`. Same as `--workers`. |
 
 ## Native vs WASM parity matrix
 
@@ -115,7 +207,9 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | `Sculta-Pipe` and `Sculta-DSL` evaluation | Yes | Yes | Identical `sculta-lang` and `sculta-core` code. |
 | In-script `units("mm")` declaration | Yes | Yes | Portable across every runtime surface. |
 | CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
-| CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
+| CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. Native also accepts `uv`. |
+| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
+| `--profile`, `--no-fs`, `--allow-import-dir` / `--fs-root`, `--max-statements`, `--max-macro-calls`, `--report-disjoint`, `--contact-tolerance` | Yes | No | Native only. The npm CLI rejects these as unknown flags. |
 | `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
 | `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
 | Built-in `mcp` subcommand | Separate binary (`sculta-mcp`) | Yes (`sculta mcp`) | Native builds separate `sculta` and `sculta-mcp` binaries. |
