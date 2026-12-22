@@ -112,6 +112,64 @@ fn mip_chain_samples_texels_and_averages() {
 }
 
 #[test]
+fn nearest_filter_shows_whole_texels() {
+    use sculta_cine::{sky::Image, tex::Mipped};
+    // 2x2, rows top-down: red green / blue white.
+    let texels = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+    let m = Mipped::new(Image { w: 2, h: 2, px: texels });
+    // V points up, so the image's top row is v > 0.5. Near a texel's edge nothing blends in.
+    assert_eq!(m.nearest([0.49, 0.51]), [1.0, 0.0, 0.0]);
+    assert_eq!(m.nearest([0.51, 0.99]), [0.0, 1.0, 0.0]);
+    assert_eq!(m.nearest([0.01, 0.49]), [0.0, 0.0, 1.0]);
+    assert_eq!(m.nearest([0.99, 0.01]), [1.0, 1.0, 1.0]);
+    // Repeats like `sample`, either way.
+    assert_eq!(m.nearest([-0.51, 1.51]), m.nearest([0.49, 0.51]));
+
+    // A half black, half white image across each face, as base colour and as glow.
+    let mut data = Vec::new();
+    let mut enc = png::Encoder::new(&mut data, 2, 1);
+    enc.set_color(png::ColorType::Rgb);
+    enc.write_header().expect("png header").write_image_data(&[0, 0, 0, 255, 255, 255]).expect("png data");
+    let tex = sculta_core::mesh::Texture { name: "t".into(), mime: "image/png", data: data.into(), sampler: [0; 4] };
+    let scene_with = |f: &dyn Fn(&mut sculta_core::mesh::Material)| {
+        let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+        mesh.materials = vec![sculta_core::mesh::Material { name: "m".into(), color: [1.0; 4], ..Default::default() }];
+        for face in &mut mesh.faces {
+            face.uvs = face.verts.iter().map(|&v| [0.5 * mesh.verts[v].y as f32 + 0.5, 0.5]).collect();
+        }
+        f(&mut mesh.materials[0]);
+        let mut scene = Scene::new();
+        scene.add_mesh("cube", Some("mover".into()), &mesh);
+        scene
+    };
+    let base = scene_with(&|m| m.base_color_tex = Some(tex.clone()));
+    let glow = scene_with(&|m| {
+        m.color = [0.0, 0.0, 0.0, 1.0];
+        m.emissive = [1.0; 3];
+        m.emissive_tex = Some(tex.clone());
+    });
+    let linear = shot(SHOT);
+    let nearest = shot(&SHOT.replace(r#""models""#, r#""texture_filter": "nearest", "models""#));
+    for scene in [&base, &glow] {
+        // Pixels across the face's middle that are neither the black texel nor the white one.
+        let blends = |s: &Shot| {
+            let img = render_rgb(s, scene, 1);
+            let row: Vec<u32> = (28..36).map(|x| lit(px(&img, 64, x, 24))).collect();
+            let (lo, hi) = (row.iter().min().copied().unwrap_or(0), row.iter().max().copied().unwrap_or(0));
+            assert!(hi > lo + 200, "both texels are in view: {row:?}");
+            row.iter().filter(|&&v| v > lo + (hi - lo) / 5 && v < hi - (hi - lo) / 5).count()
+        };
+        assert_eq!(blends(&nearest), 0, "hard edges");
+        assert!(blends(&linear) >= 2, "smooth by default: {}", blends(&linear));
+    }
+    // A change of filter is a change of picture to `--changed`.
+    let key = |s: &Shot| sculta_cine::Renderer::bare(s, &base).frame_key(1);
+    assert_ne!(key(&linear), key(&nearest));
+    let bad: Shot = serde_json::from_str(&SHOT.replace(r#""models""#, r#""texture_filter": "cubic", "models""#)).expect("parses");
+    assert!(bad.validate().is_err_and(|e| e.contains("cubic")));
+}
+
+#[test]
 fn lens_effects_and_grain() {
     let scene = corner_scene();
     let with = |post: &str| shot(&CORNER.replace(r#""frames": [1, 1]"#, &format!(r#""frames": [1, 2], "post": {{{post}}}"#)));

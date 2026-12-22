@@ -1038,7 +1038,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "collider" => &["part", "mesh", "n", "pieces", "name"],
         "fracture" => &[
             "part", "mesh", "n", "pieces", "seed", "name", "inner", "inner_roughness", "at", "focus", "grain",
-            "stretch",
+            "stretch", "pattern",
         ],
         "marker" => &["name", "at", "pos", "rot", "rotate"],
         _ => return None,
@@ -3286,6 +3286,16 @@ impl<'a> Parser<'a> {
                 if !stretch.is_finite() || !(1.0..=12.0).contains(&stretch) {
                     return Err(format!("{ctx}: stretch must be from 1 to 12 (got {stretch})"));
                 }
+                // `pattern="radial"` (or "glass"): spokes and rings around `at`, for panes.
+                let radial = match kw.get("pattern").map(|v| v.as_str(&ctx)).transpose()? {
+                    None | Some("voronoi") => false,
+                    Some("radial") | Some("glass") => true,
+                    Some(other) => {
+                        return Err(format!(
+                            "{ctx}: pattern must be \"voronoi\" or \"radial\" (got \"{other}\")"
+                        ))
+                    }
+                };
                 // Cut faces get their own material: `inner=(r,g,b)`, or the outside colour darkened.
                 let outer = mesh.materials.first().cloned().unwrap_or_default();
                 let color = match kw.get("inner") {
@@ -3316,6 +3326,7 @@ impl<'a> Parser<'a> {
                     focus,
                     stretch,
                     grain,
+                    radial,
                 };
                 let op_id = self.scene.next_op();
                 let chunks = sculta_core::fracture::fracture(&src_mesh, &opts, Some(inner_idx), op_id)
