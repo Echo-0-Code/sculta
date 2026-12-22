@@ -8,7 +8,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut range = None;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut timings = false;
-    let (mut changed, mut draft) = (false, false);
+    let (mut changed, mut draft, mut nearest) = (false, false, false);
     let mut compare = None;
     let mut i = 0;
     while i < args.len() {
@@ -29,6 +29,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--timings" => timings = true,
             "--changed" => changed = true,
             "--draft" => draft = true,
+            "--nearest" => nearest = true,
             "--compare" => {
                 compare = Some(value(i)?);
                 i += 1;
@@ -39,7 +40,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let shot_path = shot_path.ok_or(
-        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--timings] [--compare REF_%04d.png]",
+        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--compare REF_%04d.png]",
     )?;
     let out = out.ok_or("--out PATTERN is required, e.g. -o frames/f_%04d.png")?;
     let t0 = Instant::now();
@@ -49,6 +50,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         shot.samples = shot.samples.min(2);
         shot.shadows.size = shot.shadows.size.min(1024);
         shot.shadows.local_size = shot.shadows.local_size.min(512);
+    }
+    if nearest {
+        shot.texture_filter = "nearest".into();
     }
     let frames: Vec<i32> = match range.as_deref() {
         None => (shot.frames[0]..=shot.frames[1]).collect(),
