@@ -48,6 +48,10 @@ pub struct Shot {
     /// `full` shades every sub-frame of every pixel.
     #[serde(default = "adaptive")]
     pub shading: String,
+    /// `linear` blends texels and mip levels; `nearest` shows each texel of the
+    /// full-size texture as a hard-edged square (pixel art).
+    #[serde(default = "linear")]
+    pub texture_filter: String,
     /// Shutter in frames (Blender's motion blur Shutter); 0 = no motion blur.
     #[serde(default)]
     pub shutter: f32,
@@ -221,6 +225,10 @@ fn shadow_size() -> usize {
 
 fn shadow_distance() -> f32 {
     120.0
+}
+
+fn linear() -> String {
+    "linear".into()
 }
 
 fn one_sample() -> usize {
@@ -1093,6 +1101,9 @@ impl Shot {
                     return Err(format!("light: unknown group `{g}`"));
                 }
             }
+        }
+        if !["linear", "nearest"].contains(&self.texture_filter.as_str()) {
+            return Err(format!("texture_filter `{}`: expected linear or nearest", self.texture_filter));
         }
         if !["standard", "agx"].contains(&self.post.view.as_str()) || !["none", "punchy"].contains(&self.post.look.as_str()) {
             return Err("post.view is standard or agx; post.look is none or punchy".into());

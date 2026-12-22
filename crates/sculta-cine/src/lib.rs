@@ -1296,7 +1296,7 @@ impl<'a> Renderer<'a> {
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
                 let glow = match &m.emissive_map {
-                    Some(em) => math::mul(m.emissive, em.0.sample(mix_uv(uvs, [b[0], b[1], b[2]]), 0.0)),
+                    Some(em) => math::mul(m.emissive, self.texel(&em.0, mix_uv(uvs, [b[0], b[1], b[2]]), 0.0)),
                     None => m.emissive,
                 };
                 let mut col = add(add(amb, direct), glow);
@@ -1395,7 +1395,7 @@ impl<'a> Renderer<'a> {
             let dist = math::len(sub(p, view.eye));
             let texels = part.uv_density[ti] * maps.width() as f32 * dist * inv_f / dot(n, v).max(0.25);
             let lod = texels.max(1e-6).log2();
-            let got = maps.sample(uv, lod);
+            let got = if self.nearest() { maps.nearest(uv) } else { maps.sample(uv, lod) };
             if let Some(b) = got.base {
                 surf.base = if maps.tinted { math::mul(b, surf.base) } else { b };
             }
@@ -1435,6 +1435,16 @@ impl<'a> Renderer<'a> {
         (a, d, dot(n, v) < GRAZING)
     }
 
+    /// Whether textures show hard-edged texels (`texture_filter`).
+    fn nearest(&self) -> bool {
+        self.shot.texture_filter == "nearest"
+    }
+
+    /// One colour map at `uv`, filtered as the shot asks.
+    fn texel(&self, map: &tex::Mipped, uv: [f32; 2], lod: f32) -> V3 {
+        if self.nearest() { map.nearest(uv) } else { map.sample(uv, lod) }
+    }
+
     /// Light a spot gives off itself: the material's emissive colour, times its
     /// emissive image where it has one.
     fn emission(&self, view: &View, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
@@ -1445,7 +1455,7 @@ impl<'a> Renderer<'a> {
         let uv = mix_uv([part.uv[k], part.uv[k + 1], part.uv[k + 2]], [1.0 - b1 - b2, b1, b2]);
         let p = xp.point(add(add(scale(part.pos[k], 1.0 - b1 - b2), scale(part.pos[k + 1], b1)), scale(part.pos[k + 2], b2)));
         let texels = part.uv_density[ti] * em.0.width() as f32 * math::len(sub(p, view.eye)) / view.focal;
-        math::mul(m.emissive, em.0.sample(uv, texels.max(1e-6).log2()))
+        math::mul(m.emissive, self.texel(&em.0, uv, texels.max(1e-6).log2()))
     }
 
     /// Colour `t`'s rows: the sky, or each pixel's surface, reused from earlier
