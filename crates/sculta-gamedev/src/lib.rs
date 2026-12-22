@@ -46,7 +46,8 @@ pub use pack_glb::{
     CompiledGameAsset,
 };
 pub use qa::{
-    audit_game_mesh, audit_game_scene, GameQaReport, QaCheck, QaOptions, QaStats, QaStatus,
+    audit_game_glb, audit_game_mesh, audit_game_scene, GameQaReport, QaCheck, QaOptions, QaStats,
+    QaStatus,
 };
 pub use sdf_ao::{eval_fast_sdf_ao, SdfGrid};
 pub use sidecar::{
@@ -183,4 +184,37 @@ pub fn load_game_path_or_inline(input: &str) -> Result<(LoadedGameInput, String)
     let loaded = load_game_bytes(input.as_bytes(), "sculta")?;
     let name = loaded.default_asset_name();
     Ok((loaded, name))
+}
+
+/// True when `path` has a `.glb` extension (binary glTF).
+#[must_use]
+pub fn is_glb_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
+}
+
+/// Run the QA gate on an already-loaded input (mesh or scene).
+///
+/// Use this for non-GLB inputs. GLB files should go through [`audit_game_glb`] instead, which
+/// drops collider and LOD>0 nodes by name; `load_game_bytes` has already merged those away.
+pub fn audit_loaded_input(loaded: &LoadedGameInput, opts: &QaOptions) -> Result<GameQaReport> {
+    match loaded {
+        LoadedGameInput::Mesh(m) => audit_game_mesh(m, opts),
+        LoadedGameInput::Scene(s) => audit_game_scene(s, opts),
+    }
+}
+
+/// Run the QA gate on a file path or inline Sculta-Pipe script (the `check` input).
+///
+/// An existing `.glb` file is audited per node part via [`audit_game_glb`]; every other input is
+/// loaded with [`load_game_path_or_inline`] and audited as before.
+pub fn audit_game_path_or_inline(input: &str, opts: &QaOptions) -> Result<GameQaReport> {
+    let path = Path::new(input);
+    if path.exists() && path.is_file() && is_glb_path(path) {
+        let bytes = std::fs::read(path)?;
+        return audit_game_glb(&bytes, opts);
+    }
+    let (loaded, _) = load_game_path_or_inline(input)?;
+    audit_loaded_input(&loaded, opts)
 }

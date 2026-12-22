@@ -666,12 +666,17 @@ fn main() {
                 i += 2;
             }
             "--pivot" => {
-                if option_value(&args, i).is_none() {
+                let Some(raw) = option_value(&args, i) else {
                     eprintln!("ERR: --pivot requires value (origin|center|base)");
                     process::exit(2);
-                }
-                export_settings.pivot = sculta_core::Pivot::parse(&args[i + 1]).unwrap_or_else(|e| {
-                    eprintln!("ERR: {e}");
+                };
+                // The flag is a scene-wide default (usage: "for every part"), so it takes only named modes.
+                // A point pivot is per part in the script (pipeline.rs: `part | pivot((x, y, z))`).
+                export_settings.pivot = sculta_core::Pivot::parse(raw).unwrap_or_else(|_| {
+                    eprintln!(
+                        "ERR: --pivot takes origin|center|base, got '{raw}'. \
+                         A point pivot is per part in the script: `part | pivot((x, y, z))`"
+                    );
                     process::exit(2);
                 });
                 i += 2;

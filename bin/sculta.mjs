@@ -45,7 +45,8 @@ function printHelp() {
       `  --json                Emit machine-readable JSON observation to stdout\n\n` +
       `EXAMPLES:\n` +
       `  sculta eval --scene --out scene.glb --render preview.png scene.sculta\n` +
-      `  sculta spec --topic deform   # also: curves, uv, remesh, scene\n\n` +
+      `  sculta spec --topic deform   # also: curves, uv (alias: normals), remesh, scene\n` +
+      `  # rig/pose and character/soft are native-only (not in the npm WASM build)\n\n` +
       `EXIT CODES:\n` +
       `  0  Success\n` +
       `  1  Script, I/O, or export error\n` +
@@ -55,6 +56,9 @@ function printHelp() {
 }
 
 class UsageError extends Error {}
+
+// Spec topics the native CLI serves (crates/sculta-lang/src/lib.rs spec_topic) but the npm WASM build rejects.
+const NATIVE_ONLY_SPEC_TOPICS = new Set(["rig", "pose", "character", "characters", "soft"]);
 
 function usageErr(msg) {
   throw new UsageError(msg);
@@ -143,7 +147,11 @@ async function main() {
       process.stdout.write(out + "\n");
       return;
     } catch (err) {
-      usageErr(err instanceof Error ? err.message : String(err));
+      let msg = err instanceof Error ? err.message : String(err);
+      if (topic !== null && NATIVE_ONLY_SPEC_TOPICS.has(topic.trim().toLowerCase())) {
+        msg += ` ('${topic}' is native-only: the npm WASM build has no rig/character spec; use the native sculta CLI)`;
+      }
+      usageErr(msg);
     }
   }
 

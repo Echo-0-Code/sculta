@@ -14,7 +14,7 @@ use crate::engine::{GameEngine, PivotMode, SocketSpec};
 use crate::lod::{generate_lod_chain, LodOptions};
 use crate::materials::parse_variant_spec;
 use crate::pack_glb::{compile_game_mesh, compile_game_scene, CompileOptions};
-use crate::qa::{audit_game_mesh, audit_game_scene, QaOptions};
+use crate::qa::QaOptions;
 use crate::sidecar::{
     build_asset_manifest, generate_godot_tscn, relative_resource_path, split_kit_scene,
     SplitKitOptions,
@@ -23,7 +23,7 @@ use crate::textures::TextureSet;
 use crate::trim::TrimSheetLayout;
 use crate::uvs::Uv0Mode;
 use crate::vcolor::{AoMode, BakeOptions};
-use crate::{load_game_path_or_inline, LoadedGameInput};
+use crate::{audit_game_path_or_inline, load_game_path_or_inline, LoadedGameInput};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -246,12 +246,7 @@ fn call_tool(name: &str, args: &Value) -> std::result::Result<Value, String> {
             if let Some(v) = args.get("require_grounded").and_then(Value::as_bool) {
                 opts.require_grounded = v;
             }
-            let (loaded, _) = load_game_path_or_inline(input).map_err(|e| e.to_string())?;
-            let report = match loaded {
-                LoadedGameInput::Mesh(m) => audit_game_mesh(&m, &opts),
-                LoadedGameInput::Scene(s) => audit_game_scene(&s, &opts),
-            }
-            .map_err(|e| e.to_string())?;
+            let report = audit_game_path_or_inline(input, &opts).map_err(|e| e.to_string())?;
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "gamedev_compile" => {
