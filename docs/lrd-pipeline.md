@@ -1,6 +1,6 @@
 # Lost Rabbit Digital pipeline
 
-First-pass models are made in Sculta, then exported for Godot 4.7.
+First-pass models are made in Sculta, then exported for Godot 4.7. This is Lost Rabbit Digital's fork of Sculta (GPL-3.0-or-later): `origin` is `Lost-Rabbit-Digital/sculta` and `upstream` is `wrong-nebula/sculta`.
 
 | Step | Tool |
 | --- | --- |
@@ -8,19 +8,42 @@ First-pass models are made in Sculta, then exported for Godot 4.7.
 | Pre-broken chunks for destructible props (lrd_destruction) | `fracture("part", n=8)`, then `LRDFractureBake.from_scene()` |
 | Tiling PBR materials | `tools/lrd/material_maps.py` (MaterialCraft), then `--texture <material>=<folder>` |
 | Baked lighting and AO atlas per room | `sculta-gamedev bake-light` |
-| Skinned models with animation clips | `sculta eval --rigged` |
+| Skinned models with animation clips | `sculta eval --rigged`, or `sculta-gamedev rigged` for a Godot character (also writes a `.tscn`) |
 | Poses made at runtime (GDScript walks, IK, creatures) baked to a clip for `sculta shot` | `tools/lrd/bake_clip.gd` |
 | Procedural animal skeletons and spring bones | `lrd_animal_actions` (`animal_skeleton.gd`) |
 | Humanoid skeleton and spring bones | `lrd_npc_actions` (`humanoid_skeleton.gd`) |
 
+## Script to Godot, end to end
+
+1. Write `part.sculta` with `units("m")` (glTF is read in metres), with one part per movable thing.
+2. Compile a prop. `--height` fits the model's Z extent (`--scale` multiplies instead). Sockets, colliders and the `--tscn` and `--manifest` sidecars all scale with the model:
+
+```sh
+sculta-gamedev compile part.sculta --out part.glb --engine godot --name part --height 1.8 \
+    --lods 0.5,0.25 --collider convex_hull --socket Muzzle=0.5,0,0.25 --tscn part.tscn --manifest part.json
+```
+
+The `.glb` holds `part_LOD0`, `part_LOD1` and `part_LOD2` nodes, and the collider node is named `part_col_01-convcolonly`, the suffix Godot's import reads (`sculta-gamedev presets` lists it). The `.tscn` is a `StaticBody3D` with a `CollisionShape_01`, a `SOCKET_Muzzle` `Marker3D`, and a `visibility_range_begin` and `visibility_range_end` on each LOD. The manifest lists `lod_screen_sizes` and `sockets_yup`. Without `--tscn`, the compile warns that Godot draws every LOD mesh at once, because the visibility ranges are only written to the `.tscn`.
+3. Check the result against the engine's budgets; it exits with code 3 on failure. `check` audits all of a file's nodes together, so a visual mesh and its collider count as one. On this build a `.glb` with a convex collider node fails `watertight_manifold` (16 non-manifold edges for this box), and a `.glb` with LOD nodes fails it too (36 triangles for this 12-triangle box), so check the visual-only compile:
+
+```sh
+sculta-gamedev compile part.sculta --out part_visual.glb --engine godot --name part --height 1.8 --collider none
+sculta-gamedev check part_visual.glb --engine godot
+```
+
+4. A rigged character is written by `sculta eval --rigged --out char.glb char.sculta`, or by `sculta-gamedev rigged char.sculta --out char.glb --tscn char_body.tscn`. Both write `char.glb.springs.json` and `char.glb.hitboxes.json` beside the `.glb`. In Godot, `tools/lrd/springs.gd` and `tools/lrd/hitboxes.gd` apply them (see [Rigging a Sculta model](#rigging-a-sculta-model)).
+5. Bake room lighting with `sculta-gamedev bake-light` (see below), and film cinematics from the same `.glb` files with `sculta shot` (see [shot.md](shot.md)).
+
 ## Destructible props
 
 `fracture("part", n=8, seed=0, inner=(r,g,b), at=, grain=, stretch=)` cuts a closed part into Voronoi
-chunks named `part_frag0`, `part_frag1`, ... in a `part_frags` group, next to the intact part. Every
+chunks named `part_frag0`, `part_frag1`, ... in a `<part>_frags` group (`column_frags` below), next to the intact part. Every
 chunk is watertight and together they hold the part's volume; the faces the cuts make are tagged
 `inner` and use a `<material>_inner` material (`inner=` sets its colour, default the outside darkened),
 so stone, wood grain or concrete shows inside when it breaks. `at=` packs small chunks near an impact
-point; `stretch=6, grain=(0,0,1)` makes splinters along a beam. The same `seed` gives the same chunks.
+point; `stretch=6, grain=(0,0,1)` makes splinters along a beam. `pattern="radial"` breaks a pane the
+way glass does: spokes from `at=` (or the middle) and rings around it, across the part's thinnest axis,
+small pieces near the hit and long daggers at the frame. The same `seed` gives the same chunks. `stretch` runs from 1 to 12, `focus` is another name for `at`, `grain` defaults to `(0,0,1)`, and `inner_roughness` (0.95) sets the roughness of the cut faces.
 
 ```sh
 sculta eval --strict --scene --out column.glb <<'EOF'
@@ -28,6 +51,16 @@ column = cyl(0.4, 2.4, z0=0) | mat("stone", color=(0.7,0.68,0.63))
 fracture("column", n=10, seed=4, inner=(0.45,0.42,0.38))
 EOF
 ```
+
+```sh
+sculta eval --strict --scene --out window.glb <<'EOF'
+pane = box(1.0, 0.006, 1.2) | mat("glass", color=(0.75,0.86,0.9,0.25))
+fracture("pane", n=36, seed=2, pattern="radial", at=(0.15,0,0.2), inner=(0.8,0.9,0.92))
+EOF
+```
+
+For panes that break at runtime at any point, lrd_destruction 1.6.0's `LRDGlassPane` cuts the same
+pattern itself; pre-cut glass suits a scripted break or a pane with an odd outline.
 
 In Godot (lrd_destruction 1.5.0 or later) the chunks become the part's shards as they are:
 
@@ -47,10 +80,10 @@ godot --path <game> --headless --fixed-fps 30 -s res://tools/bake_clip.gd -- \
 ```
 
 Copy the script into the game first (`res://tools/` here). It records every bone's final pose (after IK
-and other `SkeletonModifier3D`s) and every `Node3D`'s local transform, one key per frame, drops tracks
+and other `SkeletonModifier3D`s) and every `Node3D`'s local transform, the scene root included (track path `.`), one key per frame, drops tracks
 that never move, and writes the scene with that clip. Then use it in the shot with
 `{"glb": "crew_walk.glb", "clip": {"name": "Walk", "start": <first shot frame>, "loop": false}}` and the
-same `fps`. `--warmup` frames play before recording starts, for walks that need to settle. The scene's
+same `fps`. `--warmup` frames play before recording starts, for walks that need to settle. `--clip` defaults to `Baked`. The scene's
 scripts should step by frame or by `delta`, which `--fixed-fps` keeps at 1/fps.
 
 ## Still done in Blender
@@ -86,8 +119,8 @@ post  = cyl(0.1, 2) | uv_project(rect=(0,0.5,1,1), faces="sides", project="cylin
 ```
 
 `uv_project` puts the chosen faces in a rectangle of the texture, with `(0, 0)` at the bottom left.
-`project` is `planar` (default), `box` or `cylinder`; `axis` picks the side looked from (or the axis
-wrapped around); `rotate` turns by quarters, `flip` mirrors, and `fit="keep"` keeps proportions.
+`project` is `planar` (default), `box` or `cylinder`; `axis` (`x`, `-x`, `y`, `-y`, `z` or `-z`) picks the side looked from (or the axis
+wrapped around); `rotate` turns by degrees, which must be a multiple of 90, `flip` is `"u"`, `"v"` or `"uv"`, and `fit="keep"` keeps proportions.
 Faces are not moved by later calls on other faces.
 
 For an automatic unwrap with your own seams, `unwrap(seams=[(x,y,z, nx,ny,nz), ...])` cuts along planes,
@@ -104,8 +137,8 @@ sculta-gamedev bake-light room.sculta --out room_baked.glb --light 0,0,2.4,40,1,
 
 The result is one mesh with one unlit material, so Godot draws it with no lights. It traces a sun, a sky,
 point lights, emissive materials, bounced light and ambient occlusion. Units follow the old Blender bake:
-sun strength 3 and sky `0.6,0.7,0.85,0.7` by default, `--light x,y,z,power[,r,g,b]` in model coordinates.
-`--size` (1024), `--samples` (64), `--bounces` (4), `--ao` (0.5) and `--ao-distance` (1) trade quality for time.
+sun strength 3 at azimuth 35 and elevation 45 degrees, and sky `0.6,0.7,0.85,0.7` by default, `--light x,y,z,power[,r,g,b]` in model coordinates.
+`--size` (1024), `--samples` (64), `--bounces` (4, from 1 to 16), `--ao` (0.5) and `--ao-distance` (1) trade quality for time.
 
 Light bounces 4 times by default, as in Cycles. Against Cycles 5.3 on a test room lit through a window,
 sun, sky and a 100 W lamp land within about 6% everywhere, indoors included. The remaining 3-4% on surfaces in
@@ -115,7 +148,7 @@ lit only by bounced light; each bounce past the first adds a pass of a quarter o
 (4 bounces took the test room from 7 s to 12 s). Note that the old Blender script multiplied its AO
 into gamma-encoded pixels with Cycles' AO distance, which darkened even sunlit floors to about a
 quarter, so its atlases were darker than either bake's lighting.
-Parts ending in `_col`, `-col` or `colonly` are kept as they are and not baked (`.sculta` input only).
+Parts whose names end in `_col`, `-col`, `_colonly`, `-colonly`, `_convcolonly` or `-convcolonly` are kept as colliders and not baked (`.sculta` input only).
 The bake samples base-colour and emissive textures: those in a `.glb` input, or `--texture <material>=<folder>`
 (faces without UVs are box-projected, one repeat per `--box-uv` metres, default 1). The traced light is
 denoised, textures are not (`--no-denoise` turns it off). A `--texture` folder's normal map (OpenGL, +Y up)
@@ -148,7 +181,7 @@ sculta eval --rigged --rig rig.json --out model.glb model.sculta   # or given as
 
 The `.glb` holds a `Skeleton` of the rig's bones, one skinned mesh per bound part (same part names,
 materials and textures as the ordinary export), and one glTF animation per clip, sampled at 30 fps plus
-every key time. MCP: `export` with `rigged: true`.
+every key time, plus extra samples wherever a step would turn more than 90 degrees, since a step near 180 degrees would play backwards. MCP (native `sculta-mcp`): `export` with `rigged: true`.
 
 - Author each movable thing as its own part (`forearm_l`, not one welded body).
 - A part bound to one bone is rigid. A part bound to a list of bones bends along them (tails, aerials,
@@ -157,8 +190,9 @@ every key time. MCP: `export` with `rigged: true`.
   like the posed preview. Bone tails only steer weighting.
 - For humanoids use the `SkeletonProfileHumanoid` bone names so Godot can retarget clips onto them.
 - Spring bones cannot be stored in glTF. Declare them with
-  `spring("tail_1", "tail_3", stiffness=1.2, drag=0.3)` (or `springs` in the JSON); they are written to
-  `model.glb.springs.json`. Copy `tools/lrd/springs.gd` into the game and call `apply(instance, path)`.
+  `spring("Tail1", "Tail3", stiffness=1.2, drag=0.3)`, whose arguments are bone names (or `springs` in the JSON); they are written to
+  `model.glb.springs.json`. Copy `tools/lrd/springs.gd` into the game and call `apply(instance, path)`. Each bone also gets a capsule in `model.glb.hitboxes.json`, plus a body capsule; copy `tools/lrd/hitboxes.gd` and call `apply(model, path)` to get the `Area3D`s.
+- `bind("body", "all", smooth=12)` binds a part to every bone defined so far, weights seeded on the nearest bone and smoothed over the surface. `bind("shirt", from="torso")` gives a clothing shell the body's bones and weights. `limit("ElbowR", min=(x,y,z), max=(x,y,z))` bounds what `reach` may turn to, in Euler degrees.
 - Named `pose(...)`s are for previews only; make a clip with `key(...)` for anything the game should play.
 - Without `--rigged` the export is the unskinned rest pose, byte for byte the same whether or not there is a rig.
 
@@ -229,7 +263,7 @@ sculta render --pose wave --frames 4 --view front --size 1024 -o wave_sheet.png 
 | `--view`, `--camera` | As for any render. A sheet is one view (default `front`), laid out on one shared scale so a figure does not change size between cells. `--camera` is for a single pose. |
 
 `eval --render out.png --pose ...` does the same after evaluating the script. The legend of a sheet (`1=wave@0.000s ...`)
-is printed to stdout. The MCP `eval` and `export` tools take `pose` (comma list) and `frames` with a `.png` path.
+is printed to stdout. The native MCP's `eval` and `export` tools take `pose` (comma list) and `frames` with a `.png` path; the npm `sculta-mcp` does not.
 `sculta spec --topic rig` prints the reference.
 
 The JSON rig is the format `tools/lrd/rig_model.py` reads (`bones`, `bind`, `anims`, `springs`) plus an optional
@@ -245,13 +279,12 @@ The `wave` clip at 0, 0.5, 1.0 and 1.5 s as one contact sheet:
 
 ![wave](assets/rig/wave_sheet.png)
 
-Limits: bones turn about their head with Euler keys (interpolated per angle, not as quaternions, so keep single keys under
-about 180 degrees); weighting is by distance to bones of a part's `bind` list, adjusted by `weight` brushes; rig statements are not
+Limits: bones turn about their head with Euler keys (the preview interpolates each angle as written, and the exported clips are sampled as above, so a key may turn past 180 degrees); weighting is by distance to bones of a part's `bind` list, adjusted by `weight` brushes; rig statements are not
 undone by `rollback`.
 
 ## Lessons from generating game parts in bulk (walkers)
 
-`examples/lrd/build_walkers.py` writes nine `.sculta` files from Python helpers and builds them. What it taught:
+`examples/lrd/build_walkers.py` writes eleven `.sculta` files (three Colossus parts for each of two looks, and five striders) from Python helpers and builds them. What it taught:
 
 - **Axes.** Sculta is Z-up, glTF and Godot are Y-up: a Sculta point `(x, y, z)` arrives in Godot as `(x, z, -y)`.
   Game "down" is Sculta `-z`; the game Z axis is Sculta `-y`. Write a `gp(x, y, z)` helper and author in game coordinates.
@@ -267,4 +300,4 @@ undone by `rollback`.
   (`part 'x' has N groups of shells with gaps...`). It uses bounding boxes, so it never flags pieces that merely sit
   close. Scattered-prop parts (spikes, banners) trigger it on purpose; for a single object it means a piece misses its mount.
 - **Game units.** Games read glTF as metres. `sculta-gamedev compile --height 1.8` fits a model's Z height, or
-  `--scale 0.1` multiplies it; sockets scale with the model. The MCP `compile` tool takes `scale` and `height` too.
+  `--scale 0.1` multiplies it; sockets scale with the model (in the `.glb`, the `--tscn` and the `--manifest`), and the `.glb`'s binary chunk is padded to 4 bytes. The MCP `compile` tool takes `scale` and `height` too.

@@ -4,6 +4,7 @@
 - **Target:** Opt-in workspace crate (`crates/sculta-print`, excluded from `default-members`)
 - **Core Impact:** `0 bytes` on core `sculta` / `sculta.wasm`, `0 tokens` on core `sculta-mcp`
 - **Design Review:** Required before multi-PR implementation (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
+- **Verification note (2026-12-21):** Module, flag and CLI claims below were checked against `crates/sculta-print` and the release `sculta` binary. Items marked *(not implemented)* are absent from this checkout.
 
 > [!IMPORTANT]
 > **Zero-Bloat Guarantee:** `crates/sculta-print` sits in `workspace.members` but is excluded from `default-members` (the exact same pattern as `sculta-server`). When not installed/enabled, it adds **`0 bytes`** to core `sculta` / `sculta-mcp` / `sculta.wasm` and **`0 tokens`** to `sculta-mcp`'s `<800`-token schema.
@@ -73,7 +74,7 @@ model.3mf (ZIP + pure-Rust RFC-1951 Deflate, 5-8x smaller than stored ZIP)
 └── Metadata/
     ├── model_settings.config           # Bambu Studio / OrcaSlicer per-part 1-indexed `extruder` + `modifier_part`
     ├── project_settings.config         # JSON `filament_colour[]` & `filament_type[]` from Sculta `mat()`
-    ├── plate_1.json                    # Build plate bbox & slot map (plate_2.json... for multi-plate!)
+    ├── plate_1.json                    # Planned: build plate bbox & slot map (plate_2.json... for multi-plate) *(not implemented: `export_3mf.rs` writes no `plate_*.json`)*
     ├── Slic3r_PE_model.config          # PrusaSlicer XL / MMU3 per-volume `extruder` mapping
     └── plate_1.png                     # 256×256 preview thumbnail via `sculta_core::render`
 ```
@@ -106,20 +107,20 @@ Dragging a `sculta-print`-exported `.3mf` into **Bambu Studio, OrcaSlicer, or Pr
 
 ```mermaid
 flowchart LR
-    Core["sculta-core + sculta-lang\n(unchanged core crates)"] --> CLI["sculta (~1.7 MB)\nGit-style dispatch: sculta print ..."]
+    Core["sculta-core + sculta-lang\n(unchanged core crates)"] --> CLI["sculta CLI\nno print subcommand in this build"]
     Core --> MCP["sculta-mcp (<800 tok)\n0 extra tokens"]
     Core --> WASM["sculta (~0.8 MB WASM)\n0 extra bytes"]
-    Core -. "opt-in crate\n(excluded from default-members)" .-> Print["sculta-print (standalone binary)\nCLI + --mcp (~380 tok) + --features print"]
-    Print -. "optional npm" .-> PrintWasm["@sculta/print\nBrowser WASM 3MF + DFM"]
+    Core -. "opt-in crate\n(excluded from default-members)" .-> Print["sculta-print (standalone binary)\nCLI + --mcp (print_check, print_prep, print_export, print_profiles)"]
+    Print -. "planned npm" .-> PrintWasm["@sculta/print (not implemented)\nBrowser WASM 3MF + DFM"]
 ```
 
 ### Five Clean Integration Surfaces
 
 1. **Standalone Binary (`sculta-print`):** `sculta-print check|orient|export|profiles ...` (accepts `.sculta`, `.glb`, `.stl`, `.obj`, or stdin).
-2. **Git-Style CLI Dispatch (`sculta print ...`):** ~25 LOC in `sculta-cli` / `bin/sculta.mjs` forwards `sculta <subcmd>` to `sculta-<subcmd>` on `$PATH` (`< 1 KB` core impact, `0` new deps).
-3. **Opt-In MCP Server (`sculta-print --mcp`):** Registered separately *only* for 3D printing workflows — 4 composable tools (`print_check`, `print_prep`, `print_export`, `print_profiles`) at **`~380 o200k` tokens** (`0` tokens on core `sculta-mcp`), plus zero-tool-token MCP prompts & resources (starter build-spec schema, print-gate workflow prompt). Accepts the same opt-in `--root DIR` / `SCULTA_MCP_ROOT` file-access limit as `sculta-mcp`.
-4. **Optional npm WASM (`@sculta/print`):** Client-side parametric `.3mf` + instant DFM heatmaps (~90–130 KB delta over core).
-5. **Optional Cargo Feature (`--features print`):** Embeds `sculta print` into `sculta-cli` or `/v1/print/*` routes into `sculta-server` on demand.
+2. **Git-Style CLI Dispatch (`sculta print ...`) *(not implemented)*:** `bin/sculta.mjs` has no forwarding to `sculta-<subcmd>` binaries, and the 2026-12-21 release binary answers `sculta print` with `unknown subcommand 'print'`. Planned design: ~25 LOC in `sculta-cli` / `bin/sculta.mjs` forwards `sculta <subcmd>` to `sculta-<subcmd>` on `$PATH` (`< 1 KB` core impact, `0` new deps).
+3. **Opt-In MCP Server (`sculta-print --mcp`):** Registered separately *only* for 3D printing workflows — 4 composable tools (`print_check`, `print_prep`, `print_export`, `print_profiles`) at **`~380 o200k` tokens** *(not re-measured on 2026-12-21)* (`0` tokens on core `sculta-mcp`), plus zero-tool-token MCP prompts & resources (starter build-spec schema, print-gate workflow prompt). Accepts the same opt-in `--root DIR` / `SCULTA_MCP_ROOT` file-access limit as `sculta-mcp`.
+4. **Optional npm WASM (`@sculta/print`) *(not implemented: no `@sculta/print` in `package.json`)*:** Client-side parametric `.3mf` + instant DFM heatmaps (~90–130 KB delta over core).
+5. **Optional Cargo Feature (`--features print`) *(not implemented: `crates/sculta-print/Cargo.toml` has no `[features]` table)*:** Embeds `sculta print` into `sculta-cli` or `/v1/print/*` routes into `sculta-server` on demand.
 
 ---
 
@@ -127,13 +128,15 @@ flowchart LR
 
 ### Tier 1 — MVP (Shipped in `crates/sculta-print`, 0 new crates)
 - **`profiles.rs`:** 18 verified FDM/SLA/SLS printer profiles, 9 materials and 6 heat-set insert specs with explicit provenance strings. (`fasteners.rs` is not in this crate; the ISO fastener/fit tables live in `crates/sculta-cad/src/fits.rs`.)
-- **`bvh.rs` + `dfm.rs`:** Pure-Rust DFM audit (`~8–25 ms` on 10k tris): watertight/manifold, self-intersection check (reusing `sculta_core::boolean::check_self_intersections`), brim-aware build-volume fit (+ optional informational compact-bed compatibility flag), overhangs, floating islands, bridge vs. unsupported ceilings, BVH inward raycast min/`p01` wall thickness screen (with small-face fallback), bed-adhesion/CoM stability, multi-part clearance, AMS swap count, material mass/time estimate.
+- **`bvh.rs` + `dfm.rs`:** Pure-Rust DFM audit (`~8–25 ms` on 10k tris): watertight/manifold, self-intersection check (planned: reuse `sculta_core::boolean::check_self_intersections`, defined at `crates/sculta-core/src/boolean.rs:6972`; *not yet referenced in `crates/sculta-print/src`*), brim-aware build-volume fit (+ optional informational compact-bed compatibility flag), overhangs, floating islands, bridge vs. unsupported ceilings, BVH inward raycast min/`p01` wall thickness screen (with small-face fallback), bed-adhesion/CoM stability, multi-part clearance, AMS swap count, material mass/time estimate.
 - **`gate.rs` (Spec-Driven Production Gate & Active Bore Metrology) — not in the crate yet:** Validates an optional declarative `spec.json` contract (`units: "mm"`, target bbox ± tol, expected shells, `min_wall_mm`, `max_overhang_area_pct`, `brim_margin_mm`, declared bores/D-holes with fastener standards, `required_checks`) with deterministic exit codes (`0` pass, `1` requirement failed, `2` invalid contract). Includes active ray probes for declared holes: axial bore-clear & blind-depth probes (ray reach derived from projected mesh extent along the bore axis, never a fixed cap), 4-quadrant material-around breakout checks, median-of-3 jittered radial ring diameter sampling (immune to tessellation-edge leaks), and D-hole flat splitting (`r · cos(φ)`). Reports separate `checked`, `unchecked`, and `exclusions` lists so digital screens are never conflated with physical fit, load, thermal, or shrinkage qualification.
 - **`heatmap.rs`:** Color-coded 4-view diagnostic PNG (`< 4 ms`) by assigning a 5-slot DFM severity palette to `face.mat_id` and calling `sculta_core::render::render_quad_png_bytes` directly (no duplicate renderer).
 - **`orient.rs`:** Auto-orientation solver testing planar face clusters + convex-hull facets against weighted `(overhangs, islands, support_vol, bed_area, z_height, ams_swaps)` in `~15–40 ms`.
 - **`export_3mf.rs`:** Pure-Rust Deflate-compressed `unit="millimeter"` 3MF with `<basematerials>`, `<m:colorgroup>`, Bambu/Orca `Metadata/model_settings.config` + `project_settings.config`, Prusa `Slic3r_PE_model.config`, embedded `256×256` thumbnail, plus mm-scaled `.step`. Supports `--verify-roundtrip` to re-import exported `.3mf`/`.stl` bytes via `sculta_core::import`, re-check topology + mm bbox, and emit a `manifest.json` binding source/spec/output SHA-256 hashes and triangle counts. (The `--verify-roundtrip` re-import audit and `manifest.json` are not implemented yet.)
 
 ### Tier 2 — Print-Native CAD, Splitting & Plate Nesting (~2.8k LOC, 0 new crates)
+
+> *(Not implemented.)* None of the modules named in this tier exist in `crates/sculta-print/src` (checked 2026-12-21): `nest.rs`, `split.rs`, `ops_print.rs` are absent.
 - **SLA Suction-Cup & Trapped-Cavity Detector:** Slice-graph tracking of CW inner loops across `section_z` + enclosed negative shells (`~20–60 ms`), plus **auto-hollow + lowest-Z drain & top vent holes** (`solidify_mesh` + boolean plugs).
 - **Multi-Part & Multi-Plate 2D Nesting (`nest.rs`):** Reuses `uv.rs`'s convex-hull rotating calipers + MaxRects packer (`< 10 ms` for 50 parts), including purge-tower exclusion zones and automatic multi-plate spillover (`plate_1.json`, `plate_2.json`, ...).
 - **Auto-Split Oversized Parts (`split.rs`):** Minimum-cross-section `bisect_mesh` + interlocking **15° dovetail** or **clearance-compensated alignment pin/socket** boolean joints.
@@ -142,6 +145,8 @@ flowchart LR
 - **`@sculta/print` WASM package.**
 
 ### Tier 3 — Slicer CLI Bridge & LAN Fleet Dispatch (opt-in features)
+
+> *(Not implemented.)* `slicer.rs` and `printer_api.rs` are absent from `crates/sculta-print/src`, and `crates/sculta-print/Cargo.toml` declares no `slicer-cli` or `net-lan` features (checked 2026-12-21).
 - **`slicer.rs` (`slicer-cli` feature, 0 extra crates):** Auto-discovers local `orca-slicer`, `BambuStudio`, `prusa-slicer`, or `CuraEngine` via `std::process::Command` to return **exact sliced print time, per-slot AMS grams, purge grams, and layer count**.
 - **`printer_api.rs` (`net-lan` feature, off by default):** Pure-Rust HTTP/1.1 upload & status polling for **Klipper/Moonraker** and **OctoPrint** (plus documented Bambu LAN Developer Mode option).
 - **Closed-Loop Agent Print Workflow:** `sculta eval` → `print_check` (visual heatmap + metrics) → `print_prep` (`orient`, `elephant_chamfer`, `split`) → `print_export` (AMS-ready `.3mf`) → optional headless slicer verification.

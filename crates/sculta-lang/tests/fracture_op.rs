@@ -44,3 +44,30 @@ fn fracture_checks_its_arguments() {
     eval_script(&mut s, Dialect::Pipe, "fracture(box(1,1,1), name=\"b\", n=4, seed=2, at=(0.4,0,0))").unwrap();
     assert!(!frags(&s, "b").is_empty());
 }
+
+#[test]
+fn a_pane_breaks_radially_like_glass() {
+    let mut s = Scene::new();
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "pane = box(1.0, 0.006, 1.2) | mat(\"glass\", color=(0.75,0.86,0.9,0.25))\n\
+         fracture(\"pane\", n=30, seed=2, pattern=\"radial\", at=(0.15,0,0.2))",
+    )
+    .expect("radial fracture must evaluate");
+    let names = frags(&s, "pane");
+    assert!(names.len() >= 15, "{} chunks", names.len());
+    let whole = s.get_part("pane").unwrap();
+    let thick = whole.aabb().size().y;
+    let mut sum = 0.0;
+    for n in &names {
+        let m = s.get_part(n).unwrap();
+        let inv = sculta_core::invariants::MeshInvariants::compute(m);
+        assert!(inv.watertight && inv.non_manifold_edges == 0, "{n} is not closed");
+        // Each piece is a slice through the glass.
+        assert!((m.aabb().size().y - thick).abs() < 1e-9);
+        sum += m.signed_volume();
+    }
+    assert!((sum - whole.signed_volume()).abs() < whole.signed_volume() * 1e-6);
+    assert!(eval_script(&mut s, Dialect::Pipe, "fracture(box(1,1,1), name=\"q\", pattern=\"cubes\")").is_err());
+}

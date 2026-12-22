@@ -38,11 +38,13 @@ sculta spec                                       # Print ~485-token core langua
 sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene | rig | character
 sculta spec --gbnf                                # Print GBNF grammar for constrained decoding
 sculta lint --json script.sculta                   # Deterministic Layer A lint + contact graph
+sculta render --scene --pose run --frames 4 --cols 4 --view front -o sheet.png rig.sculta   # clip frames; --time T,.. instead of --frames; --frame-to rest|union|x0,y0,z0,x1,y1,z1 fixes the camera; --camera cam.json renders one frame
+sculta-gamedev bake-light room.sculta --out room_baked.glb   # separate binary: lights, bounce and AO of a whole room into one atlas (usage: crates/sculta-gamedev/src/main.rs:67)
 
 # Multi-part export/render: ALWAYS pass --scene to include ALL named parts!
 # (Omitting --scene exports ONLY the last-modified part.)
-# --out: .glb, .blend, .obj, .3mf, .stl, or .step
-# --render: --view quad|front|back|right|left|top|iso
+# --out: .glb, .blend, .obj, .3mf, .stl, or .step (.blend needs Blender installed or BLENDER_BIN set)
+# --render: --view quad|front|back|right|left|top|iso|uv
 sculta eval --strict --critique --scene \
   --out scene.glb \
   --render preview.png \
@@ -68,7 +70,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 ## 3. Sculta-Pipe Language Reference
 
 - **Syntax:** `name = expr | op | op` (multi-line `|` supported). Assign edits back to a part, e.g. `plate = plate | cut(tool)`. A standalone mesh becomes `result` only when there are no named parts. Assign mesh lists or use `part = union([...])`.
-- **Comments** start with `#` and run to the end of the line. Use `//` for floor division. Block comments (`/* */`) are unsupported.
+- **Comments** start with `#` and run to the end of the line. Use `//` for floor division. End a line with `\` to continue it (CRLF files too). Block comments (`/* */`) are unsupported.
 - **Parametric helpers:**
   - Persistent scalars across MCP `eval` calls (`m = 2.0`, `h = 8.0`; rolled back by `tx`).
   - Macros: `def name(p1, p2=default) = expr`
@@ -99,13 +101,13 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |
 | `sheet([[(x,y,z), ...], ...], t=0.02)` | Thickened surface through a grid of points (cloth, canopy, curved panel) |
-| `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text |
+| `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text; the font has capitals only (lowercase letters draw as capitals, with a warning) |
 | `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `sculta-server`) |
 
 ### Operations & Selectors
 - **Booleans:** `add(b, at=)`, `cut(b, at=)`, `intersect(b)` — `at=[...]` runs fast batch CSG.
 - **Features:**
-  - `bevel(edges, w, segs=1)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (never guess integer edge indices).
+  - `bevel(edges, w, segs=1)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all`, `between(a, b)` (never guess integer edge indices).
   - `shell(t, open_top=true)` — hollow solid with wall thickness `t`. `open_top` removes the flat top or, if there is none, the smooth up-facing patch at the highest point (a lofted hull's deck under a rising sheer).
   - `subsurf(levels=1, crease=false)` — Catmull-Clark subdivision (`crease=true` preserves sharp rims).
   - `extrude(faces, d)` requires a nonzero distance. Use positive `d` to extend a face or negative `d` to cut a pocket.
@@ -128,17 +130,17 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `mat("name", color=(r,g,b[,a]), metallic=0.0, roughness=0.5, alpha=1.0, emissive=(r,g,b), emissive_strength=1.0, transmission=0.0, ior=1.5, double_sided=false, faces=)` | `color(r,g,b[,a], alpha=)`
     - `mat("wood")` creates a default grey material. Repeat the original arguments to reuse its appearance. Sculta warns if both definitions remain on scene faces.
     - Two definitions under one name keep that name on export (valid glTF, but Blender renames the second `name.001`). For a colour palette, pass or build a distinct name per colour: `def book(c, n) = box(1,1,1) | mat("book_" + n, color=c)` — `+` joins strings and numbers (`"tile_" + i` → `tile_0`).
-    - Colors are display **sRGB** (`0..1`) and automatically converted to linear RGB in glTF `.glb` export (matching Sculta's PNG preview).
+    - Colors are display **sRGB** (`0..1`; values outside are clamped with a warning, so divide 0-255 by 255) and automatically converted to linear RGB in glTF `.glb` export (matching Sculta's PNG preview).
     - Use `alpha=0.25` (or `opacity=0.25` / 4-tuple `color=(1,1,1,0.25)`) for translucent steam/smoke/tinted glass (`alphaMode: "BLEND"` in `.glb`), `transmission=0.85, ior=1.33` for refractive water/glass (`KHR_materials_transmission`), and `emissive=(1.0, 0.78, 0.45), emissive_strength=2.0` for glowing lamps/shoji/screens.
   - `del("name")` — remove a named part from the scene.
   - `section(part, z)` — returns 2D cross-section loop count & area at plane `Z`.
-  - `clearance(a, b)` — returns exact minimum 3D distance between parts `a` and `b`.
+  - `clearance(a, b)` — exact minimum 3D distance between parts `a` and `b` (`min_dist`; reports `INTERSECTING` with `min_dist=0` when they overlap, plus `aabb_gap`).
 - **Advanced Topics (load via `sculta spec --topic <name>` or MCP `inspect({ topic })`):**
-  - `deform`: `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"|"twist"|"taper"|"curve"|"lattice", ...)`
+  - `deform`: `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"|"twist"|"taper"|"curve"|"lattice"|"noise", ...)`
   - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
   - `uv` covers `smooth(angle=35)`, `flat()`, `unwrap()`, `tangents()`, `vcolor(color=(0.2,0.5,0.8))` (GLB `COLOR_0`) and `decimate(ratio=)`.
-  - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
-  - `fracture("part", n=8, seed=, inner=(r,g,b), at=, grain=, stretch=)`: watertight Voronoi chunks `part_frag{i}` (group `part_frags`) for game destruction; cut faces tagged `inner`
+  - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`, `retopo(faces=, iterations=, crease=, quads=, loops=)`
+  - `fracture("part", n=8, seed=, inner=(r,g,b), at=, grain=, stretch=, pattern="voronoi"|"radial")`: watertight Voronoi chunks `part_frag{i}` (group `part_frags`) for game destruction; cut faces tagged `inner`; `pattern="radial"` breaks a pane like glass around `at`
   - `character`: `blend([...], k=)`, `offset(d, clip=, round=)`, `paint(shape, at=, size=, mat=)`, `bind(part, "all", smooth=)` — see `examples/cute_camper.sculta`
   - `scene` covers parent nodes (`part | group("roof/panels")`), `pivot("base")` and copies sharing one mesh (`inst(_tile, at=[(0,0,0),(2,0,0)], group="roof/panels")`). Export all copies with `--scene` / `scene: true` across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
 

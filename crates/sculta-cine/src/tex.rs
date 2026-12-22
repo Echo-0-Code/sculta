@@ -62,6 +62,12 @@ impl Mipped {
         crate::math::lerp(a, b, fy)
     }
 
+    /// The one full-resolution texel under `uv`, unblended.
+    pub fn nearest(&self, uv: [f32; 2]) -> V3 {
+        let img = &self.levels[0];
+        img.px[texel(uv, img.w, img.h)]
+    }
+
     /// Sample at `lod` (0 = full resolution), blending the two nearest levels.
     pub fn sample(&self, uv: [f32; 2], lod: f32) -> V3 {
         let max = (self.levels.len() - 1) as f32;
@@ -74,6 +80,12 @@ impl Mipped {
         }
         crate::math::lerp(c0, Self::bilinear(&self.levels[l0 + 1], uv[0], uv[1]), t)
     }
+}
+
+/// Index of the texel of a `w` x `h` image that `uv` falls in, wrapped as in [`Mipped::sample`].
+fn texel(uv: [f32; 2], w: usize, h: usize) -> usize {
+    let at = |t: f32, n: usize| (((t - t.floor()) * n as f32) as usize).min(n - 1);
+    at(1.0 - uv[1], h) * w + at(uv[0], w)
 }
 
 /// Channels of a [`Packed`] texel, in order.
@@ -153,6 +165,16 @@ impl Packed {
             self.bilinear(l0, uv[0], uv[1], &mut c, 1.0 - t);
             self.bilinear(l0 + 1, uv[0], uv[1], &mut c, t);
         }
+        Self::unpack(maps, &c)
+    }
+
+    /// As [`Mipped::nearest`], for all the maps at once.
+    fn nearest(&self, maps: &PbrMaps, uv: [f32; 2]) -> Sample {
+        let (w, h, px) = &self.levels[0];
+        Self::unpack(maps, &px[texel(uv, *w, *h)].map(|v| v as f32 / 65535.0))
+    }
+
+    fn unpack(maps: &PbrMaps, c: &[f32; CH]) -> Sample {
         Sample {
             base: Some([c[0], c[1], c[2]]),
             roughness: maps.roughness.as_ref().map(|_| c[3]),
@@ -239,7 +261,19 @@ impl PbrMaps {
         if let Some(p) = &self.packed {
             return p.sample(self, uv, lod);
         }
-        let one = |m: &Option<Mipped>| m.as_ref().map(|m| m.sample(uv, lod));
+        self.each(|m| m.sample(uv, lod))
+    }
+
+    /// Every map's full-resolution texel under `uv`, unblended.
+    pub fn nearest(&self, uv: [f32; 2]) -> Sample {
+        match &self.packed {
+            Some(p) => p.nearest(self, uv),
+            None => self.each(|m| m.nearest(uv)),
+        }
+    }
+
+    fn each(&self, read: impl Fn(&Mipped) -> V3) -> Sample {
+        let one = |m: &Option<Mipped>| m.as_ref().map(&read);
         Sample {
             base: one(&self.base),
             roughness: one(&self.roughness).map(|c| c[0]),

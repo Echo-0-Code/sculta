@@ -4,8 +4,10 @@
 use crate::collider::GeneratedCollider;
 use crate::engine::{GameEngine, SocketSpec};
 use crate::pack_glb::{compile_game_mesh, compile_game_scene, CompileOptions, CompileReport};
-use crate::qa::{audit_game_mesh, audit_game_scene, GameQaReport, QaOptions};
-use crate::{load_game_path, GameError, LoadedGameInput, Result};
+use crate::qa::{audit_game_glb, GameQaReport, QaOptions};
+use crate::{
+    audit_loaded_input, is_glb_path, load_game_path, GameError, LoadedGameInput, Result,
+};
 use sculta_core::math::Vec3;
 use sculta_core::Scene;
 use serde::{Deserialize, Serialize};
@@ -337,9 +339,12 @@ fn process_one_batch_item(path: &Path, out_dir: &Path, opts: &BatchOptions) -> B
 
     let qa_report = if opts.run_qa {
         let qopts = QaOptions::for_engine(opts.compile_template.engine);
-        match &loaded {
-            LoadedGameInput::Mesh(m) => audit_game_mesh(m, &qopts).ok(),
-            LoadedGameInput::Scene(sc) => audit_game_scene(sc, &qopts).ok(),
+        if is_glb_path(path) {
+            std::fs::read(path)
+                .ok()
+                .and_then(|bytes| audit_game_glb(&bytes, &qopts).ok())
+        } else {
+            audit_loaded_input(&loaded, &qopts).ok()
         }
     } else {
         None

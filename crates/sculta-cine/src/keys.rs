@@ -78,6 +78,9 @@ fn global(r: &Renderer) -> u64 {
     for p in &r.scene.posed {
         h.u64(p.rig.hash);
     }
+    if s.texture_filter != "linear" {
+        h.text(&s.texture_filter);
+    }
     if !s.particles.is_empty() {
         h.text(&format!("{:?}", s.particles));
     }

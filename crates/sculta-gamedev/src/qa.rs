@@ -368,7 +368,42 @@ pub fn audit_game_mesh(mesh: &PolyMesh, opts: &QaOptions) -> Result<GameQaReport
     })
 }
 
-/// Run the 8-check Game-Readiness QA Gate across all parts of a Sculta `Scene`.
+/// Collider part suffixes; same list as `light.rs::is_collider` (kept in sync by hand).
+const COLLIDER_SUFFIXES: [&str; 6] = [
+    "-col",
+    "-colonly",
+    "-convcolonly",
+    "_col",
+    "_colonly",
+    "_convcolonly",
+];
+
+/// True for collider parts (`*_col`, `*-colonly`, `*-convcolonly`, `UCX_*`). They duplicate render
+/// geometry, so the gate must not count them.
+#[must_use]
+pub fn is_collider_part(name: &str) -> bool {
+    name.to_ascii_uppercase().starts_with("UCX_")
+        || COLLIDER_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+/// True for LOD levels above 0 (`*_LODn`, n > 0): lower-detail copies of LOD0.
+#[must_use]
+pub fn is_lod_part(name: &str) -> bool {
+    name.rsplit('_')
+        .next()
+        .and_then(|suffix| suffix.strip_prefix("LOD"))
+        .and_then(|level| level.parse::<u32>().ok())
+        .is_some_and(|level| level > 0)
+}
+
+/// Render geometry the gate audits: neither a collider nor a LOD above 0.
+#[must_use]
+pub fn is_render_part(name: &str) -> bool {
+    !is_collider_part(name) && !is_lod_part(name)
+}
+
+/// Run the 8-check Game-Readiness QA Gate across the render parts of a Sculta `Scene`.
+/// Collider and LOD>0 parts are excluded, as in [`audit_game_glb`].
 pub fn audit_game_scene(scene: &Scene, opts: &QaOptions) -> Result<GameQaReport> {
     let names = scene.part_names();
     if names.is_empty() {
@@ -377,8 +412,31 @@ pub fn audit_game_scene(scene: &Scene, opts: &QaOptions) -> Result<GameQaReport>
         ));
     }
     let mut refs = Vec::with_capacity(names.len());
-    for n in &names {
+    for n in names.iter().filter(|n| is_render_part(n)) {
         refs.push(scene.get_part(n)?.as_ref());
+    }
+    if refs.is_empty() {
+        return Err(GameError::InvalidGeometry(
+            "cannot run QA check: scene has only collider/LOD parts".into(),
+        ));
+    }
+    let merged = merge_parts_non_boolean(&refs);
+    audit_game_mesh(&merged, opts)
+}
+
+/// Run the 8-check QA Gate on a GLB, auditing only its render parts (LOD0 and non-collider nodes).
+/// Collider nodes and LOD>0 nodes are left out of the watertight, non-manifold and triangle counts.
+pub fn audit_game_glb(glb: &[u8], opts: &QaOptions) -> Result<GameQaReport> {
+    let parts = sculta_core::import::read_glb_parts(glb, None).map_err(GameError::Import)?;
+    let refs: Vec<&PolyMesh> = parts
+        .iter()
+        .filter(|(name, _)| is_render_part(name))
+        .map(|(_, mesh)| mesh)
+        .collect();
+    if refs.is_empty() {
+        return Err(GameError::InvalidGeometry(
+            "cannot run QA check: GLB has no render parts (only colliders/LODs)".into(),
+        ));
     }
     let merged = merge_parts_non_boolean(&refs);
     audit_game_mesh(&merged, opts)

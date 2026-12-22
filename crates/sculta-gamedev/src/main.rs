@@ -8,7 +8,7 @@
 
 use sculta_gamedev::TextureSet;
 use sculta_gamedev::{
-    audit_game_mesh, audit_game_scene, batch_compile_paths, build_asset_manifest,
+    audit_game_path_or_inline, batch_compile_paths, build_asset_manifest,
     compile_game_mesh, compile_game_scene, generate_colliders_capped, generate_godot_tscn,
     generate_lod_chain, load_game_path_or_inline, mcp, parse_variant_spec, relative_resource_path,
     split_kit_scene, AoMode, BakeOptions, BatchOptions, ColliderKind, CompileOptions, GameEngine,
@@ -69,7 +69,9 @@ fn print_help() {
          \x20 sculta-gamedev lods <input> [--engine ...] [--ratios 0.5,0.25] [--out <file.glb>] [--json]\n\
          \x20 sculta-gamedev collider <input> [--engine ...] [--kind decomp|hull|box|sphere|capsule]\n\
          \x20                          [--max-hulls N] [--out <file.glb>] [--json]\n\
-         \x20 sculta-gamedev --mcp                        Run stdio JSON-RPC 2.0 MCP server\n",
+         \x20 sculta-gamedev rigged <script.sculta> --out <file.glb> [--tscn <file.tscn>] [--name N]\n\
+         \x20                          (skinned GLB from bone()/bind() script; prints JSON report)\n\
+         \x20 sculta-gamedev --mcp                       Run stdio JSON-RPC 2.0 MCP server\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -180,18 +182,7 @@ fn run_check(args: &[String]) -> ExitCode {
     }
     opts.require_grounded = require_grounded;
 
-    let (loaded, _) = match load_game_path_or_inline(input) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let report = match loaded {
-        LoadedGameInput::Mesh(m) => audit_game_mesh(&m, &opts),
-        LoadedGameInput::Scene(s) => audit_game_scene(&s, &opts),
-    };
-    let report = match report {
+    let report = match audit_game_path_or_inline(input, &opts) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: {e}");

@@ -9,6 +9,7 @@ Authoritative specification for Sculta's two modeling dialects, semantic selecto
 - **Export target**: The last assigned or modified part exports by default unless a specific `part` or multi-part `scene` export/render (`scene: true` / `--scene` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, or `.svg`) is requested.
 - **Variables & scope**: Scalar variables persist across stateful `eval` calls (such as MCP sessions) and roll back with `tx`. Mesh variables prefixed with `_` (for example `_tmp = ...`) stay local to the script and do not pollute `scene.parts` or `scene: true` exports. Use `del("name")` to delete a named part from `scene.parts`.
 - **Comments** start with `#` and run to the end of the line in both dialects. Put one on its own line or after a statement such as `base = box(4, 2, 0.4)  # plate`. Sculta-Pipe keeps a quoted `#` as text, uses `//` for floor division and rejects `/* */` comments.
+- **Line continuation**: a `\` as the last character of a line joins it to the next line. It works with LF and CRLF endings, as in `p = box(2,2,2) \` followed by `  | move(5,0,0)`; both give the same part (`crates/sculta-lang/src/pipeline.rs:86-95`). A line that starts with `|` also continues the previous pipeline without a backslash.
 - **Undo and rollback** apply to the session. A successful edit creates one undo step for the entire `eval_script` call. Read-only queries and checkpoints leave the undo stack unchanged. If a statement fails or violates strict invariants, Sculta restores the previous geometry, scalar variables, units and history. To return to a point within a script, use `checkpoint("x")` before editing and `rollback("x")` to restore it. In Compact, use `ckpt x` and `rb x`.
 
 ## Dialects
@@ -85,6 +86,38 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 
 > **`on(base, gap=0)` is a Z-only, absolute placement.** It sets the part's lowest point to `base`'s highest point plus `gap`, and leaves the part's own X/Y untouched — it does **not** centre the part on `base`. Chain `| move(x, y, 0)` afterwards to offset or centre it. Because the placement is absolute, a part authored at `z=100` and one authored at `z=-100` land in the same place.
 
+### Operators not listed above
+
+Each form below ran under `sculta eval --strict` (binary 0.4.6) unless its row says it came from code or spec text.
+
+| Operator | Form | Notes |
+| --- | --- | --- |
+| `sheet` | `sheet(rows, thickness=0.1)` | A grid of `(x,y,z)` points, one list per row, closed into a thin solid. Two rows of two points gave 8 vertices, 6 faces and `WT=ok`. |
+| `hull` | `part \| hull()` | Convex hull of the part. `icosphere(1, subdiv=2) \| hull()` gave `tags: hull(320)` with `WT=ok`. |
+| `retopo` | `part \| retopo(faces=2000, iterations=6, crease=40, quads=false, loops=)` | Rebuilds to a triangle budget on the original surface. `box(2,2,2) \| retopo(iterations=1)` reported `12 -> 2000 triangles`. |
+| `blend` | `part \| blend(other, k=0.05, radius=, smooth=, voxel_size=0)` | Blends solids through a signed distance field. `k` defaults to 0.05 (`crates/sculta-lang/src/pipeline.rs:5285`). `sphere(1) \| blend(sphere(1, at=(1.5,0,0)), k=0.3)` gave one part, `WT=ok`, spanning x -1.00 to 2.50. |
+| `offset` | `part \| offset(d, clip=, round=, voxel_size=)` | Offsets a closed part by `d` through an SDF. `sphere(1) \| offset(0.2)` gave bounds of ±1.20 with `WT=ok`. |
+| `paint` | `part \| paint("dot", at=, dir=, up=, size=, color=)` | Surface decals, tagged `paint`. Shapes are `dot`, `oval`, `ring`, `stroke`, `arc` and `polygon`; `stroke` takes `points=[(u,v), ...]` and `width=`. `dot` and `stroke` ran with `WT=ok`. |
+| `vcolor`, `bake_color` | `part \| vcolor(color=, low=, high=, axis=z, sun=, shadow=, ambient=, steps=, ao=, faces=, multiply=)` | Per-corner vertex colours. `low=` and `high=` must be given together: `vcolor(low=(0,0,0))` errors. `bake_color` is the same arm (`pipeline.rs:5224`). `bake_color(sun=(0,0,1), shadow=(0.2,0.2,0.2), ambient=0.3, steps=2, ao=0.5)` ran. |
+| `lod` | `part \| lod(ratio=0.5)` | Alias of `decimate` (`pipeline.rs:3357`). `box(2,2,2) \| lod(ratio=0.5)` gave 5 vertices. |
+| `decal_anchor` | `decal_anchor("part", name=, size=(w,h), at=(x,y,z), normal=, up=, mode=)` | Statement form. `size` takes a tuple: `size=0.5` in the pipe form is rejected. `decal_anchor("p", name="dec", size=(0.5,0.5), at=(0,0,1), normal=(0,0,1))` ran. |
+| `uv_project` | `part \| uv_project(rect=(u0,v0,u1,v1), faces="top", project="planar", axis=, rotate=, flip=, fit=)` | Puts chosen faces into a UV rectangle. `box(2,2,2) \| uv_project(rect=(0,0,1,1), faces="top", project="planar")` ran. `project` also takes `box` or `cylinder` (spec text in `crates/sculta-lang/src/lib.rs`, topic `uv`). |
+| `inst` | `inst(proto, at=[(x,y,z), ...], rot=, scale=, group=, name=)` | Placed copies of one part. `inst(b, at=[(0,0,0),(2,0,0)], name="peg")` reported `instances: 2 (1 proto: peg x2)`. The prototype must be a mesh variable: `inst("p", ...)` is rejected with `expected mesh`. |
+| `marker` | `marker("name", at=(x,y,z), rot=(rx,ry,rz))` | Statement. Ran without error (`pipeline.rs:3331`). |
+| `collider` | `collider("part", n=4, name=)` | Statement. Splits a part into up to `n` convex hulls named `part_0_convcolonly`, `part_1_convcolonly`, and so on; `n` is 1 to 64. `collider("p", n=2)` produced `p_0_convcolonly` and `p_1_convcolonly`. A mesh (not a part name) needs `name=`. |
+| `fracture` | `fracture("part", n=8, seed=0, name=, inner=, inner_roughness=, at=, grain=, stretch=, pattern="voronoi"\|"radial")` | Statement, not a pipe op: `box(2,2,2) \| fracture(...)` is rejected as an unknown op. Splits the part into Voronoi chunks (`pattern="radial"` breaks a pane like glass) `part_frag0`, `part_frag1`, ... with their own inner material. `fracture("rock", n=6, seed=1)` gave 7 parts. `n` is a whole number from 2 to 64 (`crates/sculta-core/src/fracture.rs:19`). A mesh needs `name=`. |
+| `features` | `features(mesh)` | Query: compact CAD facts (planes, symmetry, wall thickness). `features(p)` on a box printed `sym=XYZ wall_min=2.000`. A part name string is rejected with `expected mesh`. |
+
+The rig operators (`bone`, `bind`, `pose`, `key`, `spin`, `reach`, `limit`, `weight`, `spring`) are listed in the topic table as `rig`.
+
+### Behaviour notes and other commands
+
+- **Colour, alpha, metallic and roughness are 0..1.** `mat()` and `color()` take colour and alpha in 0..1, not 0-255. An out-of-range value warns and is clamped (`pipeline.rs:4616` for `mat`, `:4727` for `color`, `:4628` for `metallic` and `roughness`). `box(2,2,2) | mat("x", color=(255,0,0))` warns `colour/alpha [255.0, 0.0, 0.0, 1.0] outside 0..1 is clamped; colour channels are 0..1, divide 0-255 values by 255`. `mat("x", metallic=1.4, roughness=-0.2)` warns once for each value.
+- **`text3d` warns about lowercase.** `text3d("Hello")` warns `lowercase letters in "Hello" are drawn as capitals (the built-in font has capitals only)` (`pipeline.rs:3722-3726`). `text3d("HELLO")` gives no such warning.
+- **`deform("bend")` keeps each shell's orientation.** `deform_simple` records each shell's signed volume before and after the bend and flips any shell whose sign changed (`crates/sculta-core/src/deform.rs:1132-1135`, `:1215-1221`). `box(1,1,6) | add(box(1,1,6, at=(3,0,0))) | deform("bend", axis="z", angle=90)` has two shells, both positive, with `vol=11.923`, about twice the single-shell `5.962`.
+- **`cut()` with an axis-aligned box.** If the operand is watertight and the cut box is a closed box that is wider than the operand on two axes and crosses one face of it, `cut` uses the same exact half-space clip as `bisect` (`crates/sculta-core/src/remesh.rs:824-860`, called from `crates/sculta-lang/src/pipeline.rs:4271`). Any other case uses the general Boolean. `box(4,4,4) | cut(box(6,6,2, at=(0,0,2)))` and `box(4,4,4) | bisect(normal=(0,0,1), offset=1.0)` return the same part, `V=12 F=20 vol=48` with `bisect_cap` tags.
+- **bake-light (`sculta-gamedev`).** `sculta-gamedev bake-light room.sculta --out room_baked.glb --png atlas.png` bakes lighting and ambient occlusion into a UV atlas. `--bounces N` counts diffuse bounces as Cycles does: default 4, range 1 to 16 (`crates/sculta-gamedev/src/light.rs:54-56`, `:84`, `:757`; usage text in `crates/sculta-gamedev/src/main.rs:739`). `--bounces 1` gives the old one-bounce result (commit `97ab5b9`). The gamedev binary is not in the scratch build, so this command was not run here.
+
 ## Group origins in scene GLBs
 
 ```text
@@ -133,11 +166,12 @@ Query via `sculta spec --topic <name>`, `npx sculta-3d spec --topic <name>`, `GE
 
 | Topic | Aliases | Exposed operators / behavior |
 | --- | --- | --- |
-| `deform` | `deform` | `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"\|"twist"\|"taper", axis=, angle=, factor=, subdivs=)`, `deform("curve", path=, axis=)`, `deform("lattice", corners=[8 Vec3 points in (x,y,z) bit order])` |
+| `deform` | `deform` | `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"\|"twist"\|"taper", axis=, angle=, factor=, subdivs=)`, `deform("curve", path=, axis=)`, `deform("lattice", corners=[8 Vec3 points in (x,y,z) bit order])`, `deform("noise", amount=0.2, scale=1, octaves=4, seed=0)` (pushes vertices along their normals; subdivide first, as in `box(2,2,2) | subdiv(1) | deform("noise", amount=0.1, scale=1, octaves=2, seed=3)`, which runs with `WT=ok`) |
 | `curves` | `curves` | `bezier([(x,y,z), ...], segs=24)`, `nurbs([(x,y,z), ...], degree=3, segs=32, weights=)`, `extrude2d(outer, z0, z1, holes=...)`, `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` |
 | `uv` | `uv`, `normals` | `smooth(angle=35, weighted=true)`, `flat()`, `unwrap(angle=45, margin=0.01)`, `decimate(ratio=0.5, faces=)` |
 | `remesh` | `remesh` | `remesh(voxel_size=0.0)` (`0` = auto `diag/28`), `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)`, `load("path.glb\|obj\|stl", yup=)` |
 | `scene` | `scene` | Multi-object scene graph export & rendering (`--scene` in CLI, `scene: true` in MCP `export` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, and `.svg`, `exportSceneBytes(format)` in JS/TS); `_`-prefixed locals and `del("name")`. |
+| `rig` | `rig` | Skeleton and animation: `bone("Name", "Parent", (hx,hy,hz), (tx,ty,tz))`, `bind("part", "Bone" \| ["A","B"] \| "all", smooth=12)` (`"all"` seeds weights on the nearest bone and smooths them over the surface), `bind("part", from="body")` for clothing, `pose`, `key`, `spin`, `reach`/`reach_key`, `limit`, `weight`, `spring`. Full text: `sculta spec --topic rig`. Ran OK with bones defined: `bone`, `bind("p", "all", smooth=12)`, `bind("p", ["root","arm"])`, `pose`, `spin`, `limit`. |
 
 ## Invariant metrics (`MeshInvariants`)
 
@@ -174,8 +208,8 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 | Binary / ASCII STL | `.stl` | Yes (`load()`, `inspect`) | Yes (binary `.stl`) | Raw model units (format has no unit field) | Triangulated mesh; supports combined `--scene` / `scene: true`. |
 | STEP AP214 | `.step`, `.stp` | No in core (opt-in `sculta-cad` crate) | Yes (`--out`, `--scene`) | Declares model unit in header | Lifts analytic B-Rep surfaces (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) with exact analytic edges on tagged primitives/booleans, and falls back to watertight planar facets (`PLANE` faces) on untagged, imported, or deformed meshes; supports multi-solid `--scene` / `scene: true`. |
 | 3D Manufacturing Format | `.3mf` | No | Yes (`--out`, `--scene`) | Declares `model/@unit` | Ready for modern 3D-printing slicers; supports multi-object `--scene` / `scene: true`. |
-| PNG preview | `.png` | No | Yes (`--render`, `sculta render`) | Scale-invariant framed view | Pure-Rust software rasterizer (4-view `quad` default; single views `front\|back\|right\|left\|top\|iso`); supports `--scene` / `scene: true`. |
-| SVG blueprint | `.svg` | No | Yes (`--draw`, `sculta draw`) | Dimensioned in model units | 3-view orthographic engineering drawing; supports `--scene` / `scene: true`. |
+| PNG preview | `.png` | No | Yes (`--render`, `sculta render`; `-o out.png` also writes it) | Scale-invariant framed view | Pure-Rust software rasterizer (4-view `quad` default; single views `front\|back\|right\|left\|top\|iso`); supports `--scene` / `scene: true`. |
+| SVG blueprint | `.svg` | No | Yes (`--draw`, `sculta draw`; `-o out.svg` is rejected, so use `--draw`) | Dimensioned in model units | 3-view orthographic engineering drawing; supports `--scene` / `scene: true`. |
 | Blender scene | `.blend` | No | Yes (CLI & MCP via local Blender bridge) | Scaled to meters via `.glb` bridge | Export-only: invokes a local Blender executable (`BLENDER_BIN` or `blender` on `PATH`) to import Sculta's `.glb` and save `.blend`; Sculta does not read existing `.blend` files. |
 | Autodesk FBX | `.fbx` | No | No | — | Not supported directly; convert to or from `.glb` in Blender or your DCC tool. |
 

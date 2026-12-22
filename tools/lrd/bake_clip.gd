@@ -48,8 +48,11 @@ func _initialize() -> void:
 
 
 ## Finds the nodes to record, again each frame: scenes build parts in `_ready` or later.
+## The root itself is a candidate too: its transform is recorded under the track path ".".
 func _scan() -> void:
-	for n: Node in _root.find_children("*", "Node3D", true, false):
+	var found: Array[Node] = [_root]
+	found.append_array(_root.find_children("*", "Node3D", true, false))
+	for n: Node in found:
 		if n is Skeleton3D:
 			var sk: Skeleton3D = n as Skeleton3D
 			if not _skeletons.has(sk):

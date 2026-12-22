@@ -23,7 +23,7 @@ npx sculta-3d eval --unit mm --out enclosure.3mf enclosure.sculta
 ## Verify how each exporter handles your declared unit
 
 - `.3mf`: embeds `model/@unit` (`millimeter`, `meter`, `centimeter`, `micron`, `inch`, or `foot`) so slicers open the part at true physical scale.
-- `.step`: declares the model length unit inside the STEP AP214 header.
+- `.step`: declares the model length unit in the data section, as a `LENGTH_UNIT` entity such as `SI_UNIT(.MILLI.,.METRE.)` for `mm`.
 - `.glb`: automatically scales vertex positions by `unit.meters_per_unit()` because the glTF 2.0 specification requires meters (and converts Z-up to glTF Y-up).
 - `.svg`: labels orthographic dimension callouts, size, and volume with your declared unit symbol (`mm`, `in`, `m`, etc.).
 - `.stl` and `.obj`: have no standard unit metadata field and are written in raw model units.
@@ -50,7 +50,7 @@ sculta eval --strict --out clean.glb --render preview.png cleanup.sculta
 
 - **Give an open sheet or shell real wall thickness**: run `solidify(0.1)` to turn an open surface into a closed solid (`WT=ok NM=0 B=0`).
 - **Heal open holes or multi-shell scans with interior volume**: run `remesh(voxel_size=0.08)` (pure-Rust Surface Nets voxel remesh) to produce a watertight solid before downstream booleans. Zero-thickness flat sheets need `solidify(t)` first.
-- **Cut a flat base or split a closed model in half**: run `bisect(normal=(0, 0, 1), offset=0.0, clear_inner=false)` to slice a solid with a watertight planar cap. If an existing opening survives the cut, the clipped mesh stays uncapped. Use `--no-strict` to inspect open surfaces.
+- **Cut a flat base or split a closed model in half**: run `bisect(normal=(0, 0, 1), offset=0.0, clear_inner=false)` to slice a solid with a watertight planar cap. The part on the far side of the plane is removed: `offset=0.0` on a box from z=-1 to 1 leaves z at or below 0. If an existing opening survives the cut, the clipped mesh stays uncapped. Use `--no-strict` to inspect open surfaces.
 - **Reduce triangle count for real-time engines**: run `decimate(ratio=0.5)` or `decimate(faces=2000)` (Link-Condition QEM reduction that preserves `WT=ok NM=0`).
 - **Generate clean UVs and shading normals**: run `unwrap(angle=45, margin=0.01)` followed by `smooth(angle=35, weighted=true)`.
 

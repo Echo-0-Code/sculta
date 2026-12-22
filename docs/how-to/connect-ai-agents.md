@@ -58,6 +58,7 @@ Expected result: two JSON-RPC response lines where `id: 2` lists `eval`, `inspec
    - `{"topic": "uv"}` (alias `"normals"`): `smooth`, `flat`, `unwrap`, `decimate`.
    - `{"topic": "remesh"}`: `remesh`, `bisect`, `load`.
    - `{"topic": "scene"}`: multi-part scene export & rendering (`export(..., scene: true)` for `.glb`, `.blend`, `.png`, and `.svg`), `_tmp` locals, and `del("name")`.
+   - `{"topic": "rig"}`: on the native `sculta-mcp` only; the npm build answers `unknown spec topic 'rig'`. The `character` topic (soft characters, clothing shells) is only in the CLI's `sculta spec --topic character`.
 4. **Preview once and export:** Call `export` with `{"path": "preview.png", "scene": true, "size": 512}` (or `{"path": "blueprint.svg", "scene": true}`) to visually verify all named scene parts together with their materials — no dummy boolean-merged assembly needed — then export the final asset (`{"path": "model.glb"}`, `{"path": "model.blend"}`, or `{"path": "scene.glb", "scene": true}`).
 
 ## Option B: Drive Sculta from a shell-capable agent or VM (`boat.dev`, E2B, Modal)

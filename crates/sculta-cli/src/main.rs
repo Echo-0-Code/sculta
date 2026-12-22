@@ -36,6 +36,8 @@ const SHOT_HELP: &str = r#"OPTIONS:
   --changed            Skip frames whose inputs are unchanged and whose file exists
                        (per-frame keys are kept in a keys file beside the frames)
   --draft              2 samples and shadow maps of at most 1024, for look checks
+  --nearest            Hard-edged texels instead of smoothed ones, for pixel-art textures
+                       (as "texture_filter": "nearest" in the shot file)
   --timings            CPU time per stage (shadows, raster, ao, shade, ...), per frame and on average
   --compare PATTERN    After rendering, PSNR, worst pixel and share of pixels >4 levels off
                        against the same frame of PATTERN
@@ -44,7 +46,8 @@ SHOT FILE KEYS (docs/shot.md):
   width height fps frames root background models groups cameras cull
   world lights shadows materials post samples shutter ao fog
   shading              "adaptive" (default): reuse a spot's colour across sub-frames once they agree;
-                       "full": shade every sub-frame (exact, slower; use it for references)"#;
+                       "full": shade every sub-frame (exact, slower; use it for references)
+  texture_filter       "linear" (default) or "nearest" (hard-edged texels, for pixel art)"#;
 
 const POSE_OPTIONS: &str = "[--rig rig.json] [--pose NAME|FILE[,..]] [--time T[,..] | --frames N] [--cols N] [--frame-to rest|union|BOX]";
 const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso|uv]";
@@ -62,7 +65,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
-        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--timings] [--compare PATTERN]".into(),
+        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--compare PATTERN]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -666,12 +669,17 @@ fn main() {
                 i += 2;
             }
             "--pivot" => {
-                if option_value(&args, i).is_none() {
+                let Some(raw) = option_value(&args, i) else {
                     eprintln!("ERR: --pivot requires value (origin|center|base)");
                     process::exit(2);
-                }
-                export_settings.pivot = sculta_core::Pivot::parse(&args[i + 1]).unwrap_or_else(|e| {
-                    eprintln!("ERR: {e}");
+                };
+                // The flag is a scene-wide default (usage: "for every part"), so it takes only named modes.
+                // A point pivot is per part in the script (pipeline.rs: `part | pivot((x, y, z))`).
+                export_settings.pivot = sculta_core::Pivot::parse(raw).unwrap_or_else(|_| {
+                    eprintln!(
+                        "ERR: --pivot takes origin|center|base, got '{raw}'. \
+                         A point pivot is per part in the script: `part | pivot((x, y, z))`"
+                    );
                     process::exit(2);
                 });
                 i += 2;
