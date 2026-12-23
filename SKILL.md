@@ -148,7 +148,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 
 240 CC0 humanoid clips (walks, runs, idles, combat, bows, spells, tools, sitting, swimming, deaths) are built in. Do not key a walk or a sword swing by hand; take the nearest clip and edit it.
 
-```sculta
+```python
 # after the bones of a humanoid (names: Hips, Spine, Head, LeftUpperArm, LeftLowerArm, LeftUpperLeg ...)
 motion("walk", "kaykit/Walking_A")                             # retargeted to this rig's size and rest pose
 motion("carry", "ual1/Walk", bones="lower")                    # layer: legs from one clip...
