@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers outside #[test] functions unwrap too")]
 
-use sculta_core::Scene;
+use sculta_core::{GameReady, Scene};
 use sculta_lang::{eval_script_typed, Dialect};
 use serde_json::Value;
 
@@ -209,5 +209,123 @@ fn spin_writes_two_keys_from_rpm_or_turns() {
     ] {
         let mut s = Scene::new();
         assert!(eval_script_typed(&mut s, Dialect::Pipe, &format!("{PROP}{bad}\n")).is_err(), "{bad}");
+    }
+}
+
+/// Every named node's place in the scene, Y-up metres (joints and markers here are not scaled,
+/// and only leaves are turned).
+fn world(json: &Value, name: &str) -> [f64; 3] {
+    let nodes = json["nodes"].as_array().unwrap();
+    let mut at = nodes.iter().position(|n| n["name"] == name).unwrap();
+    let mut sum = [0.0; 3];
+    loop {
+        for (s, t) in sum.iter_mut().zip(nodes[at]["translation"].as_array().into_iter().flatten()) {
+            *s += t.as_f64().unwrap();
+        }
+        let parent = nodes.iter().position(|n| n["children"].as_array().is_some_and(|c| c.iter().any(|i| *i == at)));
+        let Some(p) = parent else { return sum };
+        at = p;
+    }
+}
+
+#[test]
+fn game_ready_joins_bound_parts_into_one_mesh_material_and_texture() {
+    let scene = scene(&format!("{PARTS}{RIG}"));
+    let parts = scene.export_rigged_glb(&scene.rig).unwrap();
+    let game = scene.export_rigged_glb_with(&scene.rig, Some(&GameReady { atlas_size: 256, roughness_map: false })).unwrap();
+    assert_eq!((game.bones, game.clips), (parts.bones, parts.clips));
+    assert_eq!(game.unbound, ["base"]);
+    let ((pj, pb), (json, bin)) = (chunks(&parts.bytes), chunks(&game.bytes));
+    assert_eq!(json["buffers"][0]["byteLength"].as_u64().unwrap() as usize, bin.len());
+
+    // One skinned mesh; the unbound part stays as it was, with its own material.
+    let skinned: Vec<&Value> = json["nodes"].as_array().unwrap().iter().filter(|n| !n["skin"].is_null()).collect();
+    assert_eq!(skinned.len(), 1);
+    assert!(json["nodes"].as_array().unwrap().iter().all(|n| n["name"] != "arm" && n["name"] != "tip"));
+    assert!(node(&json, "base")["skin"].is_null());
+    assert_eq!(json["meshes"].as_array().unwrap().len(), 2);
+    let materials = json["materials"].as_array().unwrap();
+    assert_eq!(materials.iter().map(|m| m["name"].as_str().unwrap()).collect::<Vec<_>>(), ["stone", "Character"]);
+    let prims = json["meshes"][skinned[0]["mesh"].as_u64().unwrap() as usize]["primitives"].as_array().unwrap();
+    assert_eq!(prims.len(), 1);
+    assert_eq!(prims[0]["material"], 1);
+
+    // One PNG of the size asked for.
+    assert_eq!((json["textures"].as_array().unwrap().len(), json["images"].as_array().unwrap().len()), (1, 1));
+    let view = &json["bufferViews"][json["images"][0]["bufferView"].as_u64().unwrap() as usize];
+    let png = &bin[view["byteOffset"].as_u64().unwrap() as usize..];
+    assert_eq!(&png[1..4], b"PNG");
+    assert_eq!((&png[16..20], &png[20..24]), (&256u32.to_be_bytes()[..], &256u32.to_be_bytes()[..]));
+
+    // The same points as the separate parts, with whole weights and UVs inside the image.
+    let attr = &prims[0]["attributes"];
+    let mut got = floats(&json, bin, &attr["POSITION"], 3);
+    let mut want: Vec<Vec<f32>> = ["arm", "tip"]
+        .iter()
+        .flat_map(|p| pj["meshes"][node(&pj, p)["mesh"].as_u64().unwrap() as usize]["primitives"].as_array().unwrap())
+        .flat_map(|p| floats(&pj, pb, &p["attributes"]["POSITION"], 3))
+        .collect();
+    for list in [&mut got, &mut want] {
+        list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        list.dedup();
+    }
+    assert_eq!(got, want);
+    assert!(floats(&json, bin, &attr["WEIGHTS_0"], 4).iter().all(|w| (w.iter().sum::<f32>() - 1.0).abs() < 1e-5));
+    assert!(attr["WEIGHTS_1"].is_null() && attr["JOINTS_1"].is_null(), "four influences at most");
+    assert!(floats(&json, bin, &attr["TEXCOORD_0"], 2).iter().flatten().all(|c| (0.0..=1.0).contains(c)));
+
+    // Skeleton and clips do not change.
+    let bones = |j: &Value| -> Vec<Value> {
+        j["skins"][0]["joints"].as_array().unwrap().iter().map(|i| j["nodes"][i.as_u64().unwrap() as usize]["name"].clone()).collect()
+    };
+    assert_eq!(bones(&json), bones(&pj));
+    assert_eq!(rotation_track(&json, bin, "bend", "Upper"), rotation_track(&pj, pb, "bend", "Upper"));
+}
+
+#[test]
+fn game_ready_roughness_is_averaged_or_kept_in_a_second_texture() {
+    let src = "a = box(1, 1, 1) | mat(\"dull\", color=(1, 0, 0), roughness=0.8)\n\
+               b = box(1, 1, 1, at=(3, 0, 0)) | mat(\"shiny\", color=(0, 0, 1), roughness=0.2)\n\
+               bone(\"Root\", \"\", (0, 0, 0), (0, 0, 1))\nbind(\"a\", \"Root\")\nbind(\"b\", \"Root\")\n";
+    let scene = scene(src);
+    let material = |roughness_map: bool| {
+        let out = scene.export_rigged_glb_with(&scene.rig, Some(&GameReady { atlas_size: 64, roughness_map })).unwrap();
+        let (json, _) = chunks(&out.bytes);
+        (json["textures"].as_array().unwrap().len(), json["materials"][0]["pbrMetallicRoughness"].clone())
+    };
+    let (textures, mean) = material(false);
+    assert_eq!(textures, 1);
+    assert!((mean["roughnessFactor"].as_f64().unwrap() - 0.5).abs() < 1e-3, "equal areas: {mean}");
+    let (textures, map) = material(true);
+    assert_eq!(textures, 2);
+    assert_eq!((&map["roughnessFactor"], &map["metallicRoughnessTexture"]["index"]), (&1.0.into(), &1.into()));
+}
+
+#[test]
+fn a_marker_with_a_bone_follows_it_and_keeps_its_place() {
+    let grip = "marker(\"Grip\", at=(0.5, -0.2, 1.7), rot=(0, 0, 90), bone=\"Upper\")\nmarker(\"Spawn\", at=(0, 0, 3))\n";
+    let scene = scene(&format!("{PARTS}{RIG}{grip}"));
+    for game in [None, Some(GameReady { atlas_size: 64, roughness_map: false })] {
+        let out = scene.export_rigged_glb_with(&scene.rig, game.as_ref()).unwrap();
+        assert_eq!(out.attachments, 1);
+        let (json, _) = chunks(&out.bytes);
+        let index = json["nodes"].as_array().unwrap().iter().position(|n| n["name"] == "Grip").unwrap();
+        assert!(node(&json, "Upper")["children"].as_array().unwrap().contains(&index.into()));
+        let roots = json["scenes"][0]["nodes"].as_array().unwrap();
+        assert!(!roots.contains(&index.into()), "a node has one parent");
+        assert!(!json["skins"][0]["joints"].as_array().unwrap().contains(&index.into()));
+        for (got, want) in world(&json, "Grip").iter().zip([0.5, 1.7, 0.2]) {
+            assert!((got - want).abs() < 1e-6, "{json}");
+        }
+        // 90 degrees about model Z is 90 degrees about glTF Y.
+        let turn: Vec<f64> = node(&json, "Grip")["rotation"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(turn.iter().zip([0.0, half, 0.0, half]).all(|(a, b)| (a - b).abs() < 1e-6), "{turn:?}");
+        assert_eq!(world(&json, "Spawn"), [0.0, 3.0, 0.0]);
+    }
+
+    for (marker, why) in [("marker(\"Grip\", bone=\"Hand\")", "'Hand'"), ("marker(\"Upper\", bone=\"Root\")", "name of a bone")] {
+        let wrong = self::scene(&format!("{PARTS}{RIG}{marker}\n"));
+        assert!(wrong.export_rigged_glb(&wrong.rig).err().unwrap().to_string().contains(why));
     }
 }

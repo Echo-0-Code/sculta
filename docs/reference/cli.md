@@ -53,6 +53,9 @@ Run `sculta spec` for the language reference.
 | `--rig <rig.json>` | Script's own rig | Yes | No | Rig JSON that replaces the rig defined in the script. Pose options draw a PNG; see [Pose, rig and clip rendering](#pose-rig-and-clip-rendering). |
 | `--pose <NAME\|FILE[,..]>`, `--time <T[,..]>`, `--frames <N>`, `--cols <N>`, `--frame-to <rest\|union\|BOX>` | see section | Yes | No | Posed PNG renders (need `--render` / `--out` with a `.png` path). Only `eval` and `render`; rejected by `lint` and `draw`. |
 | `--rigged` | Disabled | Yes | No | `eval` only. Write a skinned `.glb` (implies `--scene`). See [Pose, rig and clip rendering](#pose-rig-and-clip-rendering). |
+| `--game-ready` | Disabled | Yes | No | With `--rigged`: join all bound parts into one skinned mesh with one material and one colour atlas. See [Game-ready characters](#game-ready-characters). |
+| `--atlas-size <PX>` | `2048` | Yes | No | Atlas side for `--game-ready`: a power of two from `64` to `2048`, else exit `2`. |
+| `--roughness-map` | Disabled | Yes | No | With `--game-ready`: write a second texture that keeps each part's roughness and metalness. |
 | `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. Use `--` before a file name that starts with `-`. |
 
 ## `render`, `draw`, and `spec` options
@@ -133,6 +136,23 @@ sculta eval --rigged -o humanoid.glb examples/rig/humanoid.sculta
 - `--rig FILE` replaces the rig defined in the script. Its JSON keys (`crates/sculta-core/src/rig.rs`): `bones` (`name`, `parent`, `head`, `tail`), `bind` (part to one bone, or a list of bones for smooth skinning), `poses` (name to `{bone: [rx, ry, rz]}`), `anims` (name to `{length?, tracks: {bone: [[t, rx, ry, rz], ...]}}`), and optional `springs`, `skin`, `weights`, `limits` and `transfer`.
 - `--rigged` (`eval` only, implies `--scene`): writes a skinned `.glb`. It needs `-o model.glb` (a `.png` may be added) and exits `2` otherwise. It also writes two sidecars named after the full output path: `<out>.springs.json` (the spring-bone settings; `[]` when the rig has none) and `<out>.hitboxes.json` (bone hitboxes and a body capsule). For `-o humanoid.glb` they are `humanoid.glb.springs.json` and `humanoid.glb.hitboxes.json` (`crates/sculta-core/src/rig_export.rs:55-66`). Parts with no `bind` are exported static, and a `NOTE:` lists them.
 
+### Game-ready characters
+
+```
+sculta eval --rigged --game-ready -o humanoid.glb examples/rig/humanoid.sculta
+sculta eval --rigged --game-ready --atlas-size 1024 --roughness-map -o humanoid.glb examples/rig/humanoid.sculta
+```
+
+`--game-ready` changes what `--rigged` writes (`crates/sculta-core/src/rig_join.rs`):
+
+- All bound parts become one skinned mesh named `Character`, with at most 4 weights per vertex. Positions, normals, weights, bone names and clips are the same as in the multi-part file. Parts with no `bind` stay separate static meshes with their own materials.
+- The parts are unwrapped together and their colours (material and vertex colours) are baked into one PNG inside the `.glb`. Existing UVs are replaced. Islands do not cross a part or material border.
+- The vertex count rises, because a vertex on a UV seam is stored once per side. A 69-part figure went from 22,068 to 25,087.
+- One texture holds colour only, so the material gets one roughness and one metalness, averaged over the surface. Glossy parts such as eyes lose some shine. `--roughness-map` keeps the values per part, in a second texture.
+- A bound part with an image texture, transparency, emission, transmission or a custom `ior` is an error that names the part, because the atlas cannot hold it.
+
+`marker("RacketGrip", at=(x,y,z), rot=(rx,ry,rz), bone="RightHand")` in the script adds an attachment point: an empty node parented to the bone, with or without `--game-ready`. `at` and `rot` are given in model space for the rest pose. A bone that is not in the rig is an error.
+
 ## shot
 
 ```
@@ -208,7 +228,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | In-script `units("mm")` declaration | Yes | Yes | Portable across every runtime surface. |
 | CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
 | CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. Native also accepts `uv`. |
-| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
+| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged`, `--game-ready` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
 | `--profile`, `--no-fs`, `--allow-import-dir` / `--fs-root`, `--max-statements`, `--max-macro-calls`, `--report-disjoint`, `--contact-tolerance` | Yes | No | Native only. The npm CLI rejects these as unknown flags. |
 | `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
 | `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
