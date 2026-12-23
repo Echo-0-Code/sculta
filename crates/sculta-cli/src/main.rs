@@ -39,15 +39,31 @@ const SHOT_HELP: &str = r#"OPTIONS:
   --nearest            Hard-edged texels instead of smoothed ones, for pixel-art textures
                        (as "texture_filter": "nearest" in the shot file)
   --timings            CPU time per stage (shadows, raster, ao, shade, ...), per frame and on average
+  --audio FILE.wav     Mix the shot's "speech" lines to one sound file that starts with the first
+                       frame rendered (ffmpeg -framerate FPS -i f_%04d.png -i FILE.wav out.mp4)
   --compare PATTERN    After rendering, PSNR, worst pixel and share of pixels >4 levels off
                        against the same frame of PATTERN
 
 SHOT FILE KEYS (docs/shot.md):
   width height fps frames root background models groups cameras cull
   world lights shadows materials post samples shutter ao fog
+  speech               lines said on screen: [{"track": "halt.mouth.json", "start": 12, "group": "guard"}]
   shading              "adaptive" (default): reuse a spot's colour across sub-frames once they agree;
                        "full": shade every sub-frame (exact, slower; use it for references)
   texture_filter       "linear" (default) or "nearest" (hard-edged texels, for pixel art)"#;
+
+/// Run the speech program with `args`: a program of its own, so Sculta carries no voice model.
+/// `SCULTA_VOICE` names it; otherwise `lrd-voice` beside this program, then on the PATH.
+fn voice(args: &[String]) -> Result<i32, String> {
+    let name = format!("lrd-voice{}", std::env::consts::EXE_SUFFIX);
+    let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join(&name))).filter(|p| p.is_file());
+    let program = std::env::var_os("SCULTA_VOICE").map(std::path::PathBuf::from).or(beside).unwrap_or_else(|| name.into());
+    let status = process::Command::new(&program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("cannot run the speech program `{}`: {e}; set SCULTA_VOICE to it", program.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
 
 const POSE_OPTIONS: &str = "[--rig rig.json] [--pose NAME|FILE[,..]] [--time T[,..] | --frames N] [--cols N] [--frame-to rest|union|BOX]";
 const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso|uv]";
@@ -65,7 +81,8 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
-        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--compare PATTERN]".into(),
+        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--audio FILE.wav] [--compare PATTERN]".into(),
+        "voice" => "ARGS...   (runs $SCULTA_VOICE or lrd-voice: say TEXT -o FILE.wav, lipsync FILE.wav, ...)".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -75,7 +92,7 @@ fn command_usage(cmd: &str) -> Option<String> {
 fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
-    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "shot", "version"]
+    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "shot", "voice", "version"]
         .iter()
         .filter_map(|cmd| command_usage(cmd))
         .collect::<Vec<_>>()
@@ -193,6 +210,13 @@ fn main() {
             }
             return;
         }
+        "voice" => match voice(&args[1..]) {
+            Ok(code) => process::exit(code),
+            Err(e) => {
+                eprintln!("ERR: {e}");
+                process::exit(1);
+            }
+        },
         "spec" => {
             let mut dialect = Dialect::Pipe;
             let mut gbnf = false;

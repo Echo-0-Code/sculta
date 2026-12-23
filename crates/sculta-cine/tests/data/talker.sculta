@@ -1,0 +1,4 @@
+# A head for the speech tests: skull, mouth and jaw, face on +Y.
+skull = box(0.2, 0.2, 0.2, at=(0, 0, 0.2)) | mat("skin", color=(0.9, 0.7, 0.6), roughness=0.8)
+mouth = box(0.06, 0.02, 0.01, at=(0, 0.11, 0.14)) | mat("lips", color=(0.7, 0.1, 0.1), roughness=0.7)
+jaw = box(0.16, 0.18, 0.04, at=(0, 0, 0.08)) | mat("bone", color=(0.9, 0.9, 0.8), roughness=0.8)

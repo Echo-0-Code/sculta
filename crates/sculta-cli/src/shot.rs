@@ -10,6 +10,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut timings = false;
     let (mut changed, mut draft, mut nearest) = (false, false, false);
     let mut compare = None;
+    let mut audio = None;
     let mut i = 0;
     while i < args.len() {
         let value = |i: usize| args.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", args[i]));
@@ -26,6 +27,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 threads = value(i)?.parse().map_err(|_| "--threads takes a number")?;
                 i += 1;
             }
+            "--audio" => {
+                audio = Some(value(i)?);
+                i += 1;
+            }
             "--timings" => timings = true,
             "--changed" => changed = true,
             "--draft" => draft = true,
@@ -40,7 +45,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let shot_path = shot_path.ok_or(
-        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--compare REF_%04d.png]",
+        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--audio MIX.wav] [--compare REF_%04d.png]",
     )?;
     let out = out.ok_or("--out PATTERN is required, e.g. -o frames/f_%04d.png")?;
     let t0 = Instant::now();
@@ -58,6 +63,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         None => (shot.frames[0]..=shot.frames[1]).collect(),
         Some(r) => parse_frames(r)?,
     };
+    if let Some(wav) = &audio {
+        let (first, last) = (frames.iter().min().copied().unwrap_or(0), frames.iter().max().copied().unwrap_or(0));
+        let secs = sculta_cine::speech::write_audio(&shot, &root, first, last, Path::new(wav))?;
+        println!("audio: {wav}, {secs:.2} s from frame {first}");
+    }
     let scene = sculta_cine::load_scene(&shot, &root)?;
     let load = t0.elapsed().as_secs_f64();
     if let Some(dir) = Path::new(&out).parent() {

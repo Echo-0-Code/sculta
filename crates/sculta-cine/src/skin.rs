@@ -290,15 +290,24 @@ pub struct Posed {
     pub rig: Arc<Rig>,
     node: usize,
     skin: Option<usize>,
-    pos: Vec<V3>,
+    pub(crate) pos: Vec<V3>,
     nrm: Vec<V3>,
     joints: Vec<[u16; 4]>,
     weights: Vec<[f32; 4]>,
+    /// How speech moves the part, before its rig does.
+    pub face: Option<crate::speech::Face>,
+}
+
+/// Whether the model has a node whose name starts with one of `prefixes`.
+pub(crate) fn has_node(bytes: &[u8], prefixes: &[&str]) -> Result<bool, String> {
+    let g = Glb::parse(bytes)?;
+    let names = g.json["nodes"].as_array().into_iter().flatten().filter_map(|n| n["name"].as_str());
+    Ok(names.into_iter().any(|n| prefixes.iter().any(|p| n.starts_with(p))))
 }
 
 /// Read `bytes` as an animated model: one part per mesh node, posed at
-/// `frame`, and the record to pose them again later.
-pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: Option<String>, fps: f32, frame: f32) -> Result<(), String> {
+/// `frame`, and the record to pose them again later. Without a `clip` it stays at rest.
+pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32, group: Option<String>, fps: f32, frame: f32) -> Result<(), String> {
     let g = Glb::parse(bytes)?;
     let nodes = g.json["nodes"].as_array().cloned().unwrap_or_default();
     let n = nodes.len();
@@ -345,12 +354,13 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
     order.sort_by_key(|&i| depth[i]);
 
     let anims = g.json["animations"].as_array().cloned().unwrap_or_default();
-    let anim = match &clip.name {
-        Some(name) => Some(anims.iter().find(|a| a["name"].as_str() == Some(name)).ok_or_else(|| {
+    let anim = match clip.map(|c| &c.name) {
+        None => None,
+        Some(Some(name)) => Some(anims.iter().find(|a| a["name"].as_str() == Some(name)).ok_or_else(|| {
             let names: Vec<&str> = anims.iter().filter_map(|a| a["name"].as_str()).collect();
             format!("no animation `{name}` (it has {names:?})")
         })?),
-        None => anims.first(),
+        Some(None) => anims.first(),
     };
     let mut channels = Vec::new();
     let mut duration = 0.0f32;
@@ -409,7 +419,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
         channels,
         duration,
         skins,
-        clip: clip.clone(),
+        clip: clip.cloned().unwrap_or(ClipRef { name: None, start: None, speed: 1.0, looped: false }),
         start,
         hash: crate::keys::Fnv::default().bytes(bytes).finish(),
     });
@@ -467,7 +477,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: &ClipRef, start: f32, group: 
             return Err(format!("node {ni}: skin is not there"));
         }
         let name = node["name"].as_str().or_else(|| mesh["name"].as_str()).map_or_else(|| format!("node{ni}"), str::to_string);
-        let mut posed = Posed { part: scene.parts.len(), rig: Arc::clone(&rig), node: ni, skin, pos: Vec::new(), nrm: Vec::new(), joints: Vec::new(), weights: Vec::new() };
+        let mut posed = Posed { part: scene.parts.len(), rig: Arc::clone(&rig), node: ni, skin, pos: Vec::new(), nrm: Vec::new(), joints: Vec::new(), weights: Vec::new(), face: None };
         let (mut uv, mut col, mut tri_mat) = (Vec::new(), Vec::new(), Vec::new());
         // glTF `COLOR_0` is linear already; a mesh that paints some primitives leaves the rest white.
         let painted = mesh["primitives"].as_array().into_iter().flatten().any(|p| p["mode"].as_u64().unwrap_or(4) == 4 && p["attributes"]["COLOR_0"].is_u64());
@@ -577,11 +587,13 @@ pub(crate) fn pose_parts(posed: &[Posed], parts: &mut [Arc<Part>], fps: f32, f: 
         let part = Arc::make_mut(&mut parts[p.part]);
         part.pos.clear();
         part.nrm.clear();
+        let bend = p.face.as_ref().map(|s| s.at(f, fps));
+        let corners = p.pos.iter().zip(&p.nrm).map(|(&q, &n)| bend.as_ref().map_or((q, n), |b| b.apply(q, n)));
         match p.skin {
             Some(s) => {
                 let (joints, inv) = &p.rig.skins[s];
                 let mats: Vec<M4> = joints.iter().zip(inv).map(|(&j, ib)| mul(&world[j], ib)).collect();
-                for ((&rp, &rn), (j, w)) in p.pos.iter().zip(&p.nrm).zip(p.joints.iter().zip(&p.weights)) {
+                for ((rp, rn), (j, w)) in corners.zip(p.joints.iter().zip(&p.weights)) {
                     let (mut q, mut n) = ([0.0; 3], [0.0; 3]);
                     for c in 0..4 {
                         if w[c] <= 0.0 {
@@ -597,7 +609,7 @@ pub(crate) fn pose_parts(posed: &[Posed], parts: &mut [Arc<Part>], fps: f32, f: 
             }
             None => {
                 let m = &world[p.node];
-                for (&rp, &rn) in p.pos.iter().zip(&p.nrm) {
+                for (rp, rn) in corners {
                     part.pos.push(zup(point(m, rp)));
                     part.nrm.push(zup(norm(dir(m, rn))));
                 }
