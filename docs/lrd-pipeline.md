@@ -69,6 +69,13 @@ var pieces := preload("res://props/column.glb").instantiate()
 shatter.fracture_bake = LRDFractureBake.from_scene(pieces.get_node("column_frags"))
 ```
 
+## Talking characters
+
+`sculta voice say "..." -o line.wav` runs the studio's separate speech program and leaves a mouth track
+beside the sound; a shot's `"speech"` list plays it on a character's `mouth` or `jaw` part, and
+`--audio` writes the film's sound (see [Speech](shot.md#speech)). A painted mouth cannot move: model it
+as a part of its own, named `mouth`.
+
 ## Filming poses made at runtime
 
 `sculta shot` plays a `.glb`'s animation clips (`models[].clip`), but a character walked by GDScript or

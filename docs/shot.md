@@ -178,6 +178,42 @@ Lens and film effects, all off by default and each constant or keyed:
 
 `ao` and focus are screen-space: translucent materials cast no occlusion and are blurred with what is behind them.
 
+## Speech
+
+Characters talk when the shot lists their lines:
+
+```json
+"speech": [
+  {"track": "lines/halt.mouth.json", "start": 12, "group": "guard"},
+  {"track": "lines/moo.mouth.json", "start": 60, "group": "cow", "jaw": {"part": "jaw", "open": 18}}
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `track` | A mouth track relative to `root`: `{"version": 1, "fps": 50, "frames": [[aa, ee, oo, mbp], ...]}`, each 0 to 1 (open, wide, round, lips shut). |
+| `start` | The frame the line starts on (default the shot's first). |
+| `group` | Only models in this group talk. Without it, every model with the parts below does. |
+| `mouth` | Parts whose name starts with this (default `mouth`) are stretched about their middle: `aa` tall, `ee` wide, `oo` narrow, `mbp` flat. |
+| `jaw` | Parts that swing open instead: `{"part": "jaw", "open": 20, "hinge": [x, y, z]}`. `open` is in degrees for a face towards +Y (negative for -Y); `hinge` is Z up in the mesh's own space, by default the parts' top edge at the back. |
+| `sound` | The line's 16-bit WAV (default: the track's name with `.wav`). Only `--audio` reads it. |
+
+The mouth moves before the model's `clip` poses it, so a walking, nodding head can talk, and motion
+blur and `--changed` see it. A model that talks is not `cull`ed or `displace`d, like a clip's.
+
+`--audio mix.wav` writes every line at its own frame into one sound file that starts with the first
+frame rendered:
+
+```bash
+sculta voice say "Halt! Who goes there?" --voice "bm_george;pitch=-2" -o lines/halt.wav
+sculta shot scene.json -o f/f_%04d.png --audio f/mix.wav
+ffmpeg -framerate 30 -start_number 1 -i f/f_%04d.png -i f/mix.wav -pix_fmt yuv420p scene.mp4
+```
+
+`sculta voice` hands its arguments to a separate speech program (`SCULTA_VOICE`, else `lrd-voice`
+beside `sculta` or on the PATH) that writes `NAME.wav` and `NAME.mouth.json`. Sculta contains no
+speech code or model; anything that writes the two files will do.
+
 ## Speed
 
 ```bash

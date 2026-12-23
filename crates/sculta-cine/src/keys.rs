@@ -77,6 +77,12 @@ fn global(r: &Renderer) -> u64 {
     }
     for p in &r.scene.posed {
         h.u64(p.rig.hash);
+        for t in p.face.iter().flat_map(|s| &s.talks) {
+            h.u64(t.hash);
+        }
+    }
+    if !s.speech.is_empty() {
+        h.text(&format!("{:?}", s.speech));
     }
     if s.texture_filter != "linear" {
         h.text(&s.texture_filter);

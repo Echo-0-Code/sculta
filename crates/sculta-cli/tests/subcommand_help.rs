@@ -62,3 +62,15 @@ fn unknown_help_topic_and_docs_are_usage_errors() {
         );
     }
 }
+
+#[test]
+fn voice_runs_the_named_program_and_says_when_it_cannot() {
+    let sculta = env!("CARGO_BIN_EXE_sculta");
+    // Sculta itself stands in for the speech program: it gets the arguments and its exit code counts.
+    let ok = std::process::Command::new(sculta).args(["voice", "version"]).env("SCULTA_VOICE", sculta).output().expect("runs");
+    assert!(ok.status.success() && String::from_utf8_lossy(&ok.stdout).starts_with("sculta "));
+    let bad = std::process::Command::new(sculta).args(["voice", "shot"]).env("SCULTA_VOICE", sculta).output().expect("runs");
+    assert_eq!(bad.status.code(), Some(1));
+    let none = std::process::Command::new(sculta).args(["voice", "say"]).env("SCULTA_VOICE", "no-such-program").output().expect("runs");
+    assert!(!none.status.success() && String::from_utf8_lossy(&none.stderr).contains("SCULTA_VOICE"));
+}

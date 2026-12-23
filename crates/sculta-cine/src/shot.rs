@@ -73,6 +73,59 @@ pub struct Shot {
     /// Material overrides by name (applied to every model).
     #[serde(default)]
     pub materials: BTreeMap<String, MatOverride>,
+    /// Lines that characters say: each moves mouth and jaw parts over time.
+    #[serde(default)]
+    pub speech: Vec<Speech>,
+}
+
+/// A spoken line and the parts it moves.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Speech {
+    /// A mouth track (`NAME.mouth.json`), relative to `root`.
+    pub track: String,
+    /// The frame the line starts on (default: the shot's first frame).
+    #[serde(default)]
+    pub start: Option<f32>,
+    /// Only models in this group talk (default: any with the parts below).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Parts whose name starts with this are stretched to the mouth's shapes.
+    #[serde(default = "mouth_part")]
+    pub mouth: String,
+    /// Parts that swing open like a jaw.
+    #[serde(default)]
+    pub jaw: Option<Jaw>,
+    /// The line's 16-bit WAV for `--audio` (default: `NAME.wav` beside the track).
+    #[serde(default)]
+    pub sound: Option<String>,
+}
+
+fn mouth_part() -> String {
+    "mouth".into()
+}
+
+/// A jaw: parts that turn about a hinge as the mouth opens.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Jaw {
+    /// Parts whose name starts with this.
+    #[serde(default = "jaw_part")]
+    pub part: String,
+    /// Degrees when wide open, for a face towards +Y (negative for one towards -Y).
+    #[serde(default = "jaw_open")]
+    pub open: f32,
+    /// A point on the hinge, Z up, in the mesh's own space (default: the parts' top edge at the back).
+    #[serde(default)]
+    pub hinge: Option<V3>,
+}
+
+fn jaw_part() -> String {
+    "jaw".into()
+}
+
+fn jaw_open() -> f32 {
+    20.0
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1014,6 +1067,14 @@ impl Shot {
         for m in &self.models {
             if m.clip.as_ref().is_some_and(|c| !(c.speed.is_finite() && c.speed > 0.0)) {
                 return Err(format!("model {}: clip speed must be above 0", m.glb));
+            }
+        }
+        for s in &self.speech {
+            if s.mouth.is_empty() || s.jaw.as_ref().is_some_and(|j| j.part.is_empty() || !(-90.0..=90.0).contains(&j.open)) {
+                return Err(format!("speech {}: part names must not be empty and jaw open must be in -90..=90", s.track));
+            }
+            if let Some(g) = s.group.as_ref().filter(|g| !self.groups.contains_key(*g)) {
+                return Err(format!("speech {}: unknown group `{g}`", s.track));
             }
         }
         for (name, m) in &self.materials {

@@ -16,6 +16,7 @@ pub mod post;
 mod reuse;
 pub mod shot;
 pub mod skin;
+pub mod speech;
 pub mod sky;
 pub mod tex;
 pub mod timing;
@@ -340,10 +341,17 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     for m in &shot.models {
         let path = root.join(&m.glb);
         let first_mat = scene.mats.len();
-        if let Some(clip) = &m.clip {
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let start = clip.start.unwrap_or(shot.frames[0] as f32);
-            skin::load(&mut scene, &bytes, clip, start, m.group.clone(), shot.fps, shot.frames[0] as f32)
+        // A model with a clip, or with a mouth that talks, is posed again every frame.
+        let talking = speech::prefixes(shot, m.group.as_deref());
+        let bytes = if m.clip.is_some() || !talking.is_empty() { Some(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?) } else { None };
+        let talks = |b: &[u8]| skin::has_node(b, &talking).map_err(|e| format!("{}: {e}", path.display()));
+        let posed = match bytes {
+            Some(b) if m.clip.is_some() || talks(&b)? => Some(b),
+            _ => None,
+        };
+        if let Some(bytes) = posed {
+            let start = m.clip.as_ref().and_then(|c| c.start).unwrap_or(shot.frames[0] as f32);
+            skin::load(&mut scene, &bytes, m.clip.as_ref(), start, m.group.clone(), shot.fps, shot.frames[0] as f32)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         } else {
             let parts = sculta_core::import::read_glb_parts_file(&path, None)
@@ -365,6 +373,10 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
                 }
             }
         }
+    }
+    if !shot.speech.is_empty() {
+        speech::attach(&mut scene, shot, root)?;
+        skin::pose(&mut scene, shot.fps, shot.frames[0] as f32);
     }
     // Decoding and mip-mapping the images is most of the load: spread it over the cores.
     let loaded = par_map(&wanted, |((dir, pattern, mat, ao), _)| tex::PbrMaps::load(dir, pattern, mat, *ao));
