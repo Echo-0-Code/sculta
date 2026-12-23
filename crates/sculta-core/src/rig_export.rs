@@ -11,6 +11,7 @@ use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::rig::{Clip, Rig};
+use crate::rig_join::{join_parts, unwrap_together, GameReady};
 use crate::scene::{Scene, SceneError};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -32,11 +33,19 @@ pub struct RiggedGlb {
     pub unbound: Vec<String>,
     pub bones: usize,
     pub clips: usize,
+    /// Markers written as children of a bone.
+    pub attachments: usize,
 }
 
 impl Scene {
     /// Export ALL parts as a Y-up `.glb` skinned to `rig`, with one animation per clip.
     pub fn export_rigged_glb(&self, rig: &Rig) -> Result<RiggedGlb, SceneError> {
+        self.export_rigged_glb_with(rig, None)
+    }
+
+    /// [`Scene::export_rigged_glb`]; with `game`, all bound parts become one skinned mesh with one
+    /// material and one colour atlas. Unbound parts stay separate static meshes.
+    pub fn export_rigged_glb_with(&self, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGlb, SceneError> {
         self.require_unperturbed_session()?;
         if rig.is_empty() {
             return Err(SceneError::OpFailed(
@@ -44,13 +53,26 @@ impl Scene {
             ));
         }
         rig.validate().map_err(SceneError::OpFailed)?;
-        rigged(self, rig).map_err(SceneError::OpFailed)
+        if let Some(game) = game {
+            game.validate().map_err(SceneError::OpFailed)?;
+        }
+        rigged(self, rig, game).map_err(SceneError::OpFailed)
     }
 
     /// Write [`Scene::export_rigged_glb`] to `path`, and the rig's spring bones to
     /// `<path>.springs.json`. Returns notes for the caller to show.
     pub fn export_rigged_glb_path(&self, rig: &Rig, path: &Path) -> Result<Vec<String>, SceneError> {
-        let out = self.export_rigged_glb(rig)?;
+        self.export_rigged_glb_path_with(rig, path, None)
+    }
+
+    /// [`Scene::export_rigged_glb_path`] with the options of [`Scene::export_rigged_glb_with`].
+    pub fn export_rigged_glb_path_with(
+        &self,
+        rig: &Rig,
+        path: &Path,
+        game: Option<&GameReady>,
+    ) -> Result<Vec<String>, SceneError> {
+        let out = self.export_rigged_glb_with(rig, game)?;
         let write = |to: &Path, data: &[u8]| {
             std::fs::write(to, data)
                 .map_err(|e| SceneError::OpFailed(format!("write {}: {e}", to.display())))
@@ -75,6 +97,18 @@ impl Scene {
             rig.springs.len()
         )];
         notes.push(format!("{hit_count} bone hitboxes + body capsule in {}", Path::new(&hit_path).display()));
+        if out.attachments > 0 {
+            notes.push(format!("markers attached to bones: {}", out.attachments));
+        }
+        if let Some(game) = game {
+            notes.push(format!("game-ready: bound parts joined into one mesh, {0}x{0} px atlas", game.atlas_size));
+            if !game.roughness_map {
+                notes.push(
+                    "game-ready: one averaged roughness and metalness for the whole mesh; add the roughness map to keep them per part"
+                        .into(),
+                );
+            }
+        }
         if !out.unbound.is_empty() {
             notes.push(format!("parts with no bind() are static, not skinned: {}", out.unbound.join(", ")));
         }
@@ -113,7 +147,7 @@ fn end_axis(d: [f64; 3]) -> &'static str {
     }
 }
 
-fn rigged(scene: &Scene, rig: &Rig) -> Result<RiggedGlb, String> {
+fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGlb, String> {
     // Skinned meshes ignore their node transform, so every vertex is written in world space.
     let mut names: Vec<String> = Vec::new();
     let mut meshes: Vec<Arc<PolyMesh>> = Vec::new();
@@ -130,6 +164,15 @@ fn rigged(scene: &Scene, rig: &Rig) -> Result<RiggedGlb, String> {
     if let Some(missing) = rig.bind.keys().find(|p| !names.contains(*p)) {
         return Err(format!("rig binds part '{missing}', which is not in the scene"));
     }
+    if let Some(game) = game {
+        let mut bound: Vec<(&str, &mut Arc<PolyMesh>)> = names
+            .iter()
+            .map(String::as_str)
+            .zip(&mut meshes)
+            .filter(|(name, _)| rig.bind.contains_key(*name))
+            .collect();
+        unwrap_together(&mut bound, game)?;
+    }
     let nodes: Vec<SceneExportNode<'_>> = names
         .iter()
         .zip(&meshes)
@@ -143,20 +186,52 @@ fn rigged(scene: &Scene, rig: &Rig) -> Result<RiggedGlb, String> {
     };
     let unit = scene.unit;
     let glb = crate::export::write_scene_glb_bytes_with_options(&nodes, unit, options)?;
+    let k = unit.meters_per_unit();
+    let (glb, joined) = match game {
+        Some(game) => {
+            let taken = |n: &str| names.iter().any(|p| p == n) || rig.bone(n).is_some() || scene.markers().contains_key(n);
+            let mut joined = "Character".to_string();
+            while taken(&joined) {
+                joined.push_str("Mesh");
+            }
+            let (mut json, mut bin) = split_glb(&glb)?;
+            // Smoothed weights cost a pass over the part, so parts are looked up once each.
+            let lookups = names
+                .iter()
+                .zip(&meshes)
+                .filter(|(name, _)| rig.bind.contains_key(*name))
+                .map(|(name, mesh)| Ok((name.as_str(), part_weights(rig, name, mesh, &names, &meshes)?)))
+                .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
+            join_parts(&mut json, &mut bin, &joined, game, &|part, verts| {
+                Ok(lookups.get(part).map(|lookup| vertex_weights(rig, part, lookup, verts, k)))
+            })?;
+            (join_glb(&glb, json, bin)?, Some(joined))
+        }
+        None => (glb, None),
+    };
     let glb = crate::export_opts::add_glb_provenance(&glb, unit, &[])?;
     let glb = scene.add_markers_glb(glb, true)?;
     let glb = scene.mark_approximate_glb(glb)?;
 
     let (mut json, mut bin) = split_glb(&glb)?;
-    let k = unit.meters_per_unit();
     let mut unbound = Vec::new();
     add_skin(rig, &names, &meshes, k, &mut json, &mut bin, &mut unbound)?;
+    if let Some(name) = joined {
+        // The joined mesh already carries the weights of its parts.
+        let node = json["nodes"]
+            .as_array_mut()
+            .and_then(|all| all.iter_mut().find(|n| n["name"] == name.as_str() && !n["mesh"].is_null()))
+            .ok_or("joined mesh is missing")?;
+        node["skin"] = json!(0);
+    }
+    let attachments = attach_markers(scene, rig, k, &mut json)?;
     let clips = add_clips(rig, k, &mut json, &mut bin)?;
     Ok(RiggedGlb {
         bytes: join_glb(&glb, json, bin)?,
         unbound,
         bones: rig.bones.len(),
         clips,
+        attachments,
     })
 }
 
@@ -240,7 +315,7 @@ fn join_glb(original: &[u8], json: Value, mut bin: Vec<u8>) -> Result<Vec<u8>, S
     patch_glb_json(&with_bin, |root| *root = json)
 }
 
-fn push(json: &mut Value, key: &str, value: Value) -> usize {
+pub(crate) fn push(json: &mut Value, key: &str, value: Value) -> usize {
     if !json[key].is_array() {
         json[key] = json!([]);
     }
@@ -250,7 +325,7 @@ fn push(json: &mut Value, key: &str, value: Value) -> usize {
 }
 
 /// Append `data` to the buffer and return the index of a new accessor over it.
-fn accessor(
+pub(crate) fn accessor(
     json: &mut Value,
     bin: &mut Vec<u8>,
     data: &[u8],
@@ -275,7 +350,7 @@ fn accessor(
     )
 }
 
-fn floats(values: impl IntoIterator<Item = f64>) -> Vec<u8> {
+pub(crate) fn floats(values: impl IntoIterator<Item = f64>) -> Vec<u8> {
     values.into_iter().flat_map(|v| (v as f32).to_le_bytes()).collect()
 }
 
@@ -344,34 +419,19 @@ fn add_skin(
         // Part nodes precede the joints; a marker or group node can share the name but has no mesh.
         let node = (0..first)
             .find(|&n| json["nodes"][n]["name"] == name.as_str() && !json["nodes"][n]["mesh"].is_null() && json["nodes"][n]["skin"].is_null());
-        // An empty part is not written at all.
+        // An empty part is not written at all, and a joined one has no node of its own.
         let Some(node) = node else { continue };
         json["nodes"][node]["skin"] = json!(skin);
         let mesh = json["nodes"][node]["mesh"].as_u64().ok_or("mesh node without a mesh")? as usize;
         let prims = json["meshes"][mesh]["primitives"].as_array().map_or(0, Vec::len);
-        let source = |from: &str| parts.iter().position(|p| p == from).map(|i| (*meshes[i]).clone());
-        let lookup = WeightLookup::new(rig.part_skin_weights(name, part_mesh, &source)?, part_mesh);
+        let lookup = part_weights(rig, name, part_mesh, parts, meshes)?;
         for p in 0..prims {
             let attr = &json["meshes"][mesh]["primitives"][p]["attributes"];
             let position = attr["POSITION"].as_u64().ok_or("primitive without POSITION")? as usize;
             let verts = positions(json, bin, position)?;
-            let mut joint_bytes = Vec::with_capacity(verts.len() * 8);
-            let mut weights = Vec::with_capacity(verts.len() * 4);
-            for v in &verts {
-                let [x, y, z] = v.map(f64::from);
-                let model = Vec3::new(x / k, -z / k, y / k);
-                let mut j = [0u16; 4];
-                let mut w = [0.0f64; 4];
-                for (slot, (bone, weight)) in lookup.get(rig, name, model).into_iter().enumerate() {
-                    // glTF wants joint 0 wherever the weight is zero.
-                    if weight as f32 > 0.0 {
-                        j[slot] = bone as u16;
-                        w[slot] = weight;
-                    }
-                }
-                joint_bytes.extend(j.iter().flat_map(|v| v.to_le_bytes()));
-                weights.extend(w);
-            }
+            let (joints, weights) = vertex_weights(rig, name, &lookup, &verts, k);
+            let joint_bytes: Vec<u8> = joints.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let weights = weights.into_iter().map(f64::from);
             let j = accessor(json, bin, &joint_bytes, 5123, verts.len(), "VEC4", Some(34962));
             let w = accessor(json, bin, &floats(weights), 5126, verts.len(), "VEC4", Some(34962));
             let attr = &mut json["meshes"][mesh]["primitives"][p]["attributes"];
@@ -380,6 +440,70 @@ fn add_skin(
         }
     }
     Ok(())
+}
+
+fn part_weights(
+    rig: &Rig,
+    name: &str,
+    mesh: &PolyMesh,
+    parts: &[String],
+    meshes: &[Arc<PolyMesh>],
+) -> Result<WeightLookup, String> {
+    let source = |from: &str| parts.iter().position(|p| p == from).map(|i| (*meshes[i]).clone());
+    Ok(WeightLookup::new(rig.part_skin_weights(name, mesh, &source)?, mesh))
+}
+
+/// `JOINTS_0` and `WEIGHTS_0` of written (Y-up metre) positions, four influences per vertex.
+fn vertex_weights(rig: &Rig, part: &str, lookup: &WeightLookup, verts: &[[f32; 3]], k: f64) -> (Vec<u16>, Vec<f32>) {
+    let mut joints = Vec::with_capacity(verts.len() * 4);
+    let mut weights = Vec::with_capacity(verts.len() * 4);
+    for v in verts {
+        let [x, y, z] = v.map(f64::from);
+        let model = Vec3::new(x / k, -z / k, y / k);
+        let mut j = [0u16; 4];
+        let mut w = [0.0f32; 4];
+        for (slot, (bone, weight)) in lookup.get(rig, part, model).into_iter().enumerate() {
+            // glTF wants joint 0 wherever the weight is zero.
+            if weight as f32 > 0.0 {
+                j[slot] = bone as u16;
+                w[slot] = weight as f32;
+            }
+        }
+        joints.extend(j);
+        weights.extend(w);
+    }
+    (joints, weights)
+}
+
+/// Move each marker that names a bone under that bone's joint, where it keeps its place and turn
+/// in the rest pose. Joints have no rest rotation, so only the translation changes.
+fn attach_markers(scene: &Scene, rig: &Rig, k: f64, json: &mut Value) -> Result<usize, String> {
+    let mut count = 0;
+    for (name, marker) in scene.markers() {
+        let Some(bone) = &marker.bone else { continue };
+        if rig.bone(name).is_some() {
+            return Err(format!("marker '{name}' has the name of a bone; give it another name"));
+        }
+        let index = rig
+            .bones
+            .iter()
+            .position(|b| b.name == *bone)
+            .ok_or_else(|| format!("marker '{name}' names bone '{bone}', which is not in the rig"))?;
+        let joint = json["skins"][0]["joints"][index].as_u64().ok_or("no skin")? as usize;
+        let node = json["nodes"]
+            .as_array()
+            .and_then(|all| all.iter().position(|n| n["name"] == name.as_str() && n["extras"]["sculta_marker"] == true))
+            .ok_or("marker node is missing")?;
+        let (at, head) = (marker.at.to_array(), rig.bones[index].head);
+        let local = yup(std::array::from_fn(|i| (at[i] - head[i]) * k));
+        json["nodes"][node]["translation"] = json!(local.map(|v| v as f32));
+        if let Some(roots) = json["scenes"][0]["nodes"].as_array_mut() {
+            roots.retain(|n| *n != node);
+        }
+        push(&mut json["nodes"][joint], "children", json!(node));
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Per-vertex weights of a part's mesh, found again from the written (f32) positions. Smoothed

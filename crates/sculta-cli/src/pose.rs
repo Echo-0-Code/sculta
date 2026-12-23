@@ -67,8 +67,13 @@ fn load_rig(scene: &Scene, opts: &PoseOptions) -> Result<Rig, SceneError> {
 }
 
 /// Write the skinned `.glb` and its spring-bone sidecar. Returns notes for the caller to print.
-pub fn export_rigged(scene: &Scene, opts: &PoseOptions, glb: &Path) -> Result<Vec<String>, SceneError> {
-    scene.export_rigged_glb_path(&load_rig(scene, opts)?, glb)
+pub fn export_rigged(
+    scene: &Scene,
+    opts: &PoseOptions,
+    glb: &Path,
+    game: Option<&sculta_core::GameReady>,
+) -> Result<Vec<String>, SceneError> {
+    scene.export_rigged_glb_path_with(&load_rig(scene, opts)?, glb, game)
 }
 
 /// Render the posed scene. Returns a line per note for the caller to print.
