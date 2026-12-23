@@ -124,12 +124,15 @@ pub struct SceneInstance {
 
 /// A named empty node (attach point, spawn point, socket) exported into scene `.glb` files.
 /// Engines import it as a plain transform node (Godot `Node3D`, Unreal socket helper).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SceneMarker {
     /// World position in model units (Z-up).
     pub at: Vec3,
     /// `rot` Euler angles in degrees (same convention as the `rot` op).
     pub rot_deg: Vec3,
+    /// Bone the marker follows in a rigged export. `at` and `rot_deg` stay in model space, in the
+    /// rest pose. Exports without a skeleton write the marker at the same place, on its own.
+    pub bone: Option<String>,
 }
 
 /// World bounds allow the contact sweep to skip most pairs without copying instance geometry.

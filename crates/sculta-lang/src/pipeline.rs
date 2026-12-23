@@ -678,7 +678,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "decal_anchor" | "anchor" => 6,
         "collider" => 2,
         "fracture" => 2,
-        "marker" => 3,
+        "marker" => 4,
         _ => return None,
     })
 }
@@ -1040,7 +1040,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "part", "mesh", "n", "pieces", "seed", "name", "inner", "inner_roughness", "at", "focus", "grain",
             "stretch", "pattern",
         ],
-        "marker" => &["name", "at", "pos", "rot", "rotate"],
+        "marker" => &["name", "at", "pos", "rot", "rotate", "bone"],
         _ => return None,
     })
 }
@@ -3343,7 +3343,7 @@ impl<'a> Parser<'a> {
                 let mname = kw
                     .get("name")
                     .or_else(|| pos.first())
-                    .ok_or_else(|| format!("{ctx}: marker(name, at=(x,y,z), rot=(rx,ry,rz)) needs a name"))?
+                    .ok_or_else(|| format!("{ctx}: marker(name, at=(x,y,z), rot=(rx,ry,rz), bone=\"Bone\") needs a name"))?
                     .as_str(&ctx)?
                     .to_string();
                 let v3 = |keys: &[&str], idx: usize| -> Result<Option<Vec3>, String> {
@@ -3355,8 +3355,9 @@ impl<'a> Parser<'a> {
                 };
                 let at = v3(&["at", "pos"], 1)?.unwrap_or(Vec3::ZERO);
                 let rot_deg = v3(&["rot", "rotate"], 2)?.unwrap_or(Vec3::ZERO);
+                let bone = kw.get("bone").or_else(|| pos.get(3)).map(|v| v.as_str(&ctx)).transpose()?.map(str::to_string);
                 self.scene
-                    .set_marker(&mname, sculta_core::SceneMarker { at, rot_deg })
+                    .set_marker(&mname, sculta_core::SceneMarker { at, rot_deg, bone })
                     .map_err(|e| self.map_scene_err(&ctx, e))?;
                 return Ok(Val::Bool(true));
             }

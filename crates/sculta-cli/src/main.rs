@@ -111,6 +111,11 @@ fn print_help() {
                                  and ortho_height or fov_y_degrees)\n\
            --rigged              Write a skinned .glb with skeleton and animation clips (needs a rig;\n\
                                  implies --scene; spring bones go to <out>.springs.json)\n\
+           --game-ready          With --rigged: join all bound parts into one skinned mesh with one material\n\
+                                 and one colour texture atlas\n\
+           --atlas-size PX       Atlas side for --game-ready: a power of two from 64 to 2048 (default 2048)\n\
+           --roughness-map       With --game-ready: add a second texture that keeps each part's roughness and\n\
+                                 metalness (default: one averaged value)\n\
            --rig FILE            Rig JSON (bones, bind, poses, anims); replaces any rig defined in the script\n\
            --pose NAME|FILE[,..] Render posed: `rest`, a pose or clip from the rig, or a pose JSON file\n\
                                  ({{\"Bone\": [rx,ry,rz]}} degrees). Needs a PNG output; shows ALL parts.\n\
@@ -434,6 +439,9 @@ fn main() {
     let mut pose_opts = pose::PoseOptions::default();
     let mut preset_option = false;
     let mut rigged = false;
+    let mut game_ready = false;
+    let mut atlas_size: Option<u32> = None;
+    let mut roughness_map = false;
     let mut max_statements: Option<usize> = None;
     let mut max_macro_calls: Option<usize> = None;
     let mut in_file: Option<String> = None;
@@ -683,6 +691,22 @@ fn main() {
                 export_scene = true;
                 i += 1;
             }
+            "--game-ready" => {
+                game_ready = true;
+                i += 1;
+            }
+            "--roughness-map" => {
+                roughness_map = true;
+                i += 1;
+            }
+            "--atlas-size" => {
+                let Some(n) = args.get(i + 1).and_then(|v| v.parse::<u32>().ok()) else {
+                    eprintln!("ERR: --atlas-size requires a size in pixels (e.g. 1024)");
+                    process::exit(2);
+                };
+                atlas_size = Some(n);
+                i += 2;
+            }
             flag @ ("--max-statements" | "--max-macro-calls") => {
                 let Some(n) = args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) else {
                     eprintln!("ERR: {flag} requires a whole number (0 = no limit)");
@@ -735,6 +759,19 @@ fn main() {
     if preset_option && camera_path.is_some() {
         eprintln!("ERR: --camera supplies both view and image dimensions");
         process::exit(2)
+    }
+    if game_ready && !rigged {
+        eprintln!("ERR: --game-ready applies to a rigged export: add --rigged");
+        process::exit(2);
+    }
+    if !game_ready && (atlas_size.is_some() || roughness_map) {
+        eprintln!("ERR: --atlas-size and --roughness-map need --game-ready");
+        process::exit(2);
+    }
+    let game = sculta_core::GameReady { atlas_size: atlas_size.unwrap_or(sculta_core::MAX_ATLAS_SIZE), roughness_map };
+    if let Err(e) = game.validate() {
+        eprintln!("ERR: --atlas-size: {e}");
+        process::exit(2);
     }
     if rigged {
         let is_glb = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb"));
@@ -882,7 +919,7 @@ fn main() {
                         fail_output(format!("render failed: {e}"));
                     }
                 } else if rigged {
-                    match pose::export_rigged(&scene, &pose_opts, out) {
+                    match pose::export_rigged(&scene, &pose_opts, out, game_ready.then_some(&game)) {
                         Ok(notes) => {
                             for note in notes {
                                 eprintln!("NOTE: {note}");

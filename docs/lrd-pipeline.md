@@ -190,6 +190,17 @@ The `.glb` holds a `Skeleton` of the rig's bones, one skinned mesh per bound par
 materials and textures as the ordinary export), and one glTF animation per clip, sampled at 30 fps plus
 every key time, plus extra samples wherever a step would turn more than 90 degrees, since a step near 180 degrees would play backwards. MCP (native `sculta-mcp`): `export` with `rigged: true`.
 
+For an engine or client that wants one mesh, one material and one texture, add `--game-ready`:
+
+```sh
+sculta eval --rigged --game-ready --out model.glb model.sculta
+```
+
+It joins the bound parts and bakes their colours into one atlas of up to 2048 px; details and limits are in
+[the CLI reference](reference/cli.md#game-ready-characters). Give props a place to hang with
+`marker("RacketGrip", at=(x,y,z), rot=(rx,ry,rz), bone="RightHand")`: Godot imports it as a `Node3D` under a
+`BoneAttachment3D`, Blender as an empty parented to the bone.
+
 - Author each movable thing as its own part (`forearm_l`, not one welded body).
 - A part bound to one bone is rigid. A part bound to a list of bones bends along them (tails, aerials,
   torsos). A part with no `bind` is written as a static mesh and listed in a note.

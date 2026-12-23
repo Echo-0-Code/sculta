@@ -2066,6 +2066,11 @@ impl BitWriter {
     }
 }
 
+/// An opaque 8-bit RGB image as PNG bytes.
+pub(crate) fn encode_rgb_png(w: usize, h: usize, rgb: Vec<u8>) -> Vec<u8> {
+    encode_png(&Framebuffer { w, h, rgb, alpha: Vec::new(), zbuf: Vec::new() })
+}
+
 /// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
 /// Combines PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
 fn encode_png(fb: &Framebuffer) -> Vec<u8> {
