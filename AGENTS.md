@@ -44,7 +44,7 @@ If your agent already has a shell tool, you don't even need MCP—pipe scripts d
 ```bash
 # 1. Read the compact zero-shot language spec (~485 o200k tokens) and optional topics
 sculta spec
-sculta spec --topic deform   # also: curves, uv, remesh, scene, rig, character
+sculta spec --topic deform   # also: curves, uv, remesh, scene, rig, motion, character
 
 # 2. Build, verify watertightness + zero-overhead critique, export CAD/mesh, and render a 4-view preview in ~15 ms
 #    (Add --scene for multi-part scripts so ALL named parts export/render together!)

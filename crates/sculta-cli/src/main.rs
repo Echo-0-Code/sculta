@@ -10,6 +10,7 @@ use std::process;
 
 mod camera;
 mod shot;
+mod motion;
 mod pose;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -83,6 +84,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
         "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--audio FILE.wav] [--compare PATTERN]".into(),
         "voice" => "ARGS...   (runs $SCULTA_VOICE or lrd-voice: say TEXT -o FILE.wav, lipsync FILE.wav, ...)".into(),
+        "motion" => "list [WORDS | FILE.glb] [--json] | show CLIP[,CLIP..] [-o PNG] [--frames N] [--view V] [--size PX] [--on SCRIPT] [--from CLIP[,..]] | mannequin | pack".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -92,7 +94,7 @@ fn command_usage(cmd: &str) -> Option<String> {
 fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
-    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "shot", "voice", "version"]
+    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "motion", "shot", "voice", "version"]
         .iter()
         .filter_map(|cmd| command_usage(cmd))
         .collect::<Vec<_>>()
@@ -137,7 +139,7 @@ fn print_help() {
          EXAMPLES:\n\
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
            sculta render --pose wave --frames 4 --view front -o sheet.png figure.sculta\n\
-           sculta spec --topic deform     # also: curves, uv, remesh, scene, rig\n\
+           sculta spec --topic deform     # also: curves, uv, remesh, scene, rig, motion, character\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
@@ -193,7 +195,11 @@ fn main() {
     if cmd == "help" || (!matches!(cmd, "--version" | "-V") && help_flag) {
         let topic = if cmd == "help" { &args[1] } else { cmd };
         let usage = command_usage(topic).unwrap_or_else(|| unknown_command(topic));
-        let extra = if topic == "shot" { format!("\n\n{SHOT_HELP}") } else { String::new() };
+        let extra = match topic {
+            "shot" => format!("\n\n{SHOT_HELP}"),
+            "motion" => format!("\n\n{}", motion::HELP),
+            _ => String::new(),
+        };
         write_stdout_line(&format!("USAGE:\n  {usage}{extra}\n\n  -h, --help  Print this help"));
         return;
     }
@@ -217,6 +223,16 @@ fn main() {
                 process::exit(1);
             }
         },
+        "motion" => {
+            match motion::run(&args[1..]) {
+                Ok(text) => write_stdout_line(&text),
+                Err(e) => {
+                    eprintln!("ERR: {e}");
+                    process::exit(1);
+                }
+            };
+            return;
+        }
         "spec" => {
             let mut dialect = Dialect::Pipe;
             let mut gbnf = false;
@@ -237,7 +253,7 @@ fn main() {
                     }
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
-                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene|rig|character)");
+                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene|rig|motion|character)");
                             process::exit(2);
                         }
                         topic = Some(args[i + 1].clone());

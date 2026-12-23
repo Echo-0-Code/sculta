@@ -35,7 +35,7 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (`npx -y sculta-3d`):
 ```bash
 sculta spec                                       # Print ~485-token core language reference
-sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene | rig | character
+sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene | rig | motion | character
 sculta spec --gbnf                                # Print GBNF grammar for constrained decoding
 sculta lint --json script.sculta                   # Deterministic Layer A lint + contact graph
 sculta render --scene --pose run --frames 4 --cols 4 --view front -o sheet.png rig.sculta   # clip frames; --time T,.. instead of --frames; --frame-to rest|union|x0,y0,z0,x1,y1,z1 fixes the camera; --camera cam.json renders one frame
@@ -143,6 +143,26 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `fracture("part", n=8, seed=, inner=(r,g,b), at=, grain=, stretch=, pattern="voronoi"|"radial")`: watertight Voronoi chunks `part_frag{i}` (group `part_frags`) for game destruction; cut faces tagged `inner`; `pattern="radial"` breaks a pane like glass around `at`
   - `character`: `blend([...], k=)`, `offset(d, clip=, round=)`, `paint(shape, at=, size=, mat=)`, `bind(part, "all", smooth=)` — see `examples/cute_camper.sculta`
   - `scene` covers parent nodes (`part | group("roof/panels")`), `pivot("base")` and copies sharing one mesh (`inst(_tile, at=[(0,0,0),(2,0,0)], group="roof/panels")`). Export all copies with `--scene` / `scene: true` across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
+
+### Humanoid animation: start from a ready-made clip
+
+240 CC0 humanoid clips (walks, runs, idles, combat, bows, spells, tools, sitting, swimming, deaths) are built in. Do not key a walk or a sword swing by hand; take the nearest clip and edit it.
+
+```sculta
+# after the bones of a humanoid (names: Hips, Spine, Head, LeftUpperArm, LeftLowerArm, LeftUpperLeg ...)
+motion("walk", "kaykit/Walking_A")                             # retargeted to this rig's size and rest pose
+motion("carry", "ual1/Walk", bones="lower")                    # layer: legs from one clip...
+motion("carry", "ual2/Walk_Carry", bones="upper", speed=1.5)   # ...arms from another, lengths matched
+motion_pose("aim", "kaykit/Ranged_Bow_Aiming_Idle", 0.5)       # one moment as a named pose
+pose("aim", "Head", (0, 0, 20))                                # then change a bone
+```
+
+1. `sculta motion mannequin > hero.sculta` prints a whole rigged humanoid to start from.
+2. `sculta motion list sword` finds clips; `sculta motion show "ual1/Sword_Attack,kaykit/Melee_2H_Attack_Chop" -o sheet.png` draws them, one row each.
+3. `sculta render --pose walk --frames 8 --cols 8 --view right -o walk.png hero.sculta` shows it on your model. Look from the side and the front.
+4. `sculta eval --rigged --out hero.glb hero.sculta` exports skeleton and clips.
+
+`sculta spec --topic motion` has every option and clip name. Clips from disk work too: `motion("run", "hero.glb", from="Run")`.
 
 ### Rig conventions
 

@@ -15,6 +15,7 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
 | `inspect` | Yes | No | Inspect invariants and features of a mesh file (`.glb`, `.obj`, `.stl`). See [inspect](#inspect). |
 | `shot` | Yes | No | Render every frame of an animated shot file (`SHOT.json`) in one process. See [shot](#shot). |
+| `motion` | Yes | No | Browse the built-in humanoid clips: `list`, `show` (contact sheet), `mannequin` (print a rigged figure), `pack`. See [motion](#motion). |
 | `spec` | Yes | Yes | Print the compiled `Sculta-Pipe` or `Sculta-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
 | `mcp` | Separate binary (`sculta-mcp`) | Yes (`sculta mcp` / `sculta-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
 | `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`sculta 0.4.6`). |
@@ -78,7 +79,7 @@ The default `quad` shows front, right, top and isometric views. When a projected
 
 ### `spec`
 
-- Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene|rig|character>] [--gbnf]` (also accepts topic as a positional argument, e.g. `sculta spec deform`). Aliases: `pose` = `rig`, `characters` and `soft` = `character`, `normals` = `uv`. An unknown topic exits `2`. Source: `crates/sculta-lang/src/lib.rs` `spec_topic`.
+- Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene|rig|motion|character>] [--gbnf]` (also accepts topic as a positional argument, e.g. `sculta spec deform`). Aliases: `pose` = `rig`, `characters` and `soft` = `character`, `normals` = `uv`. An unknown topic exits `2`. Source: `crates/sculta-lang/src/lib.rs` `spec_topic`.
 
 ## Output formats
 
@@ -112,6 +113,18 @@ sculta inspect box.glb
 ```
 
 A missing input file exits `1`. A missing file argument or an unknown unit exits `2`. `--yup` / `--no-yup` set the glTF up-axis handling on import.
+
+## motion
+
+```
+sculta motion list walk                          # names holding every word, with lengths; --json for a list
+sculta motion list hero.glb                      # the clips in a skinned humanoid .glb
+sculta motion show "ual1/Walk,kaykit/Throw" --frames 8 --view right -o sheet.png
+sculta motion show "kaykit/Throw" --on hero.sculta -o throw.png     # on your own rig
+sculta motion mannequin > hero.sculta            # a whole rigged humanoid to edit
+```
+
+`show` draws one row per clip on the built-in mannequin (the figure's left is blue, its right orange). `pack` rebuilds the built-in library; use `tools/lrd/pack_motion.py`.
 
 ## Pose, rig and clip rendering
 

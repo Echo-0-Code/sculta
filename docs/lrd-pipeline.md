@@ -9,6 +9,7 @@ First-pass models are made in Sculta, then exported for Godot 4.7. This is Lost 
 | Tiling PBR materials | `tools/lrd/material_maps.py` (MaterialCraft), then `--texture <material>=<folder>` |
 | Baked lighting and AO atlas per room | `sculta-gamedev bake-light` |
 | Skinned models with animation clips | `sculta eval --rigged`, or `sculta-gamedev rigged` for a Godot character (also writes a `.tscn`) |
+| Humanoid clips to start from (KayKit, Quaternius, or any humanoid `.glb`) | `motion("walk", "kaykit/Walking_A")`, `sculta motion list` and `show` |
 | Poses made at runtime (GDScript walks, IK, creatures) baked to a clip for `sculta shot` | `tools/lrd/bake_clip.gd` |
 | Procedural animal skeletons and spring bones | `lrd_animal_actions` (`animal_skeleton.gd`) |
 | Humanoid skeleton and spring bones | `lrd_npc_actions` (`humanoid_skeleton.gd`) |
@@ -204,6 +205,24 @@ every key time, plus extra samples wherever a step would turn more than 90 degre
 - Without `--rigged` the export is the unskinned rest pose, byte for byte the same whether or not there is a rig.
 
 `tools/lrd/rig_model.py` (Blender headless) still reads the same JSON if a model has to go through Blender.
+
+### Humanoid motion
+
+![Four clips on the mannequin](assets/rig/motion.png)
+
+`motion("walk", "kaykit/Walking_A")` after the bones lays a ready-made clip on the rig. The 240 built-in clips are CC0 (KayKit
+Character Animations, Quaternius Universal Animation Library 1 and 2) and go by the names used in GodotLibrary's
+`Godot Humanoid Retarget` pack, so `ual1/Walk` here and there are the same motion. `sculta spec --topic motion` has the options.
+
+- **How it fits.** Each limb is turned to point where the source's did, so arms-down, A-pose and T-pose rigs, and rigs with more or
+  fewer spine bones, all work. Hip travel scales with leg length, and the hips are raised or lowered so the lower foot keeps
+  the source's height when thigh and shin proportions differ. Hands and feet are not pinned: use `reach_key` for a hand that
+  must stay on a rail.
+- **Other sources.** `motion("run", "D:/clips/hero.glb", from="Run")` reads any skinned humanoid `.glb` with Godot, Mixamo, Unreal, KayKit or Blender bone
+  names, resting in a standing T- or A-pose. Convert `.fbx` files first. Our own procedural moves come this way too:
+  `lrd_npc_actions/tools/bake_animations.gd` writes `humanoid_moves.glb`.
+- **Keep licensed clips out of this repo.** It is public and the library ships in the binary: CC0 only. Mixamo files stay on disk.
+- **Travel.** Most clips are in place. Dodges, some deaths and rolls move the hips; `in_place=true` takes out the drift.
 
 ### Weights
 

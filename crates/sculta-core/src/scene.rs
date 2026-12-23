@@ -533,6 +533,12 @@ impl Scene {
         crate::import::read_glb_file(&self.resolve_import_path(path)?).map(std::borrow::Cow::Owned)
     }
 
+    /// The animation clips of a skinned humanoid `.glb`: an attached asset, or a file under the
+    /// same access rules as `load(...)`.
+    pub fn load_motions(&self, path_or_key: &str) -> Result<Vec<crate::motion::Motion>, String> {
+        crate::motion::Motion::from_glb(&self.glb_source(path_or_key)?)
+    }
+
     fn read_scene_parts(
         &self,
         path_or_key: &str,
