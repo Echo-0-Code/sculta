@@ -128,7 +128,8 @@ pub fn generate_godot_tscn(
         out.push_str(")\n");
     }
 
-    let _ = writeln!(out, "\n[node name=\"{asset_name}\" type=\"StaticBody3D\"]");
+    let root = tscn_string(&godot_node_name(asset_name));
+    let _ = writeln!(out, "\n[node name=\"{root}\" type=\"StaticBody3D\"]");
     let _ = writeln!(
         out,
         "\n[node name=\"Visual\" parent=\".\" instance=ExtResource(\"1_visual\")]"
@@ -146,7 +147,7 @@ pub fn generate_godot_tscn(
     let pv = report.pivot_offset;
     let pv = Vec3::new(pv[0], pv[1], pv[2]);
     for sock in sockets {
-        let sname = GameEngine::Godot.format_socket_name(&sock.name);
+        let sname = tscn_string(&GameEngine::Godot.format_socket_name(&sock.name));
         let p = Vec3::new(sock.position[0], sock.position[1], sock.position[2]) * report.model_scale + pv;
         let _ = writeln!(
             out,
@@ -160,6 +161,16 @@ pub fn generate_godot_tscn(
     out
 }
 
+/// The name Godot's importer gives a glTF node: it replaces the characters a node name cannot hold.
+fn godot_node_name(name: &str) -> String {
+    name.replace(['.', ':', '@', '/', '"', '%'], "_")
+}
+
+/// Escape `text` for a quoted `.tscn` string.
+fn tscn_string(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Godot does not read `_LODn` names, so without ranges every level draws at once.
 fn write_lod_ranges(out: &mut String, report: &CompileReport) {
     let levels = report.lods.len();
@@ -168,9 +179,10 @@ fn write_lod_ranges(out: &mut String, report: &CompileReport) {
     }
     let near = report.lod0_extent.max(0.1) * 8.0;
     let switch = |level: usize| near * 2.5_f64.powi(level as i32 - 1);
-    let parent = format!("Visual/{}_root", report.asset_name);
+    let asset = tscn_string(&godot_node_name(&report.asset_name));
+    let parent = format!("Visual/{asset}_root");
     for level in 0..levels {
-        let name = report.engine.format_lod_name(&report.asset_name, level);
+        let name = report.engine.format_lod_name(&asset, level);
         let _ = writeln!(out, "\n[node name=\"{name}\" parent=\"{parent}\"]");
         if level > 0 {
             let _ = writeln!(out, "visibility_range_begin = {:.2}", switch(level));
