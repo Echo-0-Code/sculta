@@ -3416,6 +3416,7 @@ fn decimate_to_goal(
             v_tris[vi].push(ti);
         }
     }
+    let mut on_border = vec![false; verts.len()];
     if keep_borders {
         // Edges between two materials, each with the triangles on either side.
         let mut edges: std::collections::HashMap<(usize, usize), SmallVec<[usize; 2]>> =
@@ -3432,6 +3433,8 @@ fn decimate_to_goal(
             if side.len() != 2 || tris[side[0]].1 == tris[side[1]].1 {
                 continue;
             }
+            on_border[a] = true;
+            on_border[b] = true;
             let (pa, pb) = (verts[a], verts[b]);
             let along = pb - pa;
             let len = along.len();
@@ -3667,7 +3670,13 @@ fn decimate_to_goal(
         // On a guarded edge an endpoint may keep a thin wall intact even when
         // the QEM optimum crosses it. Apply the same normal check to each point.
         let endpoints = [verts[u], verts[v]];
-        let fallback = if index.is_some() { &endpoints[..] } else { &[] };
+        // Their cost was not weighed, so a border vertex must not end up at an inner one.
+        let fallback = match (index.is_some(), on_border[u], on_border[v]) {
+            (false, ..) => &[],
+            (true, true, false) => &endpoints[..1],
+            (true, false, true) => &endpoints[1..],
+            _ => &endpoints[..],
+        };
         let mut candidates = std::iter::once(item.best_pt)
             .chain(fallback.iter().copied().filter(|&p| p != item.best_pt));
         let Some(new_p) = candidates.find(|&p| {
@@ -3681,6 +3690,7 @@ fn decimate_to_goal(
         // Perform collapse: merge v into u at new_p
         verts[u] = new_p;
         quadrics[u] = quadrics[u].add(&quadrics[v]);
+        on_border[u] |= on_border[v];
         alive_vert[v] = false;
         vert_ver[u] = vert_ver[u].wrapping_add(1);
 

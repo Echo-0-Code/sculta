@@ -124,12 +124,12 @@ These results come from the 2026-12-21 verification run that this document recor
 
 - (a) `cargo test -p sculta-core --test fuzz_invariants` aborts with `STATUS_STACK_BUFFER_OVERRUN` on Windows debug builds. The same failure appears on unpatched HEAD.
 - (b) `cargo test -p sculta-lang --test lang_expressiveness` overflows the stack in `test_parametric_def_macros` (defined at `crates/sculta-lang/tests/lang_expressiveness.rs:124`). It passes when run with `RUST_MIN_STACK=67108864` set.
-- (c) `cargo test -p sculta-core --test decimate_borders` fails in `borders_hold_their_line` (defined at `crates/sculta-core/tests/decimate_borders.rs:57`) on `origin/main`. The test file is listed as added on origin/main only (`git diff --name-status upstream/main origin/main`), so upstream/main has no copy of it. The run's notes label this failure as upstream; that label is not verified here.
+- (c) `cargo test -p sculta-core --test decimate_borders` fails in `borders_hold_their_line` (defined at `crates/sculta-core/tests/decimate_borders.rs:57`) on `origin/main`. The test file is listed as added on origin/main only (`git diff --name-status upstream/main origin/main`), so upstream/main has no copy of it. The run's notes label this failure as upstream; that label is not verified here. Fixed on 2026-12-24: a collapse could fall back to the inner end of an edge and pull the border with it.
 - Apart from (a) to (c), the `cargo test` runs for `sculta-lang`, `sculta-core`, `sculta-cad`, `sculta-cine` and `sculta-gamedev` passed in that run.
 
 ### Other observed facts (2026-12-21)
 
-- `sculta --version` on the release binary built from current main at `C:/Users/dmcha/AppData/Local/Temp/claude/s/188054347515/scratchpad/v2/target_merged/release/sculta.exe` prints `sculta 0.4.6`.
+- `sculta --version` on a release binary built from current main prints `sculta 0.4.6`.
 - The same binary is **7,538,176 bytes** (`ls -l`). `ROADMAP.md` and `CONTRIBUTING.md` say "~1.7–1.8 MB native". That figure does not match this build.
 - `sculta print --help` on the same binary prints `ERR: unknown subcommand 'print'`. The git-style `sculta print` dispatch described in `contribute/sculta-print.md` is not in this build (see that file).
 - `tests/e2e/` has 222 `@h.test_case(...)` decorators across `test_tier1_features.py` (95), `test_tier2_boundaries.py` (95), `test_tier3_cross_feature.py` (20) and `test_tier4_scenarios.py` (12). The suite was not run on 2026-12-21.
