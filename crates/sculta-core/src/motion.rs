@@ -1155,7 +1155,7 @@ mod tests {
     fn figure(scale: f64) -> Rig {
         let mut rig = Rig::default();
         let mut bone = |name: &str, parent: &str, h: [f64; 3], t: [f64; 3]| {
-            rig.bones.push(Bone { name: name.into(), parent: parent.into(), head: h.map(|v| v * scale), tail: t.map(|v| v * scale), rest: None });
+            rig.bones.push(Bone { name: name.into(), parent: parent.into(), head: h.map(|v| v * scale), tail: t.map(|v| v * scale), rest: None, orient: false });
         };
         bone("Hips", "", [0.0, 0.0, 0.95], [0.0, 0.0, 1.05]);
         bone("Spine", "Hips", [0.0, 0.0, 1.05], [0.0, 0.0, 1.45]);

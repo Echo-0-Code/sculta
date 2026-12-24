@@ -615,6 +615,7 @@ mod tests {
                 head: [0.0, 0.0, i as f64],
                 tail: [0.0, 0.0, i as f64 + 1.0],
                 rest: None,
+                orient: false,
             });
         }
         rig

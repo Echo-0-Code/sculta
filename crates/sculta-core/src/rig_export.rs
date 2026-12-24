@@ -5,12 +5,14 @@
 //!
 //! Joints carry no rest rotation: each sits at its bone's `head` on the model's own axes, so a
 //! clip rotation is written as authored and the export moves exactly like the posed preview.
+//! A bone with `orient` is the exception: its joint rests with +Y from `head` to `tail`, and
+//! everything written in joint space is converted so the motion stays the same.
 
 use crate::export_opts::{patch_glb_json, prepare_part};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
-use crate::rig::{Clip, Rig};
+use crate::rig::{Bone, Clip, Rig};
 use crate::rig_join::{join_parts, unwrap_together, GameReady, PartOrder};
 use crate::{rig_import, rig_morph};
 use crate::bone_names::BoneNames;
@@ -183,6 +185,9 @@ fn springs_with_end_length(rig: &Rig, k: f64) -> Vec<Value> {
                     along = std::array::from_fn(|i| tip[i] - origin[i]);
                 }
             }
+            if bone.orient {
+                along = [0.0, 1.0, 0.0];
+            }
             map.entry("end_axis").or_insert_with(|| end_axis(along).into());
         }
     }
@@ -342,6 +347,7 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
     }
     let attachments = attach_markers(scene, rig, k, &mut json)?;
     let clips = add_clips(rig, k, &mut json, &mut bin)?;
+    orient_joints(rig, &mut json, &mut bin)?;
     Ok(RiggedGlb {
         bytes: join_glb(&glb, json, bin)?,
         unbound,
@@ -353,7 +359,8 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
 
 /// Hitbox capsules in Godot terms (Y-up metres): per bone, the offset from the bone head and
 /// the capsule axis; plus one upright `body` capsule around every bound vertex, for a
-/// `CharacterBody3D`. Bones carry no rest rotation, so bone space is the model axes.
+/// `CharacterBody3D`. Both are on the model axes, also for a bone with a rest turn:
+/// `tools/lrd/hitboxes.gd` takes that turn out.
 pub fn hitboxes_json(scene: &Scene, rig: &Rig, k: f64) -> Result<Value, String> {
     let hits = rig.hitboxes(scene)?;
     let bones: Vec<Value> = hits
@@ -767,6 +774,124 @@ fn local_motion(rig: &Rig, worlds: &[rig_import::Mat4], i: usize, v: &[f64; 6], 
     let back = rig_import::inverse(&parent).unwrap_or(parent);
     let (t, q, _) = rig_import::decompose(&rig_import::mul(&back, &rig_import::mul(&motion, &worlds[i])));
     (t, q)
+}
+
+/// Rest turn of a joint as `[x, y, z, w]`: the shortest one that takes +Y onto head -> tail for a
+/// bone with `orient`, none otherwise.
+fn aim(bone: &Bone) -> [f64; 4] {
+    if !bone.orient {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let [x, y, z] = Vec3::from_array(yup(std::array::from_fn(|i| bone.tail[i] - bone.head[i]))).normalized().to_array();
+    let q = [z, 0.0, -x, 1.0 + y];
+    let len = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    // Straight down has no shortest way: half a turn about X.
+    if len < 1e-9 {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    q.map(|v| v / len)
+}
+
+/// Quaternion product `a * b`.
+fn times(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let ([ax, ay, az, aw], [bx, by, bz, bw]) = (a, b);
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn conjugate(q: [f64; 4]) -> [f64; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+fn turn(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let p = times(times(q, [v[0], v[1], v[2], 0.0]), conjugate(q));
+    [p[0], p[1], p[2]]
+}
+
+/// Move a node from the unturned space of its parent joint into the turned one (`parent`), and
+/// give it its own rest turn (`own`).
+fn turn_node(node: &mut Value, parent: [f64; 4], own: [f64; 4]) {
+    let back = conjugate(parent);
+    if let Some(at) = node.get("translation").cloned() {
+        let at = std::array::from_fn(|i| at[i].as_f64().unwrap_or(0.0));
+        node["translation"] = json!(turn(back, at).map(|v| v as f32));
+    }
+    let rest = node.get("rotation").map_or([0.0, 0.0, 0.0, 1.0], |r| {
+        std::array::from_fn(|i| r[i].as_f64().unwrap_or(0.0))
+    });
+    let rest = times(times(back, rest), own);
+    if rest != [0.0, 0.0, 0.0, 1.0] {
+        node["rotation"] = json!(rest.map(|v| v as f32));
+    }
+}
+
+/// Rewrite the float accessor `index` element by element (one this crate wrote: tightly packed).
+fn rewrite<const N: usize>(json: &Value, bin: &mut [u8], index: &Value, change: impl Fn(usize, [f64; N]) -> [f64; N]) -> Result<(), String> {
+    let bad = || "malformed joint accessor".to_string();
+    let acc = &json["accessors"][index.as_u64().ok_or_else(bad)? as usize];
+    let view = &json["bufferViews"][acc["bufferView"].as_u64().ok_or_else(bad)? as usize];
+    let at = view["byteOffset"].as_u64().ok_or_else(bad)? as usize;
+    let len = view["byteLength"].as_u64().ok_or_else(bad)? as usize;
+    for (n, element) in bin.get_mut(at..at + len).ok_or_else(bad)?.chunks_exact_mut(N * 4).enumerate() {
+        let old = std::array::from_fn(|i| {
+            f64::from(f32::from_le_bytes([element[i * 4], element[i * 4 + 1], element[i * 4 + 2], element[i * 4 + 3]]))
+        });
+        element.copy_from_slice(&floats(change(n, old)));
+    }
+    Ok(())
+}
+
+/// Give the joints of bones with `orient` their rest turn. The export so far has every script
+/// joint on the model axes; this converts the joint nodes, the nodes hanging from them, the
+/// inverse bind matrices and the clip keys, so each vertex moves as before.
+fn orient_joints(rig: &Rig, json: &mut Value, bin: &mut [u8]) -> Result<(), String> {
+    if !rig.bones.iter().any(|b| b.orient) {
+        return Ok(());
+    }
+    let turns: Vec<[f64; 4]> = rig.bones.iter().map(aim).collect();
+    let parents: Vec<[f64; 4]> = rig
+        .bones
+        .iter()
+        .map(|b| rig.bone(&b.parent).map_or([0.0, 0.0, 0.0, 1.0], aim))
+        .collect();
+    let joints: Vec<u64> = json["skins"][0]["joints"].as_array().ok_or("no skin")?.iter().filter_map(Value::as_u64).collect();
+    let joint_of = |node: &Value| joints.iter().position(|j| node.as_u64() == Some(*j));
+    for (i, &joint) in joints.iter().enumerate() {
+        turn_node(&mut json["nodes"][joint as usize], parents[i], turns[i]);
+        // Markers: they keep their place and turn in the rest pose.
+        let children = json["nodes"][joint as usize]["children"].as_array().cloned().unwrap_or_default();
+        for child in children.iter().filter(|c| joint_of(c).is_none()) {
+            let child = child.as_u64().ok_or("bad child node")? as usize;
+            turn_node(&mut json["nodes"][child], turns[i], [0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+    rewrite(json, bin, &json["skins"][0]["inverseBindMatrices"], |n, m: [f64; 16]| {
+        let mut out = m;
+        // Column-major: turning every column is the inverse rest turn times the matrix.
+        let back = conjugate(turns[n]);
+        for c in 0..4 {
+            let v = turn(back, [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]]);
+            out[c * 4..c * 4 + 3].copy_from_slice(&v);
+        }
+        out
+    })?;
+    for animation in json["animations"].as_array().into_iter().flatten() {
+        for channel in animation["channels"].as_array().into_iter().flatten() {
+            let Some(i) = joint_of(&channel["target"]["node"]) else { continue };
+            let output = &animation["samplers"][channel["sampler"].as_u64().ok_or("channel without sampler")? as usize]["output"];
+            let back = conjugate(parents[i]);
+            match channel["target"]["path"].as_str() {
+                Some("rotation") => rewrite(json, bin, output, |_, q| times(times(back, q), turns[i]))?,
+                Some("translation") => rewrite(json, bin, output, |_, v| turn(back, v))?,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Channels of a loaded clip as the file had them, for bones without keys of their own.

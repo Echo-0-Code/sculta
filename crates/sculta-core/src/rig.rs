@@ -26,6 +26,10 @@ pub struct Bone {
     /// Rest transform of a bone loaded from a file. Script bones have none: no turn, no scale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest: Option<crate::rig_import::Rest>,
+    /// Give the joint of a script bone a rest turn in the rigged export, so that its +Y runs from
+    /// `head` to `tail`. The motion is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orient: bool,
 }
 
 /// A part follows one bone rigidly, or bends smoothly along several.
@@ -567,6 +571,12 @@ impl Rig {
             if all.into_iter().any(|v| !v.is_finite()) {
                 return Err(format!("rig: bone '{}' has a non-finite head or tail", b.name));
             }
+            if b.orient && Vec3::from_array(b.head) == Vec3::from_array(b.tail) {
+                return Err(format!("rig: bone '{}' has orient but its tail is at its head", b.name));
+            }
+        }
+        if self.has_rest() && self.bones.iter().any(|b| b.orient) {
+            return Err("rig: orient is for script rigs; a loaded skeleton keeps its own joint turns".into());
         }
         for b in &self.bones {
             if !b.parent.is_empty() && !seen.contains(b.parent.as_str()) {
@@ -1967,8 +1977,8 @@ mod tests {
         limb = crate::remesh::remesh_voxel(&limb, 0.05, 1).expect("remesh");
         limb.translate(Vec3::new(0.0, 0.0, 1.0));
         let mut rig = Rig::default();
-        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None });
-        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None });
+        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None, orient: false });
+        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None, orient: false });
         rig.bind.insert("limb".into(), Bind::Many(vec!["a".into(), "b".into()]));
         rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 4, smooth: 10 });
         let w = rig.mesh_skin_weights("limb", &limb);
@@ -2002,8 +2012,8 @@ mod tests {
         sleeve = crate::remesh::remesh_voxel(&sleeve, 0.05, 1).expect("remesh");
         sleeve.translate(Vec3::new(0.0, 0.0, 1.0));
         let mut rig = Rig::default();
-        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None });
-        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None });
+        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None, orient: false });
+        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None, orient: false });
         rig.bind.insert("limb".into(), Bind::Many(vec!["a".into(), "b".into()]));
         rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 4, smooth: 10 });
         rig.bind.insert("sleeve".into(), Bind::Many(vec!["a".into(), "b".into()]));

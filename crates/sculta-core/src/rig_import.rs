@@ -246,6 +246,9 @@ impl Rig {
                 bone.name, self.bones[i].parent
             ));
         }
+        if bone.orient {
+            return Err(format!("bone '{}' is loaded from a file and keeps its own turn; orient does not apply", bone.name));
+        }
         let old = self.rest_worlds(k);
         let mut worlds = old.clone();
         let head = yup(bone.head.map(|v| v * k));
@@ -596,6 +599,7 @@ pub(crate) fn read_rig(glb: &[u8], k: f64) -> Result<(Rig, SkinReader, Vec<Strin
             head: heads[i],
             tail: tail.to_array(),
             rest: Some(Rest { translation, rotation, scale, world: worlds[j] }),
+            orient: false,
         });
     }
     if mirrored > 0 {

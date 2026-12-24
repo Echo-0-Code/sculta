@@ -1008,7 +1008,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "name",
         ],
         "units" | "unit" => &["name", "unit"],
-        "bone" => &["name", "parent", "head", "tail"],
+        "bone" => &["name", "parent", "head", "tail", "orient"],
         "bind" => &["part", "bones", "bone", "falloff", "influences", "smooth", "from"],
         "weight" => &["part", "bone", "center", "radius", "strength", "hardness"],
         "spring" => &["root", "end", "stiffness", "drag", "gravity", "end_length"],
@@ -2675,6 +2675,7 @@ impl<'a> Parser<'a> {
                     head: point(2, "head")?.to_array(),
                     tail: point(3, "tail")?.to_array(),
                     rest: None,
+                    orient: kw.get("orient").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false),
                 };
                 if bone.name.is_empty() {
                     return Err(format!("{ctx}: bone name is empty"));
