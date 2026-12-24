@@ -18,8 +18,8 @@ static func apply(model: Node, json_path: String) -> SpringBoneSimulator3D:
 	sim.setting_count = springs.size()
 	for i in springs.size():
 		var s: Dictionary = springs[i]
-		var root := skeleton.find_bone(s.root)
-		var end := skeleton.find_bone(s.end)
+		var root := _bone(skeleton, s.root)
+		var end := _bone(skeleton, s.end)
 		sim.set_root_bone(i, root)
 		sim.set_end_bone(i, end)
 		sim.set_extend_end_bone(i, true)
@@ -31,3 +31,8 @@ static func apply(model: Node, json_path: String) -> SpringBoneSimulator3D:
 		sim.set_drag(i, float(s.get("drag", 0.35)))
 		sim.set_gravity(i, float(s.get("gravity", 0.0)))
 	return sim
+
+## Godot's glTF import writes ":" and "/" in bone names as "_" (mixamorig:Hips).
+static func _bone(skeleton: Skeleton3D, bone: String) -> int:
+	var idx := skeleton.find_bone(bone)
+	return idx if idx >= 0 else skeleton.find_bone(bone.replace(":", "_").replace("/", "_"))
