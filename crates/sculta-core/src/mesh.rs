@@ -1871,6 +1871,7 @@ impl PolyMesh {
         for (s, c) in by_ptr {
             *by_name.entry(s).or_insert(0) += c;
         }
+        by_name.remove(crate::primitives::END_RUN_TAG);
         by_name.into_iter().map(|(t, c)| (t.to_string(), c)).collect()
     }
 }

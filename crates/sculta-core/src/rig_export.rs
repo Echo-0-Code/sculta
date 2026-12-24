@@ -212,8 +212,9 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
     let mut names: Vec<String> = Vec::new();
     let mut meshes: Vec<Arc<PolyMesh>> = Vec::new();
     for node in scene.placed_nodes() {
-        let (prepared, pivot) =
-            prepare_part(&Arc::new(node.world_mesh().into_owned()), &scene.export_settings);
+        let mut world = node.world_mesh().into_owned();
+        rig.drop_end_rings(node.name, &mut world);
+        let (prepared, pivot) = prepare_part(&Arc::new(world), &scene.export_settings);
         let mut mesh = (*prepared).clone();
         if pivot.len_sq() > 0.0 {
             mesh.translate(pivot);

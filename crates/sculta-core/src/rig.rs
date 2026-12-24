@@ -11,6 +11,7 @@
 use crate::instancing::Trs;
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
+use crate::primitives::END_RUN_TAG;
 use crate::scene::Scene;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -415,8 +416,10 @@ fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
 }
 
 /// Part `name` of `scene` in model space, for a weight transfer's source.
-fn scene_part(scene: &Scene, name: &str) -> Option<PolyMesh> {
-    scene.placed_nodes().find(|n| n.name == name).map(|n| n.world_mesh().into_owned())
+fn scene_part(rig: &Rig, scene: &Scene, name: &str) -> Option<PolyMesh> {
+    let mut mesh = scene.placed_nodes().find(|n| n.name == name)?.world_mesh().into_owned();
+    rig.drop_end_rings(name, &mut mesh);
+    Some(mesh)
 }
 
 /// A mesh's triangles in a uniform grid, for finding the nearest point on its surface.
@@ -735,6 +738,80 @@ impl Rig {
         out
     }
 
+    /// Take the extra rings `tube()` puts near its open ends out of a part that bends. They keep
+    /// Booleans robust, but a ring takes its weights from where it lies, which kinks a string
+    /// stretched between two bones. A rigid part keeps them, and so does one with shape keys,
+    /// whose offsets go by vertex.
+    pub(crate) fn drop_end_rings(&self, part: &str, mesh: &mut PolyMesh) {
+        let bends = self.bind.get(part).is_some_and(|b| b.bones().len() > 1)
+            || self.transfer.contains_key(part)
+            || self.weights.iter().any(|b| b.part == part);
+        if !bends || self.shapes.iter().any(|s| s.part == part) {
+            return;
+        }
+        // For each vertex: the faces on it, and whether it is on an end run and on the tube beyond.
+        let mut faces: Vec<Vec<usize>> = vec![Vec::new(); mesh.verts.len()];
+        let mut sides = vec![(false, false); mesh.verts.len()];
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let (end, tube) = (f.has_tag(END_RUN_TAG), f.has_tag("tube"));
+            for &v in &f.verts {
+                faces[v].push(fi);
+                sides[v].0 |= end;
+                sides[v].1 |= tube && !end;
+            }
+        }
+        let mut dropped = false;
+        for v in 0..mesh.verts.len() {
+            if sides[v] != (true, true) {
+                continue;
+            }
+            let at = mesh.verts[v];
+            // Edge neighbours of `v`, each with whether its edge is on an end run.
+            let mut next: Vec<(usize, bool)> = Vec::new();
+            for &fi in &faces[v] {
+                let f = &mesh.faces[fi];
+                let n = f.verts.len();
+                let Some(i) = f.verts.iter().position(|&x| x == v) else { continue };
+                let end = f.has_tag(END_RUN_TAG);
+                next.extend([f.verts[(i + 1) % n], f.verts[(i + n - 1) % n]].map(|u| (u, end)));
+            }
+            // The ring slides along its straight wall edge onto the end of the tube.
+            let toward = |u: usize| (mesh.verts[u] - at).normalized();
+            let Some(u) = next.iter().filter(|n| n.1).map(|n| n.0).find(|&u| {
+                next.iter().any(|&(w, end)| !end && (toward(u) + toward(w)).len() < 1e-4)
+            }) else {
+                continue;
+            };
+            // Every face it moves must stay in its own plane.
+            let step = mesh.verts[u] - at;
+            if faces[v].iter().any(|&fi| step.dot(mesh.face_normal(fi)).abs() > 1e-6 * step.len()) {
+                continue;
+            }
+            for fi in std::mem::take(&mut faces[v]) {
+                let f = &mut mesh.faces[fi];
+                let Some(i) = f.verts.iter().position(|&x| x == v) else { continue };
+                if f.verts.contains(&u) {
+                    // The face has both ends of the edge: it loses the corner.
+                    if f.uvs.len() == f.verts.len() {
+                        f.uvs.remove(i);
+                    }
+                    if f.colors.len() == f.verts.len() {
+                        f.colors.remove(i);
+                    }
+                    f.verts.remove(i);
+                } else {
+                    f.verts[i] = u;
+                    faces[u].push(fi);
+                }
+            }
+            dropped = true;
+        }
+        if dropped {
+            mesh.faces.retain(|f| f.verts.len() >= 3);
+            mesh.compact_unused_verts();
+        }
+    }
+
     /// Skin weights of every vertex of `mesh` (part `part`, model space). With `smooth` passes the
     /// weights are diffused over the surface; otherwise this is [`Rig::skin_weights`] per vertex.
     pub fn mesh_skin_weights(&self, part: &str, mesh: &PolyMesh) -> Vec<Vec<(usize, f64)>> {
@@ -912,7 +989,8 @@ impl Rig {
         let mut out: Option<PolyMesh> = None;
         for node in scene.placed_nodes() {
             let mut mesh = node.world_mesh().into_owned();
-            let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(scene, name))?;
+            self.drop_end_rings(node.name, &mut mesh);
+            let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(self, scene, name))?;
             let colors: Vec<[f32; 3]> = all
                 .into_iter()
                 .map(|weights| {
@@ -968,8 +1046,9 @@ impl Rig {
             if !self.bind.contains_key(node.name) {
                 continue;
             }
-            let mesh = node.world_mesh();
-            let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(scene, name))?;
+            let mut mesh = node.world_mesh().into_owned();
+            self.drop_end_rings(node.name, &mut mesh);
+            let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(self, scene, name))?;
             for (&v, w) in mesh.verts.iter().zip(all) {
                 if let Some(&(i, wt)) = w.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
                     if wt >= 0.5 {
@@ -1541,6 +1620,7 @@ impl Rig {
         let mut seen = BTreeSet::new();
         for node in scene.placed_nodes() {
             let mut mesh = node.world_mesh().into_owned();
+            self.drop_end_rings(node.name, &mut mesh);
             // An instance binds through its own name, else the part it was spawned from.
             if let Some(bind) = self.bind.get(node.name) {
                 seen.insert(node.name.to_string());
@@ -1551,7 +1631,7 @@ impl Rig {
                         *v = a.apply(*v);
                     }
                 } else {
-                    let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(scene, name))?;
+                    let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(self, scene, name))?;
                     for (v, weights) in mesh.verts.iter_mut().zip(all) {
                         let mut p = Vec3::new(0.0, 0.0, 0.0);
                         for (i, weight) in weights {

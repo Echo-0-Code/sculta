@@ -559,3 +559,44 @@ fn orient_is_refused_where_it_has_no_meaning() {
         assert!(refused.err().unwrap().contains("orient"));
     }
 }
+
+#[test]
+/// A thin string pulled at its middle: `tube()` gives it an extra ring near each end for Booleans,
+/// which must not reach the skin, or its weights kink the straight runs (issue #130).
+#[test]
+fn a_skinned_tube_has_no_end_rings_to_kink_it() {
+    let path = "[(0, 0, 0.462), (0, 0, 0), (0, 0, -0.462)]";
+    let tip = "box(0.01, 0.01, 0.01, at=(0, 0, 0.458))";
+    let rig = r#"
+bone("Root", "", (0, 0, -0.07), (0, 0, 0.07))
+bone("T", "Root", (0, 0, 0.462), (0, 0, 0.30))
+bone("M", "Root", (0, 0, 0), (0, -0.03, 0))
+bind("s", ["T", "M"], falloff=3, influences=2)
+key("draw", 0, "M", (0, 0, 0))
+key("draw", 1, "M", (0, 0, 0, 0, -0.3, 0))
+"#;
+    // The ring stands 40 radii, 0.1, in from each end.
+    let ringed = |heights: Vec<f64>| heights.iter().any(|z| (z.abs() - 0.362).abs() < 1e-4);
+    for part in [
+        format!("tube({path}, r=0.0025)"),
+        format!("tube({path}, r=0.0025) | cut({tip})"),
+        format!("union([tube({path}, r=0.0025), box(0.01, 0.01, 0.01, at=(0.2, 0, 0))])"),
+    ] {
+        let scene = scene(&format!("s = {part}{rig}"));
+        assert!(ringed(scene.get_part("s").unwrap().verts.iter().map(|v| v.z).collect()), "{part}");
+        let (posed, _) = scene.rig.posed_mesh(&scene, &Default::default()).unwrap();
+        assert!(!ringed(posed.verts.iter().map(|v| v.z).collect()), "{part}");
+        assert!(sculta_core::invariants::MeshInvariants::compute(&posed).watertight, "{part}");
+        for game in [None, Some(&GameReady::default())] {
+            let glb = scene.export_rigged_glb_with(&scene.rig, game).unwrap().bytes;
+            let (json, bin) = chunks(&glb);
+            for mesh in json["meshes"].as_array().unwrap() {
+                for prim in mesh["primitives"].as_array().unwrap() {
+                    let at = floats(&json, bin, &prim["attributes"]["POSITION"], 3);
+                    // The file is Y-up.
+                    assert!(!ringed(at.iter().map(|p| f64::from(p[1])).collect()), "{part}");
+                }
+            }
+        }
+    }
+}
