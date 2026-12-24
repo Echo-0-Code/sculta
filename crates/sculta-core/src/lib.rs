@@ -48,6 +48,7 @@ pub mod selector;
 pub(crate) mod simd;
 pub mod spatial;
 pub mod step_brep;
+pub mod terrain;
 pub mod units;
 pub mod uv;
 pub mod uv_place;

@@ -524,6 +524,72 @@ fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     }
 }
 
+/// An (x, y) pair.
+fn point2(v: &Val, ctx: &str) -> Result<(f64, f64), String> {
+    match v {
+        Val::List(l) if l.len() == 2 => Ok((l[0].as_num(ctx)?, l[1].as_num(ctx)?)),
+        _ => Err(format!("{ctx}: expected a pair (a, b)")),
+    }
+}
+
+/// The terrain shaping and colouring ops: flatten, raise, dig and ground_color.
+fn ground_op(
+    op: &str,
+    mesh: &PolyMesh,
+    pos: &[Val],
+    kw: &HashMap<String, Val>,
+    uv_scale: f64,
+    ctx: &str,
+) -> Result<PolyMesh, String> {
+    let slots: &[&str] = match op {
+        "flatten" => &["path", "width", "z"],
+        "raise" => &["at", "radius", "height"],
+        "dig" => &["at", "radius", "depth"],
+        _ => &[],
+    };
+    check_positional_slots(pos.len(), slots, kw, ctx)?;
+    let arg = |key: &str| {
+        kw.get(key).or_else(|| slots.iter().position(|s| *s == key).and_then(|i| pos.get(i)))
+    };
+    let need = |key: &str| arg(key).ok_or_else(|| format!("{ctx}: missing argument '{key}'"));
+    let num = |key: &str| need(key)?.as_num(ctx);
+    let out = match op {
+        "flatten" => {
+            let path = match need("path")? {
+                Val::List(points) => points.iter().map(|p| point2(p, ctx)).collect::<Result<Vec<_>, _>>()?,
+                _ => return Err(format!("{ctx}: path is a list of (x, y) points")),
+            };
+            let width = num("width")?;
+            let falloff = kw.get("falloff").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(width);
+            sculta_core::terrain::flatten(mesh, &path, width, num("z")?, falloff, uv_scale)
+        }
+        "raise" | "dig" => {
+            let amount = match op {
+                "dig" => -num("depth")?,
+                _ => kw.get("h").map_or_else(|| num("height"), |v| v.as_num(ctx))?,
+            };
+            sculta_core::terrain::mound(mesh, point2(need("at")?, ctx)?, num("radius")?, amount, uv_scale)
+        }
+        _ => {
+            let colour = |key: &str, default: [f32; 4]| {
+                kw.get(key).map_or(Ok(default), |v| v.as_rgba(ctx))
+            };
+            let slope = match kw.get("slope") {
+                Some(v) => point2(v, ctx)?,
+                None => (25.0, 40.0),
+            };
+            sculta_core::terrain::color_ground(
+                mesh,
+                colour("low", [0.30, 0.45, 0.18, 1.0])?,
+                colour("high", [0.62, 0.66, 0.34, 1.0])?,
+                colour("steep", [0.45, 0.40, 0.34, 1.0])?,
+                slope,
+            )
+        }
+    };
+    out.map_err(|e| format!("{ctx}: {e}"))
+}
+
 /// The axis of radial and deform, given by keyword or position: z when absent, else the first
 /// letter of a string, as mirror and align read it; the kernel refuses a letter other than x, y or
 /// z. Any other value used to mean z.
@@ -699,6 +765,8 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "sweep" => 2,
         "text3d" | "text" => 3,
         "gear" => 5,
+        "terrain" => 2,
+        "ground_z" => 3,
         "load_scene" | "load_solid" | "load_rig" | "retarget" => 2,
         "load" | "import" => 2,
         "pivot" | "group" => 2,
@@ -741,6 +809,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "vcolor" | "bake_color" => 1,
         "solidify" | "deform" | "bisect" => 3,
         "blend" | "offset" | "paint" => 1,
+        "flatten" | "raise" | "dig" => 3,
+        "ground_color" => 0,
         _ => return None,
     })
 }
@@ -813,6 +883,8 @@ const CALL_NAMES: &[&str] = &[
     "text3d",
     "text",
     "gear",
+    "terrain",
+    "ground_z",
     "load",
     "import",
     "load_scene",
@@ -932,6 +1004,10 @@ const PIPE_OP_NAMES: &[&str] = &[
     "blend",
     "offset",
     "paint",
+    "flatten",
+    "raise",
+    "dig",
+    "ground_color",
 ];
 
 /// Render commands can look like typos for unrelated functions such as `sin`.
@@ -1062,6 +1138,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
+        "terrain" => &["size", "cells", "noise", "ridged", "seed", "skirt", "rot", "rotate", "at", "center", "z0"],
+        "ground_z" => &["ground", "x", "y"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
@@ -1136,6 +1214,10 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "multiply",
         ],
         "remesh" => &["voxel_size", "size"],
+        "flatten" => &["path", "width", "z", "falloff"],
+        "raise" => &["at", "radius", "height", "h"],
+        "dig" => &["at", "radius", "depth"],
+        "ground_color" => &["low", "high", "steep", "slope"],
         "retopo" => &["faces", "iterations", "crease", "quads", "loops"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name", "pivot"],
@@ -1226,6 +1308,10 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "bisect"
             | "offset"
             | "paint"
+            | "flatten"
+            | "raise"
+            | "dig"
+            | "ground_color"
     )
 }
 
@@ -2572,6 +2658,16 @@ impl<'a> Parser<'a> {
                         .collect(),
                 ));
             }
+            "ground_z" => {
+                check_positional_slots(pos.len(), &["ground", "x", "y"], &kw, &ctx)?;
+                let ground = match kw.get("ground").or_else(|| pos.first()) {
+                    Some(Val::Mesh(m)) => m,
+                    _ => return Err(format!("{ctx}: ground_z(ground, x, y) needs a terrain mesh")),
+                };
+                let z = sculta_core::terrain::height_at(ground, get_num(1, "x", None)?, get_num(2, "y", None)?)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Num(z));
+            }
             "clearance" => {
                 let (ma, a_name) = if let Some(v) = pos.first() {
                     (
@@ -3531,7 +3627,8 @@ impl<'a> Parser<'a> {
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "hull" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "uv_project" | "retopo" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
-            | "bake_color" | "remesh" | "bisect" | "pivot" | "blend" | "offset" | "paint" => {
+            | "bake_color" | "remesh" | "bisect" | "pivot" | "blend" | "offset" | "paint"
+            | "flatten" | "raise" | "dig" | "ground_color" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -3901,6 +3998,34 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 mesh
+            }
+            "terrain" => {
+                let size = kw.get("size").or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: terrain(size=(x, y), cells=(nx, ny), noise=[(frequency, height), ...])"))?;
+                let size = point2(size, &ctx)?;
+                let cells = match kw.get("cells").or_else(|| pos.get(1)) {
+                    Some(v) => point2(v, &ctx)?,
+                    None => (64.0, 64.0),
+                };
+                let noise = match kw.get("noise") {
+                    Some(Val::List(layers)) => layers.iter().map(|l| point2(l, &ctx)).collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err(format!("{ctx}: noise is a list of (frequency, height) pairs")),
+                    None => Vec::new(),
+                };
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let spec = sculta_core::terrain::TerrainSpec {
+                    size,
+                    cells: (
+                        whole_count_named(cells.0, "cells x", &ctx)?,
+                        whole_count_named(cells.1, "cells y", &ctx)?,
+                    ),
+                    noise,
+                    ridged: kw.get("ridged").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false),
+                    seed: whole_count_named(seed, "seed", &ctx)? as u32,
+                    skirt: kw.get("skirt").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0),
+                    uv_scale: self.scene.unit.meters_per_unit(),
+                };
+                sculta_core::terrain::make_terrain(&spec, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
             "gear" => {
                 let teeth = whole_count_named(
@@ -5135,6 +5260,9 @@ impl<'a> Parser<'a> {
                     op_id,
                 )
                 .map_err(|e| format!("{ctx}: {e}"))
+            }
+            "flatten" | "raise" | "dig" | "ground_color" => {
+                ground_op(op_name, &mesh, &pos, &kw, self.scene.unit.meters_per_unit(), &ctx)
             }
             "hull" => sculta_core::hull::convex_hull(&mesh, op_id)
                 .map_err(|e| format!("{ctx}: {e}")),
