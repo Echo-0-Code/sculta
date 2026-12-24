@@ -1075,13 +1075,13 @@ fn shell_ids(mesh: &PolyMesh) -> (Vec<usize>, usize) {
     let mut label_of_root = vec![usize::MAX; nf];
     let mut shell = vec![0usize; nf];
     let mut count = 0usize;
-    for fi in 0..nf {
+    for (fi, slot) in shell.iter_mut().enumerate() {
         let r = find(&mut parent, fi);
         if label_of_root[r] == usize::MAX {
             label_of_root[r] = count;
             count += 1;
         }
-        shell[fi] = label_of_root[r];
+        *slot = label_of_root[r];
     }
     (shell, count)
 }
@@ -1213,8 +1213,7 @@ pub fn deform_simple(
     }
 
     let vol_after = shell_signed_volumes(&out, &shell, n_shells);
-    for fi in 0..out.faces.len() {
-        let sh = shell[fi];
+    for (fi, &sh) in shell.iter().enumerate() {
         if vol_before[sh] * vol_after[sh] < 0.0 {
             out.flip_face(fi);
         }

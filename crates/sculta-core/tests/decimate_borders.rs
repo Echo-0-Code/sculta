@@ -64,6 +64,6 @@ fn borders_hold_their_line() {
         kept.faces.len()
     );
     let (a, b) = (border_spread(&plain), border_spread(&kept));
-    assert!(b < 0.05, "the border stays on its line: {b}");
+    assert!(b < 1e-3, "the border stays on its line: {b}");
     assert!(b <= a, "no worse than without: {b} vs {a}");
 }

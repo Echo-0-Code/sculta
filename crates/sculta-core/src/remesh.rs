@@ -836,7 +836,7 @@ pub fn box_difference_direct(mesh: &PolyMesh, tool: &PolyMesh, op_id: u32) -> Op
     let tb = tool.aabb();
     let (tmin, tmax) = (tb.min, tb.max);
     let vol_box = (tmax.x - tmin.x) * (tmax.y - tmin.y) * (tmax.z - tmin.z);
-    if !(vol_box > 0.0) || (tool.signed_volume().abs() - vol_box).abs() > 1e-9 * vol_box {
+    if vol_box.is_nan() || vol_box <= 0.0 || (tool.signed_volume().abs() - vol_box).abs() > 1e-9 * vol_box {
         return None;
     }
     let mb = mesh.aabb();
