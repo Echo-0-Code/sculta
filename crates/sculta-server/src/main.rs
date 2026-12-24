@@ -465,23 +465,31 @@ fn send_read_line_error(err: ReadLineError, is_header: bool, stream: &mut TcpStr
     }
 }
 
-fn apply_remaining_deadline(reader: &mut BufReader<TcpStream>, deadline: Instant) -> bool {
-    match deadline.checked_duration_since(Instant::now()) {
-        Some(rem) if !rem.is_zero() => {
-            let _ = reader.get_ref().set_read_timeout(Some(rem));
-            true
+/// Socket reader that caps every read at the time left before `deadline`, so a client
+/// sending one byte at a time cannot hold a worker past it.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.deadline.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => {
+                let _ = self.stream.set_read_timeout(Some(rem));
+                self.stream.read(buf)
+            }
+            _ => Err(std::io::ErrorKind::TimedOut.into()),
         }
-        _ => false,
     }
 }
 
 fn handle_connection(mut stream: TcpStream, workers: usize) {
     let deadline = Instant::now() + REQUEST_READ_DEADLINE;
-    let _ = stream.set_read_timeout(Some(REQUEST_READ_DEADLINE));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
+        Ok(s) => DeadlineStream { stream: s, deadline },
         Err(_) => return,
     });
 
@@ -506,10 +514,6 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut header_lines = 0usize;
     loop {
-        if !apply_remaining_deadline(&mut reader, deadline) {
-            send_read_line_error(ReadLineError::TimedOut, true, &mut stream);
-            return;
-        }
         let mut line = String::new();
         match read_line_limited(&mut reader, &mut line, MAX_HEADER_LINE_BYTES) {
             Ok(0) => break,
@@ -572,11 +576,6 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     if content_len > 0 {
         let mut read_total = 0usize;
         while read_total < content_len {
-            if !apply_remaining_deadline(&mut reader, deadline) {
-                HttpResponse::json(408, "Request Timeout", json!({ "error": "request body read timeout" }))
-                    .write_to(&mut stream);
-                return;
-            }
             match reader.read(&mut body[read_total..]) {
                 Ok(0) => {
                     HttpResponse::json(400, "Bad Request", json!({ "error": "incomplete request body" }))
