@@ -965,7 +965,7 @@ impl Scene {
         {
             opts.deduplicate = false;
         }
-        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_transforms())
+        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_transforms(), &Default::default())
             .map_err(SceneError::OpFailed)?;
         let extras: Vec<(&str, serde_json::Value)> = self
             .parts
@@ -1664,6 +1664,13 @@ impl Scene {
         self.markers.insert(name.to_string(), marker);
         self.revision += 1;
         Ok(())
+    }
+
+    /// Give the bone every marker follows the name `new` returns for it.
+    pub(crate) fn rename_marker_bones(&mut self, new: impl Fn(&str) -> String) {
+        for bone in self.markers.values_mut().filter_map(|m| m.bone.as_mut()) {
+            *bone = new(bone);
+        }
     }
 
     /// Named markers in name order.

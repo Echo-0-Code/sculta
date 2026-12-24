@@ -6,7 +6,9 @@
 
 use crate::export::linear_to_srgb;
 use crate::mesh::PolyMesh;
+use crate::export::PackedGlbPrim;
 use crate::rig_export::{accessor, floats, push};
+use crate::rig_morph::{write_targets, Target};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -261,6 +263,42 @@ fn read_floats<const N: usize>(json: &Value, bin: &[u8], index: &Value) -> Resul
 /// What one texel holds: linear colour, then metalness and roughness.
 type Surface = [f32; 5];
 
+/// Where a part's unwrapped vertices go: the vertex each stands for in the part as it is written on
+/// its own, and that vertex list for the few no unwrapped triangle uses.
+pub(crate) struct PartOrder {
+    /// Per unwrapped vertex, its number in the separate part; `None` for a copy made by a UV seam.
+    first: Vec<Option<u32>>,
+    alone: Vec<([f32; 3], [f32; 3])>,
+    targets: Vec<Target>,
+}
+
+impl PartOrder {
+    pub(crate) fn new(alone: &[PackedGlbPrim], unwrapped: &[PackedGlbPrim], targets: Vec<Target>) -> Self {
+        let mut number: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut start = 0;
+        for prim in alone {
+            number.extend(prim.corners.iter().zip(&prim.indices).map(|(&c, &i)| (c, start + i)));
+            start += prim.positions.len() as u32;
+        }
+        let mut taken = vec![false; start as usize];
+        let mut first = Vec::new();
+        for prim in unwrapped {
+            let base = first.len();
+            first.resize(base + prim.positions.len(), None);
+            for (corner, &i) in prim.corners.iter().zip(&prim.indices) {
+                let slot = &mut first[base + i as usize];
+                if let (None, Some(&n)) = (*slot, number.get(corner)) {
+                    if !std::mem::replace(&mut taken[n as usize], true) {
+                        *slot = Some(n);
+                    }
+                }
+            }
+        }
+        let alone = alone.iter().flat_map(|p| p.positions.iter().copied().zip(p.normals.iter().copied())).collect();
+        Self { first, alone, targets }
+    }
+}
+
 /// The joined geometry while it is collected.
 #[derive(Default)]
 struct Joined {
@@ -280,12 +318,14 @@ pub(crate) fn join_parts(
     bin: &mut Vec<u8>,
     name: &str,
     opts: &GameReady,
+    orders: &HashMap<&str, PartOrder>,
     weights: &WeightsOf<'_>,
 ) -> Result<(), String> {
     let nodes = json["nodes"].as_array().cloned().unwrap_or_default();
     let mut kept = Vec::new();
     let mut out = Joined::default();
     let mut double_sided = false;
+    let mut joined_parts: Vec<(String, usize)> = Vec::new();
     for node in nodes {
         let part = node["name"].as_str().unwrap_or_default();
         let mesh = node["mesh"].as_u64().map(|m| json["meshes"][m as usize].clone());
@@ -322,16 +362,104 @@ pub(crate) fn join_parts(
             out.joints.extend(joints);
             out.weights.extend(w);
         }
-        if !taken {
+        if taken {
+            joined_parts.push((part.to_string(), out.positions.len()));
+        } else {
             kept.push(node);
         }
     }
     if out.indices.is_empty() {
         return Err("game-ready: the bound parts have no triangles".into());
     }
+    let targets = reorder(&mut out, &joined_parts, orders, weights)?;
     keep_only(json, bin, kept)?;
-    write_joined(json, bin, name, opts, &out, double_sided);
+    let mesh = write_joined(json, bin, name, opts, &out, double_sided);
+    write_targets(json, bin, mesh, &[out.positions.len()], &targets);
     Ok(())
+}
+
+/// Put the vertices in the order of the separate parts, seam copies last, and gather the morph
+/// targets of all parts over them. `parts` are names with the end of their vertices.
+fn reorder(
+    m: &mut Joined,
+    parts: &[(String, usize)],
+    orders: &HashMap<&str, PartOrder>,
+    weights: &WeightsOf<'_>,
+) -> Result<Vec<Target>, String> {
+    let order = |name: &str| orders.get(name).ok_or("game-ready: a joined part has no vertex order");
+    let mut total = 0;
+    for (name, _) in parts {
+        total += order(name)?.alone.len();
+    }
+    let mut place = Vec::with_capacity(m.positions.len());
+    let mut out = Joined {
+        positions: vec![[0.0; 3]; total],
+        normals: vec![[0.0; 3]; total],
+        uvs: vec![[0.0; 2]; total],
+        surfaces: vec![[0.0; 5]; total],
+        joints: vec![0; total * 4],
+        weights: vec![0.0; total * 4],
+        indices: Vec::new(),
+    };
+    let mut base = 0;
+    for (name, end) in parts {
+        let order = order(name)?;
+        if place.len() + order.first.len() != *end {
+            return Err(format!("game-ready: part '{name}' was written with another vertex count than planned"));
+        }
+        // Vertices of the separate part that no triangle uses still hold their number.
+        let positions: Vec<[f32; 3]> = order.alone.iter().map(|v| v.0).collect();
+        if let Some((joints, w)) = weights(name, &positions)? {
+            out.joints[base * 4..][..joints.len()].copy_from_slice(&joints);
+            out.weights[base * 4..][..w.len()].copy_from_slice(&w);
+        }
+        for (i, v) in order.alone.iter().enumerate() {
+            (out.positions[base + i], out.normals[base + i]) = *v;
+        }
+        for first in &order.first {
+            place.push(match first {
+                Some(n) => base + *n as usize,
+                None => {
+                    total += 1;
+                    total - 1
+                }
+            });
+        }
+        base += order.alone.len();
+    }
+    out.positions.resize(total, [0.0; 3]);
+    out.normals.resize(total, [0.0; 3]);
+    out.uvs.resize(total, [0.0; 2]);
+    out.surfaces.resize(total, [0.0; 5]);
+    out.joints.resize(total * 4, 0);
+    out.weights.resize(total * 4, 0.0);
+    for (from, &to) in place.iter().enumerate() {
+        out.positions[to] = m.positions[from];
+        out.normals[to] = m.normals[from];
+        out.uvs[to] = m.uvs[from];
+        out.surfaces[to] = m.surfaces[from];
+        out.joints[to * 4..to * 4 + 4].copy_from_slice(&m.joints[from * 4..from * 4 + 4]);
+        out.weights[to * 4..to * 4 + 4].copy_from_slice(&m.weights[from * 4..from * 4 + 4]);
+    }
+    out.indices = m.indices.iter().map(|&i| place[i as usize] as u32).collect();
+    let mut targets: Vec<Target> = Vec::new();
+    let mut from = 0;
+    for (name, end) in parts {
+        for t in &order(name)?.targets {
+            let at = targets.iter().position(|o| o.name == t.name).unwrap_or_else(|| {
+                targets.push(Target { name: t.name.clone(), rank: t.rank, positions: vec![[0.0; 3]; total], normals: vec![[0.0; 3]; total] });
+                targets.len() - 1
+            });
+            for (i, &to) in place[from..*end].iter().enumerate() {
+                targets[at].positions[to] = t.positions[i];
+                targets[at].normals[to] = t.normals[i];
+            }
+        }
+        from = *end;
+    }
+    targets.sort_by_key(|t| t.rank);
+    *m = out;
+    Ok(targets)
 }
 
 fn material_surface(material: &Value) -> Surface {
@@ -433,7 +561,7 @@ fn keep_only(json: &mut Value, bin: &mut Vec<u8>, mut nodes: Vec<Value>) -> Resu
     Ok(())
 }
 
-fn write_joined(json: &mut Value, bin: &mut Vec<u8>, name: &str, opts: &GameReady, m: &Joined, double_sided: bool) {
+fn write_joined(json: &mut Value, bin: &mut Vec<u8>, name: &str, opts: &GameReady, m: &Joined, double_sided: bool) -> usize {
     const VERTICES: Option<u32> = Some(34962);
     let count = m.positions.len();
     let wide = |v: &[f32]| floats(v.iter().copied().map(f64::from));
@@ -500,6 +628,7 @@ fn write_joined(json: &mut Value, bin: &mut Vec<u8>, name: &str, opts: &GameRead
     );
     let node = push(json, "nodes", json!({"name": name, "mesh": mesh}));
     push(&mut json["scenes"][0], "nodes", json!(node));
+    mesh
 }
 
 /// Metalness and roughness averaged over the surface.

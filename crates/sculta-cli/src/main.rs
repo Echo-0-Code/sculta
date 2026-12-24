@@ -118,6 +118,8 @@ fn print_help() {
            --atlas-size PX       Atlas side for --game-ready: a power of two from 64 to 2048 (default 2048)\n\
            --roughness-map       With --game-ready: add a second texture that keeps each part's roughness and\n\
                                  metalness (default: one averaged value)\n\
+           --bone-names NAME     With --rigged: name humanoid bones for keep|godot|unity|unreal|blender|mixamo,\n\
+                                 or as a JSON file says (default: keep)\n\
            --rig FILE            Rig JSON (bones, bind, poses, anims); replaces any rig defined in the script\n\
            --pose NAME|FILE[,..] Render posed: `rest`, a pose or clip from the rig, or a pose JSON file\n\
                                  ({{\"Bone\": [rx,ry,rz]}} degrees). Needs a PNG output; shows ALL parts.\n\
@@ -458,6 +460,7 @@ fn main() {
     let mut game_ready = false;
     let mut atlas_size: Option<u32> = None;
     let mut roughness_map = false;
+    let mut bone_names = None;
     let mut max_statements: Option<usize> = None;
     let mut max_macro_calls: Option<usize> = None;
     let mut in_file: Option<String> = None;
@@ -711,6 +714,20 @@ fn main() {
                 game_ready = true;
                 i += 1;
             }
+            "--bone-names" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("ERR: --bone-names requires keep, godot, unity, unreal, blender, mixamo or a JSON file");
+                    process::exit(2);
+                };
+                match pose::bone_names(value) {
+                    Ok(names) => bone_names = Some(names),
+                    Err(e) => {
+                        eprintln!("ERR: --bone-names: {e}");
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--roughness-map" => {
                 roughness_map = true;
                 i += 1;
@@ -778,6 +795,10 @@ fn main() {
     }
     if game_ready && !rigged {
         eprintln!("ERR: --game-ready applies to a rigged export: add --rigged");
+        process::exit(2);
+    }
+    if bone_names.is_some() && !rigged {
+        eprintln!("ERR: --bone-names applies to a rigged export: add --rigged");
         process::exit(2);
     }
     if !game_ready && (atlas_size.is_some() || roughness_map) {
@@ -935,7 +956,7 @@ fn main() {
                         fail_output(format!("render failed: {e}"));
                     }
                 } else if rigged {
-                    match pose::export_rigged(&scene, &pose_opts, out, game_ready.then_some(&game)) {
+                    match pose::export_rigged(&scene, &pose_opts, out, game_ready.then_some(&game), bone_names.as_ref()) {
                         Ok(notes) => {
                             for note in notes {
                                 eprintln!("NOTE: {note}");

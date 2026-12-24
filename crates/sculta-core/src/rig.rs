@@ -49,14 +49,38 @@ pub struct Clip {
     pub length: Option<f64>,
     #[serde(default)]
     pub tracks: BTreeMap<String, Vec<Vec<f64>>>,
+    /// Morph-target weights per shape name: `[time, weight]` keys.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shapes: BTreeMap<String, Vec<[f64; 2]>>,
 }
 
 impl Clip {
     /// Declared length, or the last key time.
     pub fn duration(&self) -> f64 {
         self.length.unwrap_or_else(|| {
-            self.tracks.values().flatten().filter_map(|k| k.first().copied()).fold(0.0, f64::max)
+            let bones = self.tracks.values().flatten().filter_map(|k| k.first().copied());
+            bones.chain(self.shapes.values().flatten().map(|k| k[0])).fold(0.0, f64::max)
         })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.values().all(Vec::is_empty) && self.shapes.values().all(Vec::is_empty)
+    }
+
+    /// Weight of a shape at `time`: linear between keys, held before the first and after the last.
+    pub fn shape_weight(&self, shape: &str, time: f64) -> f64 {
+        let mut keys = self.shapes.get(shape).cloned().unwrap_or_default();
+        keys.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let after = keys.iter().position(|k| k[0] > time);
+        match (after, keys.last()) {
+            (_, None) => 0.0,
+            (None, Some(last)) => last[1],
+            (Some(0), _) => keys[0][1],
+            (Some(i), _) => {
+                let (a, b) = (keys[i - 1], keys[i]);
+                a[1] + (b[1] - a[1]) * (time - a[0]) / (b[0] - a[0])
+            }
+        }
     }
 }
 
@@ -137,6 +161,9 @@ pub struct Rig {
     /// they cover (a sleeve follows the arm, shorts the thighs) rather than being weighted alone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub transfer: BTreeMap<String, String>,
+    /// Named variants of parts, exported as morph targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<crate::rig_morph::Shape>,
 }
 
 /// A capsule fitted to the vertices one bone owns, in model units (Z up).
@@ -536,6 +563,25 @@ impl Rig {
                         ));
                     }
                     pose_entry(&k[1..], &format!("rig: clip '{name}' bone '{bone}'"))?;
+                }
+            }
+        }
+        let mut shapes = BTreeSet::new();
+        for shape in &self.shapes {
+            if !shapes.insert((shape.part.as_str(), shape.name.as_str())) {
+                return Err(format!("rig: part '{}' has shape '{}' twice", shape.part, shape.name));
+            }
+            if shape.offsets.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(format!("rig: shape '{}' of part '{}' has a non-finite offset", shape.name, shape.part));
+            }
+        }
+        for (name, clip) in &self.anims {
+            for (shape, keys) in &clip.shapes {
+                if !self.shapes.iter().any(|s| s.name == *shape) {
+                    return Err(format!("rig: clip '{name}' has keys for unknown shape '{shape}'"));
+                }
+                if keys.iter().flatten().any(|v| !v.is_finite()) || keys.iter().any(|k| k[0] < 0.0) {
+                    return Err(format!("rig: clip '{name}' shape '{shape}': a key is [time, weight] with time >= 0"));
                 }
             }
         }

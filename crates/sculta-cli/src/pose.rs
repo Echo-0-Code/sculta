@@ -1,5 +1,6 @@
 //! `--pose` / `--rig` / `--time` / `--frames` / `--cols` / `--frame-to`: render a rigged scene in a pose or clip frame.
 
+use sculta_core::bone_names::BoneNames;
 use sculta_core::render::Camera;
 use sculta_core::rig::{render_posed_png, FrameTo, Pose, PoseRequest, Rig};
 use sculta_core::{Scene, SceneError};
@@ -72,8 +73,24 @@ pub fn export_rigged(
     opts: &PoseOptions,
     glb: &Path,
     game: Option<&sculta_core::GameReady>,
+    names: Option<&BoneNames>,
 ) -> Result<Vec<String>, SceneError> {
-    scene.export_rigged_glb_path_with(&load_rig(scene, opts)?, glb, game)
+    let rig = load_rig(scene, opts)?;
+    match names {
+        Some(names) => scene.export_rigged_glb_path_named(&rig, glb, game, names),
+        None => scene.export_rigged_glb_path_with(&rig, glb, game),
+    }
+}
+
+/// `--bone-names`: a built-in scheme, or a JSON file with names of your own.
+pub fn bone_names(value: &str) -> Result<BoneNames, String> {
+    if let Some(names) = BoneNames::scheme(value) {
+        return Ok(names);
+    }
+    if !Path::new(value).is_file() {
+        return Err(format!("'{value}' is neither keep, godot, unity, unreal, blender or mixamo nor a JSON file"));
+    }
+    BoneNames::from_json(&fs::read_to_string(value).map_err(|e| format!("read {value}: {e}"))?)
 }
 
 /// Render the posed scene. Returns a line per note for the caller to print.
