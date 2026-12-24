@@ -204,6 +204,10 @@ pub struct Observation {
     pub text: String,
 }
 
+/// Wrapper so the list sits behind a thin pointer.
+#[derive(Debug, Clone)]
+struct FsImportRoots(Vec<std::path::PathBuf>);
+
 #[derive(Debug, Clone)]
 pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
@@ -231,8 +235,8 @@ pub struct Scene {
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
     /// Additional allowed root directories for filesystem imports (e.g. repeatable MCP `--root`).
-    /// Boxed to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
-    fs_import_roots: Option<Box<[std::path::PathBuf]>>,
+    /// One pointer wide to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
+    fs_import_roots: Option<Box<FsImportRoots>>,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
     /// Total macro calls one script may make; 0 means no limit.
@@ -351,13 +355,13 @@ impl Scene {
         self.fs_import_roots = if roots.is_empty() {
             None
         } else {
-            Some(roots.into_boxed_slice())
+            Some(Box::new(FsImportRoots(roots)))
         };
     }
 
     /// Additional allowed root directories for filesystem imports.
     pub fn fs_import_roots(&self) -> &[std::path::PathBuf] {
-        self.fs_import_roots.as_deref().unwrap_or(&[])
+        self.fs_import_roots.as_ref().map_or(&[], |roots| roots.0.as_slice())
     }
 
     /// Compact verification/export freshness summary for agents and supervising Watchers.
