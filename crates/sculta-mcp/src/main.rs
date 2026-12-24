@@ -750,12 +750,13 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // matches sculta-server's requ
 enum Frame {
     Line(String),
     TooLong,
+    InvalidUtf8,
     Eof,
 }
 
 /// Read one newline-delimited JSON-RPC frame, fenced by `max_bytes`.
-/// An oversized frame is drained up to its newline so the next call starts on
-/// a fresh request; the caller can report the error and keep the session.
+/// An oversized or non-UTF-8 frame is consumed up to its newline so the next call
+/// starts on a fresh request; the caller can report the error and keep the session.
 fn read_frame<R: io::BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Frame> {
     let mut raw: Vec<u8> = Vec::new();
     let mut too_long = false;
@@ -780,22 +781,20 @@ fn read_frame<R: io::BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Fr
         }
         reader.consume(take);
         if nl.is_some() {
-            return frame_from_bytes(raw, too_long);
+            return Ok(frame_from_bytes(raw, too_long));
         }
     }
-    frame_from_bytes(raw, too_long)
+    Ok(frame_from_bytes(raw, too_long))
 }
 
-fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> io::Result<Frame> {
+fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> Frame {
     if too_long {
-        return Ok(Frame::TooLong);
+        return Frame::TooLong;
     }
     if raw.is_empty() {
-        return Ok(Frame::Eof);
+        return Frame::Eof;
     }
-    let line = String::from_utf8(raw)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 in frame"))?;
-    Ok(Frame::Line(line))
+    String::from_utf8(raw).map_or(Frame::InvalidUtf8, Frame::Line)
 }
 
 // MCP clients can launch the server from a different folder than the project.
@@ -856,6 +855,17 @@ fn main() {
                         "code": -32600,
                         "message": format!("request exceeds {MAX_FRAME_BYTES}-byte frame limit")
                     }
+                });
+                if !write_line(&stdout, &err) {
+                    break;
+                }
+                continue;
+            }
+            Frame::InvalidUtf8 => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": "parse error: request is not valid UTF-8" }
                 });
                 if !write_line(&stdout, &err) {
                     break;
@@ -2022,6 +2032,7 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         match frame {
             Frame::Line(line) => assert_eq!(line, expected),
             Frame::TooLong => panic!("expected a line, got an oversized frame"),
+            Frame::InvalidUtf8 => panic!("expected a line, got invalid utf-8"),
             Frame::Eof => panic!("expected a line, got eof"),
         }
     }
