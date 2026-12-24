@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::string_add, reason = "tests")]
 
 use sculta_core::math::Vec3;
+use sculta_core::retarget::RetargetOptions;
 use sculta_core::Scene;
 use sculta_lang::{eval_script_typed, Dialect};
 
@@ -115,12 +116,13 @@ fn a_walk_on_much_shorter_legs_keeps_its_foot_down() {
     assert!(slide(&locked) < 0.003, "{}", slide(&locked));
     let free = slide(&place(", feet=false"));
     assert!(free > 0.006, "{free}");
-    // The figure goes as far as its legs are long, and the note says how much a foot slides.
+    // The figure goes as far as its legs are long, and the slide is reported.
     let hips = |t: f64| locked.rig.pose_named("walk", t).unwrap()["Hips"];
     let gone = hips(0.0)[4] - hips(1.0)[4];
     assert!((gone - 0.6 * 0.35 / 0.9).abs() < 0.01, "{gone}");
-    let note = locked.take_notes().join("\n");
-    assert!(note.contains("x0.389") && note.contains(" mm"), "{note}");
+    let options = RetargetOptions { name: Some("again".into()), ..RetargetOptions::default() };
+    let done = locked.retarget("walk", "walk.glb", &options).unwrap();
+    assert!((done.scale - 0.35 / 0.9).abs() < 0.001 && done.slide_mm.unwrap() < 3.0, "{done:?}");
 }
 
 #[test]
