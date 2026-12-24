@@ -39,6 +39,8 @@ const SHOT_HELP: &str = r#"OPTIONS:
   --draft              2 samples and shadow maps of at most 1024, for look checks
   --nearest            Hard-edged texels instead of smoothed ones, for pixel-art textures
                        (as "texture_filter": "nearest" in the shot file)
+  --ps1                PS1 look: snapped vertices, affine textures, dithered 15-bit
+                       colour, low resolution (as "style": "ps1")
   --timings            CPU time per stage (shadows, raster, ao, shade, ...), per frame and on average
   --audio FILE.wav     Mix the shot's "speech" lines to one sound file that starts with the first
                        frame rendered (ffmpeg -framerate FPS -i f_%04d.png -i FILE.wav out.mp4)
@@ -82,7 +84,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
-        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--audio FILE.wav] [--compare PATTERN]".into(),
+        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--nearest] [--ps1] [--timings] [--audio FILE.wav] [--compare PATTERN]".into(),
         "voice" => "ARGS...   (runs $SCULTA_VOICE or lrd-voice: say TEXT -o FILE.wav, lipsync FILE.wav, ...)".into(),
         "motion" => "list [WORDS | FILE.glb] [--json] | show CLIP[,CLIP..] [-o PNG] [--frames N] [--view V] [--size PX] [--on SCRIPT] [--from CLIP[,..]] | mannequin | pack".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),

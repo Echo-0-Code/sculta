@@ -93,6 +93,9 @@ fn global(r: &Renderer) -> u64 {
     if !s.decals.is_empty() {
         h.text(&format!("{:?}", s.decals));
     }
+    if let Some(retro) = &s.retro {
+        h.text(&format!("{retro:?}"));
+    }
     h.finish()
 }
 

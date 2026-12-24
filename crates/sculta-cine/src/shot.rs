@@ -76,6 +76,15 @@ pub struct Shot {
     /// Lines that characters say: each moves mouth and jaw parts over time.
     #[serde(default)]
     pub speech: Vec<Speech>,
+    /// `ps1` for the PS1 look; load such a shot with [`crate::ps1::parse`] or [`crate::read_shot`].
+    #[serde(default)]
+    pub style: Option<String>,
+    /// Settings of the PS1 look, used when `style` or `--ps1` turns it on.
+    #[serde(default)]
+    pub ps1: Option<crate::ps1::Ps1>,
+    /// The look as set up by [`crate::ps1::parse`].
+    #[serde(skip)]
+    pub retro: Option<crate::ps1::Retro>,
 }
 
 /// A spoken line and the parts it moves.
@@ -1070,6 +1079,9 @@ impl Shot {
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=8192).contains(&self.width) || !(1..=8192).contains(&self.height) {
             return Err("width and height must each be in 1..=8192".into());
+        }
+        if self.style.is_some() && self.retro.is_none() {
+            return Err("a shot with a style must be loaded with ps1::parse or read_shot".into());
         }
         if self.frames[1] < self.frames[0] {
             return Err("frames must be [first, last] with last >= first".into());

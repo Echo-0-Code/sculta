@@ -180,6 +180,35 @@ Lens and film effects, all off by default and each constant or keyed:
 
 `ao` and focus are screen-space: translucent materials cast no occlusion and are blurred with what is behind them.
 
+## PS1 style
+
+![The same frame of a textured crate without the style (left) and with it (right)](assets/shot-ps1.png)
+
+`"style": "ps1"` in the shot file, or `--ps1` on the command line, draws the shot the way the first PlayStation
+did: vertices jump between whole pixels, textures warp, and the picture is small, in dithered 15-bit colour.
+It is off by default. It also sets `samples` to 1, `shutter` to 0 and `texture_filter` to `nearest`, unless the
+shot file sets them; a file that says `"samples": 8` stays anti-aliased.
+
+Every part can be adjusted or turned off on its own:
+
+```json
+"style": "ps1",
+"ps1": {"resolution": [240, 427], "upscale": 4, "snap": 1.0, "affine": 1.0, "color_bits": 5, "dither": true}
+```
+
+| Key | Effect |
+|---|---|
+| `resolution` | Size to render at; the frames written are `resolution` times `upscale`, whatever `width` and `height` say. Left out, the frames stay `width` x `height`: the shot renders at that size divided by `upscale` (rounded up, the last row and column of blocks cropped). |
+| `upscale` | Whole-number enlargement with hard pixels, up to 64. By default it brings the short side near 240 (3 for 1280x720), or 1 when `resolution` is given. |
+| `snap` | Projected vertices round to a grid this many rendered (not enlarged) pixels apart; default 1, 0 is off. Corners shared between faces round the same way, so no cracks open. A vertex that sits on the edge of another face, without being one of its corners, can leave a gap, as it did on the console. |
+| `affine` | How textures are mapped: 0 is perspective-correct, 1 (default) is affine as on the PS1, between is a blend. Lighting, shadows, vertex colours, procedural materials and decals stay perspective-correct. |
+| `color_bits` | Bits per channel of the finished picture, after bloom, grain and tone mapping; default 5 (32 levels), 8 leaves colour alone. |
+| `dither` | The PS1's 4x4 ordered pattern (default `true`), applied before enlarging. |
+
+Affine mapping warps large faces far more than small ones. That is authentic, but subdivide floors and walls,
+as PS1 games did, if the swimming is too much. Pixel-sized settings (`post.chromatic`, `grain_size`) count
+rendered pixels. Lighting is still per pixel: per-vertex and per-face lighting are not there yet.
+
 ## Speech
 
 Characters talk when the shot lists their lines:
@@ -231,6 +260,7 @@ sculta shot intro.json -o new/f_%04d.png --frames 130,240 --timings --compare ol
 | `--changed` | Keeps a key per frame in `f_keys.txt` beside the frames: the camera over the shutter, the lights, the look, and every part in view or within shadow range, with its mesh, materials and textures. Frames whose key is unchanged and whose file exists are skipped, so a stopped render resumes where it stopped. |
 | `--draft` | `samples` 2 and `shadows.size` at most 1024, without editing the shot file. |
 | `--nearest` | `"texture_filter": "nearest"` without editing the shot file. |
+| `--ps1` | `"style": "ps1"` without editing the shot file (see [PS1 style](#ps1-style)). |
 | `--timings` | CPU time per stage (shadows, raster, ao, shade, stars, translucent, post, png), per frame and on average, with the share of samples shaded and the shadow-map memory. |
 | `--compare PATTERN` | After rendering, compare each frame with the same frame of `PATTERN`: PSNR, the worst pixel, and the share of pixels more than 4 levels off. |
 | `--threads N` | With fewer frames than threads, each frame is split into bands, so a single still uses every core. |

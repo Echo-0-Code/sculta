@@ -13,6 +13,7 @@ pub mod keys;
 pub mod math;
 pub mod particles;
 pub mod post;
+pub mod ps1;
 mod reuse;
 pub mod shot;
 pub mod skin;
@@ -684,6 +685,8 @@ struct Target {
     /// Global triangle index + 1; 0 is background.
     id: Vec<u32>,
     bary: Vec<[f32; 2]>,
+    /// With the PS1 look: the barycentrics that textures are read with.
+    uv_bary: Vec<[f32; 2]>,
     /// Scratch: view-space corners of the part being drawn, and the same projected to `[x, y, 1/z]`.
     vs: Vec<V3>,
     ps: Vec<V3>,
@@ -712,6 +715,7 @@ impl Target {
         self.inv_z.resize(n, 0.0);
         self.id.resize(n, 0);
         self.bary.resize(n, [0.0; 2]);
+        self.uv_bary.resize(n, [0.0; 2]);
         self.hdr.resize(n, [0.0; 3]);
         self.accum.clear();
         self.accum.resize(n, [0.0; 3]);
@@ -1176,7 +1180,11 @@ impl<'a> Renderer<'a> {
             // Depth is the last sub-frame's, within a pixel of the average.
             atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof, threads);
         }
+        t.rgb.resize(3 * w * h, 0);
         self.resolve(t, f, frame.look.exposure, threads);
+        if let Some(retro) = &self.shot.retro {
+            retro.finish(&mut t.rgb, w, h);
+        }
         t.time.lap(Stage::Post, &mut clock);
         Ok(())
     }
@@ -1229,9 +1237,11 @@ impl<'a> Renderer<'a> {
         let (cx, cy) = (view.cx, view.cy + t.top as f32);
         let proj = |p: V3| {
             let iz = 1.0 / p[2];
-            [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
+            ps1::snap(self.shot, cx, cy, [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz])
         };
-        let banded = t.h < self.shot.height;
+        // Snapping moves triangles off their spheres, so then no part or cluster is skipped.
+        let snaps = self.shot.retro.as_ref().is_some_and(|r| r.snap > 0.0);
+        let banded = t.h < self.shot.height && !snaps;
         for pi in 0..self.scene.parts.len() {
             let part = s.part(self.scene, pi);
             if !s.seen[pi] || (banded && !reaches_rows(view, &s.xf[pi], part, t.h)) {
@@ -1337,14 +1347,14 @@ impl<'a> Renderer<'a> {
             })
         };
         if nearest >= view.near {
-            raster(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds, keep);
+            self.fill(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds, keep);
             return;
         }
         // Frame rows, as in raster_parts.
         let cy = view.cy + t.top as f32;
         let proj = |p: V3| {
             let iz = 1.0 / p[2];
-            [view.cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
+            ps1::snap(self.shot, view.cx, cy, [view.cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz])
         };
         let cv = [
             Cv { p: vs[a], b: [1.0, 0.0, 0.0] },
@@ -1366,7 +1376,16 @@ impl<'a> Renderer<'a> {
         }
         let p0 = proj(poly[0].p);
         for k in 1..poly.len().saturating_sub(1) {
-            raster(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds, keep);
+            self.fill(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds, keep);
+        }
+    }
+
+    /// One screen triangle into the visibility buffer, as the shot's style draws it.
+    #[inline]
+    fn fill(&self, t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: bool, keep: impl Fn(V3) -> bool) {
+        match &self.shot.retro {
+            Some(r) => ps1::raster(t, p, b, id, double_sided, r.affine, keep),
+            None => raster(t, p, b, id, double_sided, keep),
         }
     }
 
@@ -1396,7 +1415,7 @@ impl<'a> Renderer<'a> {
             let cy = view.cy + t.top as f32;
             let proj = |c: V3| {
                 let iz = 1.0 / c[2];
-                [view.cx + c[0] * view.focal * iz, cy - c[1] * view.focal * iz, iz]
+                ps1::snap(self.shot, view.cx, cy, [view.cx + c[0] * view.focal * iz, cy - c[1] * view.focal * iz, iz])
             };
             let sp = [proj(tri[0]), proj(tri[1]), proj(tri[2])];
             let wn = [norm(x.dir(part.nrm[k])), norm(x.dir(part.nrm[k + 1])), norm(x.dir(part.nrm[k + 2]))];
@@ -1407,7 +1426,8 @@ impl<'a> Renderer<'a> {
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
             let sky_ambient = look.ambient;
-            raster_each(w, t.top, t.h, sp, |i, b| {
+            let affine = self.shot.retro.as_ref().map_or(0.0, |r| r.affine);
+            let mut blend = |i: usize, b: [f32; 4]| {
                 if b[3] <= inv_z[i] {
                     return;
                 }
@@ -1422,11 +1442,13 @@ impl<'a> Renderer<'a> {
                 if dot(n, v) < 0.0 {
                     n = scale(n, -1.0);
                 }
+                // Towards the screen-space weights for affine mapping.
+                let tb = [0, 1, 2].map(|k| b[k] + affine * (b[k] * b[3] / sp[k][2] - b[k]));
                 let mut base = base;
                 let mut a = a;
                 // Of the blended surfaces, only those using their image's alpha are textured.
                 if let (Some(map), Some(maps)) = (m.alpha_map(), &m.maps) {
-                    let uv = mix_uv(uvs, [b[0], b[1], b[2]]);
+                    let uv = mix_uv(uvs, tb);
                     let texels = part.uv_density[ti] * maps.width() as f32 * math::len(sub(p, view.eye)) / view.focal / dot(n, v).max(0.25);
                     let lod = texels.max(1e-6).log2();
                     if let AlphaMode::Mask(cutoff) = m.alpha_mode {
@@ -1453,7 +1475,7 @@ impl<'a> Renderer<'a> {
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
                 let glow = match &m.emissive_map {
-                    Some(em) => math::mul(m.emissive, self.texel(&em.0, mix_uv(uvs, [b[0], b[1], b[2]]), 0.0)),
+                    Some(em) => math::mul(m.emissive, self.texel(&em.0, mix_uv(uvs, tb), 0.0)),
                     None => m.emissive,
                 };
                 let mut col = add(add(amb, direct), glow);
@@ -1462,7 +1484,12 @@ impl<'a> Renderer<'a> {
                     col = fog.apply(col, view.eye, norm(d), math::len(d));
                 }
                 hdr[i] = add(scale(hdr[i], 1.0 - a), scale(col, a));
-            });
+            };
+            if self.shot.retro.is_some() {
+                ps1::each(w, t.top, t.h, sp, true, true, |i, q, _, iz| blend(i, [q[0], q[1], q[2], iz]));
+            } else {
+                raster_each(w, t.top, t.h, sp, blend);
+            }
         }
         t.translucent = list;
     }
@@ -1526,7 +1553,7 @@ impl<'a> Renderer<'a> {
     /// Ambient and direct light at a point of triangle `ti` of part `pi`, emission left out,
     /// and whether the surface is seen side-on there (where Fresnel swings fastest).
     #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
+    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], [t1, t2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
         let (look, inv_f) = (&frame.look, 1.0 / view.focal);
         let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let b0 = 1.0 - b1 - b2;
@@ -1545,9 +1572,10 @@ impl<'a> Renderer<'a> {
         if let Some(maps) = &m.maps {
             let uv0 = part.uv[k];
             let (u1, u2) = (part.uv[k + 1], part.uv[k + 2]);
+            let t0 = 1.0 - t1 - t2;
             let uv = [
-                uv0[0] * b0 + u1[0] * b1 + u2[0] * b2,
-                uv0[1] * b0 + u1[1] * b1 + u2[1] * b2,
+                uv0[0] * t0 + u1[0] * t1 + u2[0] * t2,
+                uv0[1] * t0 + u1[1] * t1 + u2[1] * t2,
             ];
             let dist = math::len(sub(p, view.eye));
             let texels = part.uv_density[ti] * maps.width() as f32 * dist * inv_f / dot(n, v).max(0.25);
@@ -1682,11 +1710,12 @@ impl<'a> Renderer<'a> {
                         && dot(self.face_n[o as usize - 1], self.face_n[id as usize - 1]) > 0.95
                 })
             });
+            let textured_at = if self.shot.retro.is_some() { t.uv_bary[i] } else { t.bary[i] };
             let (ambient, direct) = match found {
                 Some(reuse::Found::Colour(a, d)) => (a, d),
                 other => {
                     t.time.shaded += 1;
-                    let (a, d, side_on) = self.surface(view, s, frame, pi, ti, t.bary[i], ray());
+                    let (a, d, side_on) = self.surface(view, s, frame, pi, ti, t.bary[i], textured_at, ray());
                     if let Some(reuse::Found::Shade(at)) = other {
                         cache.put(at, a, d, frame.subs.len(), side_on);
                     }
@@ -1700,7 +1729,7 @@ impl<'a> Renderer<'a> {
                 }
                 None => add(ambient, direct),
             };
-            let col = add(lit, self.emission(view, s, pi, ti, t.bary[i]));
+            let col = add(lit, self.emission(view, s, pi, ti, textured_at));
             t.hdr[i] = match &look.fog {
                 Some(fog) => {
                     // Distance along the ray to the surface.
@@ -2256,7 +2285,8 @@ pub fn render_frames(
                 return Ok(sum);
             }
             let mut clock = Instant::now();
-            let png = encode_png(t.w, t.h, &t.rgb)?;
+            let [w, h] = shot.retro.as_ref().map_or([t.w, t.h], |r| r.out);
+            let png = encode_png(w, h, &t.rgb)?;
             let path = frame_path(pattern, f);
             // Never leave half a frame behind if the render is stopped.
             let part = path.with_extension("part");
@@ -2339,8 +2369,13 @@ pub fn compare_png(a: &Path, b: &Path) -> Result<Diff, String> {
 
 /// Parse a shot file; returns it with the directory its paths are relative to.
 pub fn read_shot(path: &Path) -> Result<(Shot, PathBuf), String> {
+    read_shot_styled(path, false)
+}
+
+/// As [`read_shot`]; `ps1` turns the PS1 look on whether or not the file asks for it.
+pub fn read_shot_styled(path: &Path, ps1: bool) -> Result<(Shot, PathBuf), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let shot: Shot = serde_json::from_str(&text).map_err(|e| format!("shot {}: {e}", path.display()))?;
+    let shot = ps1::parse(&text, ps1).map_err(|e| format!("shot {}: {e}", path.display()))?;
     shot.validate()?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let root = shot.root.as_ref().map_or(dir.clone(), |r| dir.join(r));
