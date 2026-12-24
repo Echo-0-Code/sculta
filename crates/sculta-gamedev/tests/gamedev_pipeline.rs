@@ -1,6 +1,6 @@
 use sculta_core::primitives::{make_box, make_sphere, make_torus};
 use sculta_core::Scene;
-use sculta_gamedev::{
+use sculta_gamedev::{merge_parts_non_boolean, 
     analyze_vertex_cache, audit_game_scene, bake_vertex_colors, batch_compile_paths,
     build_asset_manifest, build_vertex_fetch_remap, compile_game_mesh, compile_game_scene,
     compute_triangle_tangents, convex_hull_3d, decimate_hullyeah_qem, generate_colliders,
@@ -1135,4 +1135,46 @@ fn godot_quantize_stays_importable() {
         parse_glb_json(&asset.glb)["extensionsRequired"][0].as_str(),
         Some("KHR_mesh_quantization")
     );
+}
+
+#[test]
+fn lods_keep_thin_parts_of_a_multi_part_model() {
+    let mut scene = Scene::new();
+    eval_script(
+        &mut scene,
+        Dialect::Pipe,
+        r#"
+        top = box(2.0, 1.2, 0.1) | bevel("all", 0.03) | move(0, 0, 0.8)
+        leg = box(0.08, 0.08, 0.75) | move(0.9, 0.5, 0.375)
+        "#,
+    )
+    .expect("eval table");
+    let parts: Vec<_> = ["top", "leg"]
+        .iter()
+        .map(|n| scene.get_part(n).expect("part").as_ref())
+        .collect();
+    let mesh = merge_parts_non_boolean(&parts);
+    let levels = generate_lod_chain("table", &mesh, &LodOptions::default()).expect("lods");
+    let leg_volume = 0.08 * 0.08 * 0.75;
+    for level in &levels[1..] {
+        // Signed volume of the triangles that stay at the leg's corner of the table.
+        let mut volume = 0.0;
+        for (fi, f) in level.mesh.faces.iter().enumerate() {
+            for tri in level.mesh.triangulate_face_corners(fi) {
+                let [a, b, c] = tri.map(|i| level.mesh.verts[f.verts[i]]);
+                if a.z < 0.751 && b.z < 0.751 && c.z < 0.751 {
+                    volume += a.dot(b.cross(c)) / 6.0;
+                }
+            }
+        }
+        assert!(
+            (volume - leg_volume).abs() <= leg_volume * 0.151,
+            "{}: leg volume {volume} of {leg_volume}",
+            level.summary.name
+        );
+        assert!(level.summary.triangle_count < levels[0].summary.triangle_count);
+    }
+    // The leg cannot shrink, so the top must not be cut further to make up for it.
+    let width = levels[1].mesh.verts.iter().fold(0.0_f64, |w, v| w.max(v.x.abs()));
+    assert!(width <= 1.001, "LOD1 top grew to half-width {width}");
 }
