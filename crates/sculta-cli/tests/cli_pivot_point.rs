@@ -1,4 +1,6 @@
 //! `--pivot` takes named modes only; point pivots are per part in the script.
+#![allow(clippy::unwrap_used, reason = "tests")]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 
