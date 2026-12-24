@@ -321,7 +321,7 @@ impl<'g> Matcher<'g> {
                     if fresh.is_empty() {
                         break;
                     }
-                    frontier = BTreeSet::new();
+                    frontier.clear();
                     for end in fresh {
                         seen.insert(end);
                         out.insert(end);

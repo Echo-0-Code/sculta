@@ -1099,7 +1099,7 @@ fn shell_signed_volumes(mesh: &PolyMesh, shell: &[usize], count: usize) -> Vec<f
 
 fn check_axis(axis: char) -> Result<(), String> {
     match axis.to_ascii_lowercase() {
-        'x' | 'y' | 'z' => Ok(()),
+        'x'..='z' => Ok(()),
         _ => Err(format!("invalid deform axis '{axis}' (use x, y, z)")),
     }
 }
