@@ -283,8 +283,13 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `spring(\"Root\", \"End\", stiffness=, drag=, gravity=, end_length=)` marks a spring-bone chain for the game.\n\
              - Skinned GLB: `sculta eval --rigged --out model.glb script.sculta` (MCP `export` `rigged: true`; CLI `--game-ready` joins bound parts into one mesh, material and colour atlas; `--bone-names godot|unity|unreal|blender|mixamo|FILE.json` renames humanoid bones) writes skeleton, weights, one animation per clip, `model.glb.springs.json`, and per-bone capsule `model.glb.hitboxes.json` (Godot: `tools/lrd/hitboxes.gd`). `sculta-gamedev rigged x.sculta --out x.glb --tscn x.tscn` (MCP `gamedev_rigged`) adds a CharacterBody3D scene; `compile` drops the skeleton.\n\
              - CLI: `sculta render --pose NAME|FILE[,..] [--time T[,..] | --frames N] [--cols N] [--frame-to rest|union|x0,y0,z0,x1,y1,z1] [--view V | --camera FILE] [--rig rig.json] -o out.png script.sculta`; several poses/times make one contact sheet, framed on all cells together unless `--frame-to rest` (or a box) fixes the camera. MCP: `eval`/`export` `pose` + `frames` with a .png path.\n\
-             - `--rig` takes the same JSON as tools/lrd/rig_model.py (bones, bind, anims) plus optional `poses`; `rest` is always a valid pose."
+             - `--rig` takes the same JSON as tools/lrd/rig_model.py (bones, bind, anims) plus optional `poses`; `rest` is always a valid pose.\n\
+             - Humanoids: do not key a walk by hand. `motion(\"walk\", \"kaykit/Walking_A\")` lays a ready-made clip on the rig; see `--topic motion`."
         ),
+        "motion" | "motions" | "animation" => {
+            static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            Ok(TEXT.get_or_init(|| format!("{SPEC_MOTION}{}", sculta_core::motion::library_index())))
+        }
         "character" | "characters" | "soft" => Ok(
             "Sculta-Pipe // Soft Characters: Smooth Union, Painted Faces, Clothing Shells:\n\
              - `body = blend([head, torso, arm_l, ...], k=0.06, voxel_size=0.01)` (or `a | blend(b_or_list, k=)`) — smooth union: per-voxel signed distance to each closed input, combined with polynomial smooth-min, so every join is a fillet about `k` wide instead of a crease. Watertight. Each face keeps the material of the input it lies closest to, and material borders are split along the line where they meet, so a shirt-coloured torso and skin-coloured head stay two clean regions. Inputs are rebuilt from their mesh, so give spheres and tubes 64+ segments or their facets show. ~0.5-5 s for a 10-20 primitive figure at voxel 0.01; voxel_size defaults to min(size/100, k/2).\n\
@@ -293,9 +298,23 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Rig a single soft mesh: `bind(\"body\", \"all\", smooth=12)` — every vertex starts on its nearest bone (distance scaled by how thick the body is around each bone, so a big head keeps its surface) and weights are then averaged over the surface 12 times, up to 4 influences. `weight(...)` brushes still apply. Export with `sculta eval --rigged`.\n\
              - Recipe: `blend` the body from soft primitives with k 0.05-0.1, `paint` the face, `offset` + `clip` clothes, `smooth(80)`, then bones + `bind(..., smooth=)`. See examples/cute_camper.sculta."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, rig, character)")),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, rig, motion, character)")),
     }
 }
+
+const SPEC_MOTION: &str = r#"Sculta-Pipe // Ready-Made Humanoid Motion (start from these, then edit; hand-keyed walks look wrong):
+- `motion("walk", "kaykit/Walking_A")` retargets a clip onto the script's rig as clip "walk". Write it after the bones. Any size and proportions, T-pose, A-pose or arms hanging; the hips' travel is scaled and the lower foot kept at the source's height.
+- The rig needs humanoid bone names: Hips, Spine, Chest, UpperChest, Neck, Head, then Left/Right + Shoulder, UpperArm, LowerArm, Hand, UpperLeg, LowerLeg, Foot, Toes. Hips and both UpperArms are required, the rest optional. Mixamo, Unreal, KayKit and Blender spellings work too. Z up, facing -Y, the figure's left at +X. Extra bones (tail, prop, fingers) are left alone.
+- Options: `speed=1`, `start=0`, `end=` (source seconds), `at=0` (where it starts in the clip), `mirror=true`, `in_place=true` (no drift), `bones="all"|"upper"|"lower"|"arms"|"legs"` or a list of bones.
+- Layer: `motion("carry", "ual1/Walk", bones="lower")` then `motion("carry", "ual2/Walk_Carry", bones="upper")`. Chain: a second `motion(..., at=1.2)` on the same clip. Keys already there for the same bones and times are replaced. Give layered loops equal lengths with `speed=`.
+- `motion_pose("aim", "kaykit/Ranged_Bow_Aiming_Idle", 0.5)` stores one moment as a named pose (t in seconds; `mirror=`, `bones=`). Then `pose("aim", "Head", (0,0,20))` overrides a bone.
+- A clip from disk: `motion("run", "hero.glb", from="Run")`: any skinned humanoid .glb whose rest pose is a standing T- or A-pose (not .fbx: convert it first).
+- Look before you export: `sculta motion show "kaykit/Throw,ual1/Jump" -o sheet.png` draws clips on a mannequin, one row each; `sculta render --pose walk --frames 8 --cols 8 --view right -o walk.png my.sculta` draws your model. Add `--view front` for arms and lean.
+- `sculta motion mannequin > hero.sculta` prints a whole humanoid to start from (the figure's left blue, right orange). `sculta motion list walk` filters names with lengths.
+- Clips turn bones only: no fingers or faces, and held props are yours to add (bind them to a Hand). glTF has no loop flag; set it in the engine.
+
+Built-in clips, all CC0 (* ends in the pose it starts in, so it can repeat):
+"#;
 
 /// Concise reference and EBNF for Sculta-DSL (compact positional notation).
 pub const SPEC_COMPACT: &str = r#"Sculta-DSL (Z-up, default meters, watertight 3D line DSL; last modified part exports):

@@ -28,6 +28,7 @@ pub mod instancing;
 pub mod invariants;
 pub mod math;
 pub mod mesh;
+pub mod motion;
 pub mod ops;
 pub mod paint;
 pub mod primitives;

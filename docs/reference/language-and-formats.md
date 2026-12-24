@@ -108,7 +108,7 @@ Each form below ran under `sculta eval --strict` (binary 0.4.6) unless its row s
 | `fracture` | `fracture("part", n=8, seed=0, name=, inner=, inner_roughness=, at=, grain=, stretch=, pattern="voronoi"\|"radial")` | Statement, not a pipe op: `box(2,2,2) \| fracture(...)` is rejected as an unknown op. Splits the part into Voronoi chunks (`pattern="radial"` breaks a pane like glass) `part_frag0`, `part_frag1`, ... with their own inner material. `fracture("rock", n=6, seed=1)` gave 7 parts. `n` is a whole number from 2 to 64 (`crates/sculta-core/src/fracture.rs:19`). A mesh needs `name=`. |
 | `features` | `features(mesh)` | Query: compact CAD facts (planes, symmetry, wall thickness). `features(p)` on a box printed `sym=XYZ wall_min=2.000`. A part name string is rejected with `expected mesh`. |
 
-The rig operators (`bone`, `bind`, `pose`, `key`, `spin`, `reach`, `limit`, `weight`, `spring`) are listed in the topic table as `rig`.
+The rig operators (`bone`, `bind`, `pose`, `key`, `spin`, `reach`, `limit`, `weight`, `spring`) are listed in the topic table as `rig`, and `motion` / `motion_pose` as `motion`.
 
 ### Behaviour notes and other commands
 
@@ -171,6 +171,7 @@ Query via `sculta spec --topic <name>`, `npx sculta-3d spec --topic <name>`, `GE
 | `uv` | `uv`, `normals` | `smooth(angle=35, weighted=true)`, `flat()`, `unwrap(angle=45, margin=0.01)`, `decimate(ratio=0.5, faces=)` |
 | `remesh` | `remesh` | `remesh(voxel_size=0.0)` (`0` = auto `diag/28`), `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)`, `load("path.glb\|obj\|stl", yup=)` |
 | `scene` | `scene` | Multi-object scene graph export & rendering (`--scene` in CLI, `scene: true` in MCP `export` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, and `.svg`, `exportSceneBytes(format)` in JS/TS); `_`-prefixed locals and `del("name")`. |
+| `motion` | `motion` | Ready-made humanoid clips: `motion("clip", "pack/Name", at=, speed=, start=, end=, mirror=, in_place=, bones=)` retargets a built-in clip, or one from a skinned humanoid `.glb` (`from="Clip"`), onto the script's rig; `motion_pose("pose", "pack/Name", t, mirror=, bones=)` stores one moment as a named pose. The rig needs humanoid bone names. The built-in clips are in native builds only, not in the WASM one. |
 | `rig` | `rig` | Skeleton and animation: `bone("Name", "Parent", (hx,hy,hz), (tx,ty,tz))`, `bind("part", "Bone" \| ["A","B"] \| "all", smooth=12)` (`"all"` seeds weights on the nearest bone and smooths them over the surface), `bind("part", from="body")` for clothing, `pose`, `key`, `spin`, `reach`/`reach_key`, `limit`, `weight`, `spring`. Full text: `sculta spec --topic rig`. Ran OK with bones defined: `bone`, `bind("p", "all", smooth=12)`, `bind("p", ["root","arm"])`, `pose`, `spin`, `limit`. |
 
 ## Invariant metrics (`MeshInvariants`)

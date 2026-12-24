@@ -650,6 +650,8 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "reach_key" => 5,
         "spin" => 5,
         "limit" => 3,
+        "motion" => 2,
+        "motion_pose" => 3,
         "shape" => 3,
         "undo" => 0,
         "box" => 3,
@@ -812,6 +814,8 @@ const CALL_NAMES: &[&str] = &[
     "reach_key",
     "spin",
     "limit",
+    "motion",
+    "motion_pose",
     "shape",
     "inst",
     "instance",
@@ -1008,6 +1012,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "reach_key" => &["clip", "time", "bone", "target", "bend", "chain", "twist"],
         "spin" => &["clip", "bone", "axis", "rpm", "duration", "turns", "start", "from"],
         "limit" => &["bone", "min", "max"],
+        "motion" => &["clip", "source", "from", "at", "speed", "start", "end", "mirror", "in_place", "bones"],
+        "motion_pose" => &["pose", "source", "t", "from", "mirror", "bones"],
         "shape" => &["name", "part", "mesh", "at", "radius", "move", "hardness"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
@@ -2915,6 +2921,9 @@ impl<'a> Parser<'a> {
                 solved.map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
+            // motion("walk", "kaykit/Walking_A") lays a ready-made humanoid clip onto the rig;
+            // motion_pose("aim", "kaykit/Ranged_Bow_Aiming_Idle", 0.5) stores one moment of it.
+            "motion" | "motion_pose" => return self.eval_motion(name, &pos, &kw, &ctx),
             // spin("clip", "Prop", axis=y, rpm=600, duration=2.4) turns a bone steadily: two keys
             // whose angle runs on past 180 degrees (keys interpolate the angle as written).
             "spin" => {
@@ -3973,6 +3982,59 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Val::Mesh(Arc::new(mesh)))
+    }
+
+    /// `motion(...)` and `motion_pose(...)`. Kept out of `eval_call_inner`, whose stack frame is
+    /// repeated at every level of a nested expression.
+    #[inline(never)]
+    fn eval_motion(&mut self, name: &str, pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<Val, String> {
+        use sculta_core::motion;
+        let is_pose = name == "motion_pose";
+        let usage = if is_pose {
+            "motion_pose(pose, source, t, mirror=, bones=)"
+        } else {
+            "motion(clip, source, at=, speed=, start=, end=, mirror=, in_place=, bones=)"
+        };
+        let arg = |i: usize, key: &str| {
+            pos.get(i).or_else(|| kw.get(key)).ok_or(format!("{ctx}: {usage} is missing '{key}'"))
+        };
+        let label = arg(0, if is_pose { "pose" } else { "clip" })?.as_str(ctx)?.to_string();
+        let source = arg(1, "source")?.as_str(ctx)?;
+        let from = kw.get("from").map(|v| v.as_str(ctx)).transpose()?;
+        let num = |key: &str, default: f64| kw.get(key).map_or(Ok(default), |v| v.as_num(ctx));
+        let flag = |key: &str| kw.get(key).map_or(Ok(false), |v| v.as_bool(ctx));
+        let opts = motion::MotionOptions {
+            at: num("at", 0.0)?,
+            speed: num("speed", 1.0)?,
+            start: num("start", 0.0)?,
+            end: kw.get("end").map(|v| v.as_num(ctx)).transpose()?,
+            mirror: flag("mirror")?,
+            in_place: flag("in_place")?,
+            bones: match kw.get("bones") {
+                None => Vec::new(),
+                Some(Val::List(items)) => {
+                    items.iter().map(|v| v.as_str(ctx).map(str::to_string)).collect::<Result<_, _>>()?
+                }
+                Some(one) => vec![one.as_str(ctx)?.to_string()],
+            },
+        };
+        let loaded;
+        let clip = if source.to_ascii_lowercase().ends_with(".glb") || self.scene.assets.contains_key(source) {
+            loaded = self.scene.load_motions(source).and_then(|c| motion::pick(c, from)).map_err(|e| format!("{ctx}: {e}"))?;
+            &loaded
+        } else if from.is_some() {
+            return Err(format!("{ctx}: from= names a clip inside a .glb file; '{source}' is not one"));
+        } else {
+            motion::find(source).map_err(|e| format!("{ctx}: {e}"))?
+        };
+        let done = if is_pose {
+            let t = pos.get(2).or_else(|| kw.get("t")).map_or(Ok(0.0), |v| v.as_num(ctx))?;
+            self.scene.rig.add_motion_pose(&label, clip, t, &opts)
+        } else {
+            self.scene.rig.add_motion(&label, clip, &opts).map(drop)
+        };
+        done.map_err(|e| format!("{ctx}: {e}"))?;
+        Ok(Val::Bool(true))
     }
 
     /// A mesh, or a list of meshes taken as their boolean union, so
