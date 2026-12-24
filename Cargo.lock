@@ -207,6 +207,7 @@ dependencies = [
 name = "sculta-core"
 version = "0.4.6"
 dependencies = [
+ "image",
  "serde",
  "serde_json",
  "smallvec",
@@ -230,6 +231,7 @@ dependencies = [
 name = "sculta-lang"
 version = "0.4.6"
 dependencies = [
+ "image",
  "sculta-core",
  "serde_json",
 ]

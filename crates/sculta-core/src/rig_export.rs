@@ -278,6 +278,7 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
                 .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
             // Vertices keep the order they have as separate parts; the copies that UV seams add
             // come after all of them.
+            let mut images = Vec::new();
             let orders: std::collections::HashMap<&str, PartOrder> = names
                 .iter()
                 .enumerate()
@@ -287,6 +288,7 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
                     let (alone, packed) = (rig_morph::pack(&separate[i], k, own), rig_morph::pack(&meshes[i], k, own));
                     let targets = rig_morph::targets(rig, name, &meshes[i], &packed, k);
                     let mut order = PartOrder::new(&alone, &packed, targets);
+                    order.sources = crate::rig_join::sources(&separate[i], &packed, &mut images);
                     order.loaded = loaded.get(name.as_str()).map(|weights| {
                         [(&separate[i], &alone), (&meshes[i], &packed)].map(|(mesh, prims)| {
                             let (mut joints, mut out) = (Vec::new(), Vec::new());
@@ -301,7 +303,7 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
                     (name.as_str(), order)
                 })
                 .collect();
-            join_parts(&mut json, &mut bin, &joined, game, &orders, &|part, verts| {
+            join_parts(&mut json, &mut bin, &joined, game, &orders, &images, &|part, verts| {
                 Ok(lookups.get(part).map(|lookup| vertex_weights(rig, part, lookup, verts, k)))
             })?;
             (join_glb(&glb, json, bin)?, Some(joined))
