@@ -1,0 +1,3 @@
+[env]
+# Test threads get 2 MiB by default, too little for some unoptimized evals.
+RUST_MIN_STACK = "8388608"

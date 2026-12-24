@@ -125,6 +125,7 @@ These results come from the 2026-12-21 verification run that this document recor
 - (a) `cargo test -p sculta-core --test fuzz_invariants` aborts with `STATUS_STACK_BUFFER_OVERRUN` on Windows debug builds. The same failure appears on unpatched HEAD.
 - (b) `cargo test -p sculta-lang --test lang_expressiveness` overflows the stack in `test_parametric_def_macros` (defined at `crates/sculta-lang/tests/lang_expressiveness.rs:124`). It passes when run with `RUST_MIN_STACK=67108864` set.
 - (c) `cargo test -p sculta-core --test decimate_borders` fails in `borders_hold_their_line` (defined at `crates/sculta-core/tests/decimate_borders.rs:57`) on `origin/main`. The test file is listed as added on origin/main only (`git diff --name-status upstream/main origin/main`), so upstream/main has no copy of it. The run's notes label this failure as upstream; that label is not verified here. Fixed on 2026-12-24: a collapse could fall back to the inner end of an edge and pull the border with it.
+- (a) and (b) were fixed on 2026-12-24. (a) was not a stack overflow: seed 253 of the chain fuzzer outran the debug time limits, and restoring the panic hook while panicking aborted the run. (b) is covered by `RUST_MIN_STACK` in `.cargo/config.toml`.
 - Apart from (a) to (c), the `cargo test` runs for `sculta-lang`, `sculta-core`, `sculta-cad`, `sculta-cine` and `sculta-gamedev` passed in that run.
 
 ### Other observed facts (2026-12-21)
