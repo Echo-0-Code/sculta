@@ -253,6 +253,7 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     }
     scene.allow_fs_import = false; // Zero host filesystem access in multi-tenant server!
     scene.max_statements = 1_024;
+    scene.max_list_items = 512;
 
     // Attach any uploaded in-memory base64 assets (for `load("item.glb")` inside scripts)
     if let Some(assets) = req.get("assets").and_then(|v| v.as_object()) {
@@ -703,6 +704,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_keeps_the_short_list_limit() {
+        let body = json!({ "code": "a = [i for i in range(513)]" }).to_string();
+        let resp = handle_eval(body.as_bytes());
+        assert_eq!(resp.status, 422);
+    }
 
     #[test]
     fn issue_490_http_reports_perturbed_boolean() {

@@ -237,6 +237,10 @@ pub struct Scene {
     pub max_statements: usize,
     /// Total macro calls one script may make; 0 means no limit.
     pub max_macro_calls: usize,
+    /// Longest plain number or point list a script may build (`range()`, comprehensions, `+`,
+    /// `inst(at=[...])`). Lists of meshes and boolean placements stay capped at 512.
+    /// Lower it to 512 for untrusted scripts.
+    pub max_list_items: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
@@ -288,6 +292,7 @@ impl Scene {
             max_faces_per_part: 200_000,
             max_statements: 4_096,
             max_macro_calls: 2_048,
+            max_list_items: 10_000,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
@@ -1115,6 +1120,7 @@ impl Scene {
         out.fs_import_roots = self.fs_import_roots.clone();
         out.max_statements = self.max_statements;
         out.max_macro_calls = self.max_macro_calls;
+        out.max_list_items = self.max_list_items;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
         out.eval_warnings = self.eval_warnings.clone();

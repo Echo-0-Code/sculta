@@ -399,6 +399,21 @@ impl Val {
             _ => false,
         }
     }
+    fn mesh_count(&self) -> usize {
+        match self {
+            Val::Mesh(_) => 1,
+            Val::List(items) => items.iter().map(Self::mesh_count).sum(),
+            _ => 0,
+        }
+    }
+    /// What copying this value costs: one per value, plus one per 32 bytes of text.
+    fn copy_cost(&self) -> usize {
+        match self {
+            Val::List(items) => 1 + items.iter().map(Self::copy_cost).sum::<usize>(),
+            Val::Str(s) | Val::BareAxis(s) => 1 + s.len() / 32,
+            _ => 1,
+        }
+    }
 }
 
 const MAX_PARSE_DEPTH: usize = 128;
@@ -431,8 +446,18 @@ fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
 }
 // Keep repeated string joins bounded across loops and macro calls in one evaluation.
 const MAX_JOIN_BYTES: usize = 16 * 1024 * 1024;
-const MAX_COMP_ITERS: usize = 512;
+fn mesh_limit(ctx: &str) -> String {
+    format!(
+        "{ctx}: list of meshes exceeds limit ({MAX_BATCH_POINTS}). \
+         For separate copies of one shape, use inst(shape, at=[...])"
+    )
+}
+
+// Floor for comprehension steps in one evaluation, over all `for` clauses together.
 const MAX_TOTAL_COMP_STEPS: usize = 8192;
+// Values copied by reading variables in one evaluation: `[pts for i in range(n)]` copies all
+// of `pts` every step, so long lists would otherwise cost time and memory in n squared.
+const MAX_COPIED_VALUES: usize = 20_000_000;
 const MAX_MACRO_DEPTH: usize = 16;
 
 /// Count-like arguments must be whole non-negative integers.
@@ -1150,6 +1175,7 @@ struct Parser<'a> {
     depth: usize,
     stmts: usize,
     comp_steps: usize,
+    copy_values_left: usize,
     join_bytes_left: usize,
     macro_depth: usize,
     macro_calls: usize,
@@ -1765,7 +1791,9 @@ impl<'a> Parser<'a> {
             }
             lhs = match (op, lhs, rhs) {
                 (Tok::Plus, Val::List(xs), Val::List(ys)) => {
-                    Val::List(pipe_expr::concat_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?)
+                    let meshes = xs.iter().chain(&ys).any(Val::contains_mesh);
+                    let max = if meshes { MAX_BATCH_POINTS } else { self.scene.max_list_items };
+                    Val::List(pipe_expr::concat_lists(xs, ys, max, &ctx)?)
                 }
                 (Tok::Plus, Val::List(_), _) | (Tok::Plus, _, Val::List(_)) => {
                     return Err(format!("{ctx}: '+' requires two numbers or two lists"));
@@ -1900,6 +1928,9 @@ impl<'a> Parser<'a> {
                             if self.bool_read_depth > 0 && self.scene.get_part(&id).is_ok() {
                                 self.consumed_reads.push(id.clone());
                             }
+                            self.copy_values_left = self.copy_values_left.checked_sub(v.copy_cost()).ok_or_else(|| {
+                                format!("line {line}: '{id}' was copied too often: variables are limited to {MAX_COPIED_VALUES} values read per evaluation")
+                            })?;
                             Ok(v.clone())
                         } else if let Ok(m) = self.scene.get_part(&id) {
                             if self.bool_read_depth > 0 {
@@ -2018,11 +2049,13 @@ impl<'a> Parser<'a> {
         {
             self.bump(); // "range"
             let (r_pos, r_kw) = self.parse_call_args()?;
-            pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, &ctx)?
+            pipe_expr::expand_range(r_pos, r_kw, self.scene.max_list_items, &ctx)?
         } else {
             let iter_val = self.parse_pipe()?;
-            pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, &ctx)?
+            pipe_expr::expect_comp_list(iter_val, self.scene.max_list_items, &ctx)?
         };
+        let max_results = self.scene.max_list_items;
+        let max_steps = max_results.saturating_mul(4).max(MAX_TOTAL_COMP_STEPS);
         let next_for = matches!(self.peek(), Tok::Ident(s) if s == "for").then_some(self.pos);
         let after_bracket = match next_for {
             Some(_) => self.comp_end(&ctx)?,
@@ -2032,18 +2065,28 @@ impl<'a> Parser<'a> {
             }
         };
 
+        // Moved out, not cloned: a long list under a loop variable's name is not copied per clause.
         let prev_vars: Vec<(String, Option<Val>)> = var_names
             .iter()
-            .map(|n| (n.clone(), self.vars.get(n).cloned()))
+            .map(|n| (n.clone(), self.vars.remove(n)))
             .collect();
         let item_count = items.len();
         let eval_res: Result<Vec<Val>, String> = (|| {
             let mut out = Vec::with_capacity(items.len());
+            let mut meshes = 0usize;
+            // Checked as results arrive, so a long comprehension of solids fails early.
+            let mut count_meshes = |values: &[Val]| {
+                meshes += values.iter().map(Val::mesh_count).sum::<usize>();
+                if meshes > MAX_BATCH_POINTS {
+                    return Err(mesh_limit(&ctx));
+                }
+                Ok(())
+            };
             for (idx, item) in items.into_iter().enumerate() {
                 self.comp_steps += 1;
-                if self.comp_steps > MAX_TOTAL_COMP_STEPS {
+                if self.comp_steps > max_steps {
                     return Err(format!(
-                        "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
+                        "{ctx}: total list comprehension iterations exceed limit ({max_steps})"
                     ));
                 }
                 if !unpack {
@@ -2064,9 +2107,10 @@ impl<'a> Parser<'a> {
                     let Val::List(values) = clause? else {
                         unreachable!("a clause returns a list");
                     };
+                    count_meshes(&values)?;
                     out.extend(values);
-                    if out.len() > MAX_COMP_ITERS {
-                        return Err(format!("{ctx}: more than {MAX_COMP_ITERS} results"));
+                    if out.len() > max_results {
+                        return Err(format!("{ctx}: more than {max_results} results"));
                     }
                     continue;
                 }
@@ -2079,12 +2123,18 @@ impl<'a> Parser<'a> {
                         self.peek().describe()
                     ));
                 }
+                // Every step of this clause makes as many, so the first one tells: no need
+                // to build hundreds of solids before refusing.
+                if idx == 0 && item_val.mesh_count().saturating_mul(item_count) > MAX_BATCH_POINTS {
+                    return Err(mesh_limit(&ctx));
+                }
+                count_meshes(std::slice::from_ref(&item_val))?;
                 out.push(item_val);
             }
             Ok(out)
         })();
 
-        for (name, prev) in prev_vars {
+        for (name, prev) in prev_vars.into_iter().rev() {
             match prev {
                 Some(v) => {
                     self.vars.insert(name, v);
@@ -5726,6 +5776,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         depth: 0,
         stmts: 0,
         comp_steps: 0,
+        copy_values_left: MAX_COPIED_VALUES,
         join_bytes_left: MAX_JOIN_BYTES,
         macro_depth: 0,
         macro_calls: 0,
