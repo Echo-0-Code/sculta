@@ -23,6 +23,9 @@ pub struct Bone {
     pub parent: String,
     pub head: [f64; 3],
     pub tail: [f64; 3],
+    /// Rest transform of a bone loaded from a file. Script bones have none: no turn, no scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<crate::rig_import::Rest>,
 }
 
 /// A part follows one bone rigidly, or bends smoothly along several.
@@ -52,6 +55,9 @@ pub struct Clip {
     /// Morph-target weights per shape name: `[time, weight]` keys.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shapes: BTreeMap<String, Vec<[f64; 2]>>,
+    /// Keys of a clip loaded from a file, per bone. `tracks` win over them for the same bone.
+    #[serde(skip)]
+    pub loaded: BTreeMap<String, Vec<std::sync::Arc<crate::rig_import::Channel>>>,
 }
 
 impl Clip {
@@ -59,12 +65,13 @@ impl Clip {
     pub fn duration(&self) -> f64 {
         self.length.unwrap_or_else(|| {
             let bones = self.tracks.values().flatten().filter_map(|k| k.first().copied());
-            bones.chain(self.shapes.values().flatten().map(|k| k[0])).fold(0.0, f64::max)
+            let loaded = self.loaded.values().flatten().filter_map(|c| c.times.last()).map(|t| f64::from(*t));
+            bones.chain(self.shapes.values().flatten().map(|k| k[0])).chain(loaded).fold(0.0, f64::max)
         })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tracks.values().all(Vec::is_empty) && self.shapes.values().all(Vec::is_empty)
+        self.tracks.values().all(Vec::is_empty) && self.shapes.values().all(Vec::is_empty) && self.loaded.is_empty()
     }
 
     /// Weight of a shape at `time`: linear between keys, held before the first and after the last.
@@ -164,6 +171,12 @@ pub struct Rig {
     /// Named variants of parts, exported as morph targets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<crate::rig_morph::Shape>,
+    /// The node a loaded skeleton hangs from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armature: Option<crate::rig_import::Armature>,
+    /// Weights of loaded parts. A new `bind` of the part drops them.
+    #[serde(skip)]
+    pub loaded_skins: BTreeMap<String, std::sync::Arc<crate::rig_import::LoadedSkin>>,
 }
 
 /// A capsule fitted to the vertices one bone owns, in model units (Z up).
@@ -246,7 +259,7 @@ fn axis_angle(axis: Vec3, deg: f64) -> [[f64; 3]; 3] {
 }
 
 /// Inverse of `Vec3::euler_xyz_deg_matrix` (`Rz*Ry*Rx`).
-fn euler_xyz_deg(m: &[[f64; 3]; 3]) -> [f64; 3] {
+pub(crate) fn euler_xyz_deg(m: &[[f64; 3]; 3]) -> [f64; 3] {
     let sin_y = (-m[2][0]).clamp(-1.0, 1.0);
     let (x, z) = if sin_y.abs() < 1.0 - 1e-9 {
         (m[2][1].atan2(m[2][2]), m[1][0].atan2(m[0][0]))
@@ -681,6 +694,9 @@ impl Rig {
     /// weights are diffused over the surface; otherwise this is [`Rig::skin_weights`] per vertex.
     pub fn mesh_skin_weights(&self, part: &str, mesh: &PolyMesh) -> Vec<Vec<(usize, f64)>> {
         let Some(bind) = self.bind.get(part) else { return vec![Vec::new(); mesh.verts.len()] };
+        if let Some(loaded) = self.loaded_skins.get(part) {
+            return self.loaded_skin_weights(part, mesh, loaded);
+        }
         let skin = self.skin.get(part).copied().unwrap_or_default();
         if skin.smooth == 0 || bind.bones().len() < 2 {
             return mesh.verts.iter().map(|&v| self.skin_weights(part, v)).collect();
@@ -758,6 +774,34 @@ impl Rig {
                 self.apply_brushes(part, p, out)
             })
             .collect()
+    }
+
+    /// Weights as loaded, vertex for vertex while the part still has the faces it was loaded with.
+    /// An edited part takes the weights of the nearest point on the loaded surface.
+    fn loaded_skin_weights(
+        &self,
+        part: &str,
+        mesh: &PolyMesh,
+        loaded: &crate::rig_import::LoadedSkin,
+    ) -> Vec<Vec<(usize, f64)>> {
+        let bones: Vec<Option<usize>> =
+            loaded.bones.iter().map(|n| self.bones.iter().position(|b| b.name == *n)).collect();
+        let weights: Vec<Vec<(usize, f64)>> = loaded
+            .weights
+            .iter()
+            .map(|w| w.iter().filter_map(|(b, w)| Some((bones[*b]?, *w))).collect())
+            .collect();
+        let same = mesh.verts.len() == loaded.mesh.verts.len()
+            && mesh.faces.len() == loaded.mesh.faces.len()
+            && mesh.faces.iter().zip(&loaded.mesh.faces).all(|(a, b)| a.verts == b.verts);
+        if !same {
+            return self.transferred_skin_weights(part, mesh, &loaded.mesh, &weights);
+        }
+        let near = |p: Vec3| {
+            self.weights.iter().any(|b| b.part == part && (p - Vec3::from_array(b.center)).len() < b.radius)
+        };
+        // Vertices no brush reaches keep their weights to the last bit.
+        mesh.verts.iter().zip(weights).map(|(&p, w)| if near(p) { self.apply_brushes(part, p, w) } else { w }).collect()
     }
 
     /// Skin weights of every vertex of `mesh` (part `part`), following a weight transfer when the
@@ -983,7 +1027,9 @@ impl Rig {
                 .collect();
         }
         if let Some(clip) = self.anims.get(name) {
-            return Ok(Self::sample(clip, time));
+            let mut pose = self.sample_loaded(clip, time);
+            pose.extend(Self::sample(clip, time));
+            return Ok(pose);
         }
         Err(format!("unknown pose or clip '{name}' (have: {})", self.pose_names().join(", ")))
     }
@@ -1281,7 +1327,7 @@ impl Rig {
         chain: usize,
         twist: f64,
     ) -> Result<(), String> {
-        let current = self.anims.get(clip).map(|c| Self::sample(c, time)).unwrap_or_default();
+        let current = self.anims.contains_key(clip).then(|| self.pose_named(clip, time)).transpose()?.unwrap_or_default();
         let solved = self.solve_reach_twist(&current, end, target, bend, chain, twist)?;
         let tracks = &mut self.anims.entry(clip.to_string()).or_default().tracks;
         for (bone, mut angles) in solved {
@@ -1362,7 +1408,7 @@ impl Rig {
             if let Some(bind) = self.bind.get(node.name) {
                 seen.insert(node.name.to_string());
                 let bones = bind.bones();
-                if bones.len() == 1 && !self.weights.iter().any(|b| b.part == node.name) && !self.transfer.contains_key(node.name) {
+                if bones.len() == 1 && !self.weights.iter().any(|b| b.part == node.name) && !self.transfer.contains_key(node.name) && !self.loaded_skins.contains_key(node.name) {
                     let a = world[index[bones[0].as_str()]];
                     for v in &mut mesh.verts {
                         *v = a.apply(*v);
@@ -1698,8 +1744,8 @@ mod tests {
         limb = crate::remesh::remesh_voxel(&limb, 0.05, 1).expect("remesh");
         limb.translate(Vec3::new(0.0, 0.0, 1.0));
         let mut rig = Rig::default();
-        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0] });
-        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0] });
+        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None });
+        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None });
         rig.bind.insert("limb".into(), Bind::Many(vec!["a".into(), "b".into()]));
         rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 4, smooth: 10 });
         let w = rig.mesh_skin_weights("limb", &limb);
@@ -1733,8 +1779,8 @@ mod tests {
         sleeve = crate::remesh::remesh_voxel(&sleeve, 0.05, 1).expect("remesh");
         sleeve.translate(Vec3::new(0.0, 0.0, 1.0));
         let mut rig = Rig::default();
-        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0] });
-        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0] });
+        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None });
+        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None });
         rig.bind.insert("limb".into(), Bind::Many(vec!["a".into(), "b".into()]));
         rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 4, smooth: 10 });
         rig.bind.insert("sleeve".into(), Bind::Many(vec!["a".into(), "b".into()]));

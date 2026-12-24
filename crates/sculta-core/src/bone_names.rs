@@ -143,11 +143,15 @@ impl Renaming {
         }
         for clip in out.anims.values_mut() {
             clip.tracks = self.keys(&clip.tracks);
+            clip.loaded = self.keys(&clip.loaded);
         }
         for brush in &mut out.weights {
             brush.bone = self.of(&brush.bone);
         }
         out.limits = self.keys(&out.limits);
+        for skin in out.loaded_skins.values_mut() {
+            std::sync::Arc::make_mut(skin).bones.iter_mut().for_each(|b| *b = self.of(b));
+        }
         for spring in &mut out.springs {
             for key in ["root", "end"] {
                 if let Some(bone) = spring.get(key).and_then(|v| v.as_str()).map(|b| self.of(b)) {
@@ -412,6 +416,84 @@ fn finger(word: &str) -> Option<(usize, &str)> {
         .map(|(i, rest)| (i, rest.strip_prefix("finger").unwrap_or(rest)))
 }
 
+/// The part a bone plays in a humanoid, whatever the naming. `bool` is true for the right side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Humanoid {
+    Hips,
+    /// 0 for the spine, 1 for the chest, 2 for the upper chest.
+    Torso(u8),
+    Neck,
+    Head,
+    Shoulder(bool),
+    UpperArm(bool),
+    LowerArm(bool),
+    Hand(bool),
+    UpperLeg(bool),
+    LowerLeg(bool),
+    Foot(bool),
+    Toes(bool),
+    /// Thumb to little finger, 0 to 4, and the joint.
+    Finger(bool, usize, usize),
+}
+
+/// The bones of `rig` that a humanoid has, by index. Each part is held by one bone.
+pub(crate) fn humanoid(rig: &Rig) -> std::collections::BTreeMap<usize, Humanoid> {
+    let slots = recognise(rig);
+    let mut out = std::collections::BTreeMap::new();
+    for (i, bone) in rig.bones.iter().enumerate() {
+        let Some(slot) = slots.get(bone.name.as_str()) else { continue };
+        let right = slot.side == Some(Side::Right);
+        let role = match slot.part {
+            Part::Hips => Humanoid::Hips,
+            Part::Torso(Some(Torso::Spine), _) => Humanoid::Torso(0),
+            Part::Torso(Some(Torso::Chest), _) => Humanoid::Torso(1),
+            Part::Torso(Some(Torso::UpperChest), _) => Humanoid::Torso(2),
+            Part::Neck(n) if n <= 1 => Humanoid::Neck,
+            Part::Head => Humanoid::Head,
+            Part::Limb(Limb::Shoulder) => Humanoid::Shoulder(right),
+            Part::Limb(Limb::UpperArm) => Humanoid::UpperArm(right),
+            Part::Limb(Limb::LowerArm) => Humanoid::LowerArm(right),
+            Part::Limb(Limb::Hand) => Humanoid::Hand(right),
+            Part::Limb(Limb::UpperLeg) => Humanoid::UpperLeg(right),
+            Part::Limb(Limb::LowerLeg) => Humanoid::LowerLeg(right),
+            Part::Limb(Limb::Foot) => Humanoid::Foot(right),
+            Part::Limb(Limb::Toes) => Humanoid::Toes(right),
+            Part::Finger(finger, joint) => Humanoid::Finger(right, finger, joint),
+            _ => continue,
+        };
+        if !out.values().any(|r| *r == role) {
+            out.insert(i, role);
+        }
+    }
+    if out.values().any(|r| *r == Humanoid::Hips) {
+        return out;
+    }
+    // Rigify calls its hips "spine": the hips are what both legs hang from.
+    let above = |mut i: usize| {
+        let mut all = Vec::new();
+        while let Some(p) = rig.bones.iter().position(|b| b.name == rig.bones[i].parent) {
+            all.push(p);
+            i = p;
+        }
+        all
+    };
+    let leg = |right: bool| out.iter().find(|(_, r)| **r == Humanoid::UpperLeg(right)).map(|(i, _)| above(*i));
+    let hips = leg(false).zip(leg(true)).and_then(|(l, r)| l.into_iter().find(|i| r.contains(i)));
+    if let Some(hips) = hips {
+        // The bones after it are the spine, the chest and the upper chest.
+        out.retain(|_, r| !matches!(r, Humanoid::Torso(_)));
+        out.insert(hips, Humanoid::Hips);
+        let mut torso: Vec<usize> = (0..rig.bones.len())
+            .filter(|&i| i != hips && matches!(slots.get(rig.bones[i].name.as_str()), Some(Slot { part: Part::Torso(..), .. })))
+            .collect();
+        torso.sort_by_key(|&i| above(i).len());
+        for (n, i) in torso.into_iter().take(3).enumerate() {
+            out.insert(i, Humanoid::Torso(n as u8));
+        }
+    }
+    out
+}
+
 /// The humanoid bone each bone of `rig` is, by name and by what else the skeleton has.
 fn recognise(rig: &Rig) -> HashMap<&str, Slot> {
     let bones: Vec<(&str, Read)> = rig.bones.iter().filter_map(|b| Some((b.name.as_str(), read(&b.name)?))).collect();
@@ -532,6 +614,7 @@ mod tests {
                 parent: if i == 0 { String::new() } else { names[i - 1].into() },
                 head: [0.0, 0.0, i as f64],
                 tail: [0.0, 0.0, i as f64 + 1.0],
+                rest: None,
             });
         }
         rig

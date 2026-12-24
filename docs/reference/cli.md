@@ -160,13 +160,63 @@ sculta eval --rigged --game-ready --atlas-size 1024 --roughness-map -o humanoid.
 `--game-ready` changes what `--rigged` writes (`crates/sculta-core/src/rig_join.rs`):
 
 - All bound parts become one skinned mesh named `Character`, with at most 4 weights per vertex. Positions, normals, weights, bone names and clips are the same as in the multi-part file. Parts with no `bind` stay separate static meshes with their own materials.
-- The parts are unwrapped together and their colours (material and vertex colours) are baked into one PNG inside the `.glb`. Existing UVs are replaced. Islands do not cross a part or material border.
+- The parts are unwrapped together and their colours (material and vertex colours) are baked into one PNG inside the `.glb`. Islands do not cross a part or material border.
+- Image textures are drawn into the atlas through the part's own UVs, tinted by the material colour. Existing UVs are replaced, unless the bound parts have images and their UVs together already are one layout from 0 to 1 without overlaps: then the layout stays, and with `--atlas-size` equal to the image size so do its pixels. Normal, roughness and occlusion maps were dropped on import and are not in the result.
 - Vertices keep the order of the multi-part file, part after part; the copies that UV seams add come after all of them. Shapes (morph targets) are carried over, and parts that share a shape name share one target.
 - The vertex count rises, because a vertex on a UV seam is stored once per side. A 69-part figure went from 22,068 to 25,087.
 - One texture holds colour only, so the material gets one roughness and one metalness, averaged over the surface. Glossy parts such as eyes lose some shine. `--roughness-map` keeps the values per part, in a second texture.
-- A bound part with an image texture, transparency, emission, transmission or a custom `ior` is an error that names the part, because the atlas cannot hold it.
+- A bound part with transparency, emission (also from an image), transmission or a custom `ior` is an error that names the part, because the atlas cannot hold it.
 
 `marker("RacketGrip", at=(x,y,z), rot=(rx,ry,rz), bone="RightHand")` in the script adds an attachment point: an empty node parented to the bone, with or without `--game-ready`. `at` and `rot` are given in model space for the rest pose. A bone that is not in the rig is an error.
+
+### Editing a rigged GLB
+
+`load_rig("hero.glb")` loads a character that already has a skeleton: its parts as `load_scene` would, plus the bones,
+rest pose, skin weights and animation clips. Written again with `--rigged` and nothing changed, bones, hierarchy, rest
+transforms and clip keys are the numbers of the file, and every vertex keeps its weights.
+
+```
+load_rig("hero.glb")
+bone("LeftUpTwist", "LeftUpLeg", (0.1, 0, 0.45), (0.1, 0, 0.35))
+weight("legs", "LeftUpTwist", (0.1, 0, 0.4), 0.08, strength=0.6)
+marker("Hat", at=(0, 0, 1.6), bone="Head")
+```
+
+- Most game characters are not closed solids, which `sculta` refuses by default: add `--no-strict`.
+- It comes before the first `bone(...)`, and after the unit is set.
+- `bone(...)` adds a bone, or moves the head and tail of a loaded one: its children stay where they are, and the clips
+  are adjusted for the new joint. A loaded bone keeps its parent.
+- `weight(...)` paints over the loaded weights, `bind(...)` replaces those of one part. Sculpting a part so that its
+  faces change gives each vertex the weights of the nearest point on the loaded surface.
+- `key("walk", t, "Head", ...)` on a loaded clip replaces the keys of that bone and leaves the other bones alone.
+- `load_rig("hero.glb", parts=false)` takes only the skeleton, weights and clips, for parts with the same names that
+  are in the scene already.
+- Limits: four bones per vertex (the strongest are kept), morph targets and the clips of nodes that are not bones are
+  left out with a warning. Bone scale keys are written back but not shown in previews. Vertex normals are computed again.
+
+### Retargeting a clip
+
+`retarget("Walk", from="mocap.glb")` takes a clip of another skinned `.glb` over to this rig, scripted or loaded
+(`crates/sculta-core/src/retarget.rs`).
+
+```
+load_rig("hero.glb")
+retarget("Walk", from="mocap.glb", name="walk")
+retarget("Drink", from="mocap.glb", map=[("Spine", "spine_02")], hands=[("RightHand", "CupGrip")])
+```
+
+- Bones are matched by the part they play in a humanoid (the names `--bone-names` knows: Godot, Unity, Unreal, Blender,
+  Rigify, Mixamo), then by equal names. `map` pairs a bone here with one in the file and wins over both. Source bones
+  that nothing takes are listed in a warning.
+- Limbs are first laid along the source's limbs, so an A-pose can take a clip made for a T-pose. Hip movement is scaled
+  by leg length.
+- Each foot follows the scaled path of the source's foot, rolling over heel and toes, and the hips sink where a leg would
+  not reach. `feet=false` turns this off. The note after the run says how far a foot on the ground slides, in millimetres,
+  against the scaled source: a foot that slides in the source, or on the spot in an in-place walk, still does.
+- `hands=[("RightHand", "Grip")]` keeps the head of the hand bone on a marker, which may hang from a bone or stand free.
+- Onto a skeleton with the same bones and rest pose the keys are copied as they are. Otherwise the clip is written at
+  30 fps plus the source's key times, with turns for every bone and moves for the hips; other bones' stretch and scale
+  keys are left out.
 
 ### Shapes (morph targets)
 

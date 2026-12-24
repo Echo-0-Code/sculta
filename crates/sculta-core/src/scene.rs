@@ -513,7 +513,7 @@ impl Scene {
         warnings: &mut GlbImportWarnings,
     ) -> Result<Vec<(String, PolyMesh)>, String> {
         Ok(self
-            .read_scene_parts(path_or_key, yup, None, warnings)?
+            .read_scene_parts(path_or_key, yup, None, warnings, None)?
             .into_iter()
             .map(|(name, _, mesh)| (name, mesh))
             .collect())
@@ -526,10 +526,10 @@ impl Scene {
         path_or_key: &str,
         yup: Option<bool>,
     ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-        self.read_scene_parts(path_or_key, yup, None, &mut GlbImportWarnings::default())
+        self.read_scene_parts(path_or_key, yup, None, &mut GlbImportWarnings::default(), None)
     }
 
-    fn glb_source(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    pub(crate) fn glb_source(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         if let Some(bytes) = self.assets.get(path) {
             return Ok(std::borrow::Cow::Borrowed(bytes));
         }
@@ -548,9 +548,10 @@ impl Scene {
         yup: Option<bool>,
         frames: Option<&mut crate::import::GroupFrames>,
         warnings: &mut GlbImportWarnings,
+        skins: Option<&mut crate::rig_import::SkinReader>,
     ) -> Result<Vec<(String, String, PolyMesh)>, String> {
         let bytes = self.glb_source(path_or_key)?;
-        let mut parts = crate::import::read_glb_geometry(&bytes, yup, true, frames, warnings)?;
+        let mut parts = crate::import::read_glb_geometry(&bytes, yup, true, frames, warnings, skins)?;
         let scale = 1.0 / self.unit.meters_per_unit();
         if scale != 1.0 {
             for (_, _, mesh) in &mut parts {
@@ -580,8 +581,93 @@ impl Scene {
         warnings: &mut GlbImportWarnings,
     ) -> Result<Vec<String>, SceneError> {
         let mut frames = crate::import::GroupFrames::new();
-        let parts = self.read_scene_parts(path, yup, keep_frames.then_some(&mut frames), warnings)
+        let parts = self.read_scene_parts(path, yup, keep_frames.then_some(&mut frames), warnings, None)
             .map_err(SceneError::OpFailed)?;
+        self.place_scene_parts(parts, frames, keep_frames)
+    }
+
+    /// Load the skeleton, weights and clips of a skinned `.glb` as this scene's rig. With `parts`
+    /// its meshes become parts too; without, the weights go to the parts already here that have
+    /// the names of the meshes. Returns the parts the rig moves and lines about what was left out.
+    pub fn import_rig(
+        &mut self,
+        path: &str,
+        parts: bool,
+        warnings: &mut GlbImportWarnings,
+    ) -> Result<(Vec<String>, Vec<String>), SceneError> {
+        if !self.rig.is_empty() {
+            return Err(SceneError::OpFailed("load_rig must come before the first bone(...); this scene has a skeleton already".into()));
+        }
+        let k = self.unit.meters_per_unit();
+        let (mut rig, mut reader, mut notes) = {
+            let bytes = self.glb_source(path).map_err(SceneError::OpFailed)?;
+            crate::rig_import::read_rig(&bytes, k).map_err(SceneError::OpFailed)?
+        };
+        // A file may hold a skeleton and its clips only.
+        let meshes = if reader.meshes {
+            self.read_scene_parts(path, Some(true), None, warnings, Some(&mut reader)).map_err(SceneError::OpFailed)?
+        } else {
+            Vec::new()
+        };
+        let mut moved = Vec::new();
+        let mut missing = Vec::new();
+        for ((name, _, mesh), (node, weights)) in meshes.iter().zip(reader.parts) {
+            let rigid = reader.rigid.get(&node).copied();
+            if weights.is_none() && rigid.is_none() {
+                continue;
+            }
+            if !parts && self.get_part(name).is_err() {
+                missing.push(name.clone());
+                continue;
+            }
+            let bones = rig.bones.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+            let bind = if let Some(weights) = weights {
+                let used: BTreeSet<usize> = weights.iter().flatten().map(|w| w.0).collect();
+                let bind = used.iter().map(|&i| bones[i].clone()).collect::<Vec<_>>();
+                let skin = crate::rig_import::LoadedSkin { bones, mesh: Arc::new(mesh.clone()), weights };
+                rig.loaded_skins.insert(name.clone(), Arc::new(skin));
+                bind
+            } else {
+                rigid.map(|i| vec![bones[i].clone()]).unwrap_or_default()
+            };
+            if bind.is_empty() {
+                rig.loaded_skins.remove(name);
+                notes.push(format!("part '{name}' has no weights and stays unbound"));
+                continue;
+            }
+            rig.bind.insert(name.clone(), crate::rig::Bind::Many(bind));
+            moved.push(name.clone());
+        }
+        if !missing.is_empty() {
+            notes.push(format!("no part here is called {}; their weights were left out", missing.join(", ")));
+        }
+        if reader.rebound {
+            notes.push("the skin was bound in another pose than the file rests in; parts are taken in the resting pose, so clips may bend them slightly differently".into());
+        }
+        if reader.extra_influences {
+            notes.push("some vertices followed more than four bones; the four strongest were kept".into());
+        }
+        rig.validate().map_err(SceneError::OpFailed)?;
+        if parts {
+            self.place_scene_parts(meshes, crate::import::GroupFrames::new(), false).map_err(|err| match err {
+                SceneError::InvariantViolation { part, reason } => SceneError::InvariantViolation {
+                    part,
+                    reason: format!("{reason}. A character for a game need not be a closed solid: load it with --no-strict"),
+                },
+                other => other,
+            })?;
+        }
+        *self.rig = rig;
+        Ok((moved, notes))
+    }
+
+    /// Set the parts of a read scene, all or none.
+    fn place_scene_parts(
+        &mut self,
+        parts: Vec<(String, String, PolyMesh)>,
+        mut frames: crate::import::GroupFrames,
+        keep_frames: bool,
+    ) -> Result<Vec<String>, SceneError> {
         for (path, frame) in &mut frames {
             for t in &mut frame.translation {
                 *t /= self.unit.meters_per_unit();

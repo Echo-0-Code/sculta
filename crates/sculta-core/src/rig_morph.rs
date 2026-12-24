@@ -57,17 +57,22 @@ pub(crate) fn check(rig: &Rig, part: &str, mesh: &PolyMesh) -> Result<(), String
     }
 }
 
-/// A number per vertex that differs where the part's shapes move two vertices differently. The
-/// writer welds vertices that look alike at rest; closed lips must not be welded together.
-pub(crate) fn weld_classes(rig: &Rig, part: &str) -> Option<Vec<u32>> {
+/// Bones and weights per vertex of a mesh.
+pub(crate) type VertexWeights = Vec<Vec<(usize, f64)>>;
+
+/// A number per vertex that differs where the part's shapes or loaded weights move two vertices
+/// differently. The writer welds vertices that look alike at rest; closed lips must not be welded
+/// together.
+pub(crate) fn weld_classes(rig: &Rig, part: &str, weights: Option<&VertexWeights>) -> Option<Vec<u32>> {
     let shapes: Vec<&Shape> = of_part(rig, part).collect();
-    let count = shapes.first()?.offsets.len();
+    let count = shapes.first().map(|s| s.offsets.len()).or(weights.map(Vec::len))?;
     let mut ids: HashMap<Vec<u64>, u32> = HashMap::new();
     Some(
         (0..count)
             .map(|v| {
                 // Adding zero makes -0 and 0 the same.
-                let key = shapes.iter().flat_map(|s| s.offsets[v]).map(|c| (c + 0.0).to_bits()).collect();
+                let mut key: Vec<u64> = shapes.iter().flat_map(|s| s.offsets[v]).map(|c| (c + 0.0).to_bits()).collect();
+                key.extend(weights.iter().flat_map(|all| &all[v]).flat_map(|(b, w)| [*b as u64, w.to_bits()]));
                 let next = ids.len() as u32;
                 *ids.entry(key).or_insert(next)
             })
@@ -147,9 +152,46 @@ pub(crate) fn targets(rig: &Rig, part: &str, mesh: &PolyMesh, packed: &[PackedGl
         .collect()
 }
 
-pub(crate) fn pack(rig: &Rig, part: &str, mesh: &PolyMesh, k: f64) -> Vec<PackedGlbPrim> {
-    let classes = weld_classes(rig, part).unwrap_or_else(|| vec![0; mesh.verts.len()]);
-    pack_glb_primitives(mesh, true, k, Some(&classes))
+/// The primitives the writer makes of a part, with the corner each index came from.
+pub(crate) fn pack(mesh: &PolyMesh, k: f64, classes: Option<&Vec<u32>>) -> Vec<PackedGlbPrim> {
+    let none;
+    let classes = match classes {
+        Some(classes) => classes,
+        None => {
+            none = vec![0; mesh.verts.len()];
+            &none
+        }
+    };
+    pack_glb_primitives(mesh, true, k, Some(classes))
+}
+
+/// Joints and weights of the written vertices of one primitive, from the mesh vertices they are.
+pub(crate) fn written_weights(mesh: &PolyMesh, prim: &PackedGlbPrim, weights: &VertexWeights) -> (Vec<u16>, Vec<f32>) {
+    let mut joints = vec![0u16; prim.positions.len() * 4];
+    let mut out = vec![0.0f32; prim.positions.len() * 4];
+    for (&vertex, &(face, corner)) in prim.indices.iter().zip(&prim.corners) {
+        let own = &weights[mesh.faces[face as usize].verts[corner as usize]];
+        for (slot, (bone, weight)) in own.iter().filter(|(_, w)| *w as f32 > 0.0).take(4).enumerate() {
+            joints[vertex as usize * 4 + slot] = *bone as u16;
+            out[vertex as usize * 4 + slot] = *weight as f32;
+        }
+    }
+    // A vertex no triangle uses goes with one in the same place, or with the first bone.
+    let place = |v: usize| prim.positions[v].map(f32::to_bits);
+    let mut placed: HashMap<[u32; 3], usize> = HashMap::new();
+    for &v in &prim.indices {
+        placed.entry(place(v as usize)).or_insert(v as usize);
+    }
+    for v in (0..prim.positions.len()).filter(|v| !prim.indices.is_empty() && out[v * 4..v * 4 + 4] == [0.0; 4]).collect::<Vec<_>>() {
+        match placed.get(&place(v)).copied().filter(|&from| out[from * 4] > 0.0) {
+            Some(from) => {
+                joints.copy_within(from * 4..from * 4 + 4, v * 4);
+                out.copy_within(from * 4..from * 4 + 4, v * 4);
+            }
+            None => out[v * 4] = 1.0,
+        }
+    }
+    (joints, out)
 }
 
 /// Add `targets` to a mesh whose primitives hold `counts` vertices each.

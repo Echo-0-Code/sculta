@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_IMPORT_FACES: usize = 200_000;
+pub(crate) const MAX_IMPORT_FACES: usize = 200_000;
 
 fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     let inv = crate::invariants::MeshInvariants::compute(mesh);
@@ -279,7 +279,7 @@ fn mat4_det3(m: &[[f64; 4]; 4]) -> f64 {
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
-fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
+pub(crate) fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
     if let Some(arr) = node.get("matrix").and_then(|v| v.as_array()) {
         if arr.len() == 16 {
             // glTF column-major matrix
@@ -313,7 +313,7 @@ fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
     trs_matrix(t, q, s)
 }
 
-fn trs_matrix(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> [[f64; 4]; 4] {
+pub(crate) fn trs_matrix(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> [[f64; 4]; 4] {
     let qlen = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     let (qx, qy, qz, qw) = if qlen > 1e-12 {
         (q[0] / qlen, q[1] / qlen, q[2] / qlen, q[3] / qlen)
@@ -453,7 +453,7 @@ pub(crate) fn read_glb_with_warnings(
     yup_override: Option<bool>,
     warnings: &mut GlbImportWarnings,
 ) -> Result<PolyMesh, String> {
-    read_glb_geometry(bytes, yup_override, false, None, warnings)?
+    read_glb_geometry(bytes, yup_override, false, None, warnings, None)?
         .pop()
         .map(|(_, _, mesh)| mesh)
         .ok_or_else(|| "GLB contained no triangle meshes".into())
@@ -471,7 +471,7 @@ pub fn read_glb_parts_with_groups(
     bytes: &[u8],
     yup_override: Option<bool>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-    read_glb_geometry(bytes, yup_override, true, None, &mut GlbImportWarnings::default())
+    read_glb_geometry(bytes, yup_override, true, None, &mut GlbImportWarnings::default(), None)
 }
 
 fn is_helper_node(name: &str) -> bool {
@@ -708,6 +708,8 @@ pub(crate) fn read_glb_geometry(
     separate_parts: bool,
     mut frames: Option<&mut GroupFrames>,
     warnings: &mut GlbImportWarnings,
+    // Reads skin weights too, and places skinned meshes by their skin.
+    mut skins: Option<&mut crate::rig_import::SkinReader>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
@@ -869,10 +871,10 @@ pub(crate) fn read_glb_geometry(
                 if let Some(ext) = nodes[ni]["extensions"].get("EXT_mesh_gpu_instancing") {
                     let remaining = MAX_GLB_MESH_INSTANCES - mesh_instances.len();
                     for transform in gpu_instance_matrices(ext, accessors, buffer_views, bin, remaining)? {
-                        mesh_instances.push((mesh_idx, mat4_mul(&world, &transform), name, group));
+                        mesh_instances.push((mesh_idx, mat4_mul(&world, &transform), name, group, ni));
                     }
                 } else {
-                    mesh_instances.push((mesh_idx, world, name, group));
+                    mesh_instances.push((mesh_idx, world, name, group, ni));
                 }
             }
             if let Some(ch) = nodes[ni].get("children").and_then(|v| v.as_array()) {
@@ -919,12 +921,15 @@ pub(crate) fn read_glb_geometry(
             return Err("selected GLB scene contains no triangle meshes".into());
         }
         for (i, mesh) in meshes_arr.iter().enumerate() {
-            mesh_instances.push((i, mat4_identity(), mesh.get("name").and_then(Value::as_str), None));
+            mesh_instances.push((i, mat4_identity(), mesh.get("name").and_then(Value::as_str), None, usize::MAX));
         }
     }
 
     let mut out = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    // The last number keeps vertices apart that lie together but have other skin weights.
+    let mut weld: HashMap<((i64, i64, i64), usize), usize> = HashMap::new();
+    let mut weight_sets: HashMap<Vec<(usize, u64)>, usize> = HashMap::new();
+    let mut part_weights: Vec<Vec<(usize, f64)>> = Vec::new();
     let mut weld_quant: Option<f64> = None;
     let mut mat_map: HashMap<usize, (u16, UvTransform)> = HashMap::new();
     let mut images = ImageCache { images: HashMap::new(), budget: bin.len() };
@@ -933,12 +938,17 @@ pub(crate) fn read_glb_geometry(
     let mut names = HashSet::new();
     let mut face_count = 0;
     let mut vertex_count = 0;
-    for (mesh_idx, world_m, name, group) in mesh_instances {
+    for (mesh_idx, mut world_m, name, group, node) in mesh_instances {
         if separate_parts && name.is_some_and(is_helper_node) {
             continue;
         }
         let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
         let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else { continue };
+        let skinned = skins.as_deref().and_then(|s| s.skins.get(&node)).cloned();
+        let placement = skins.as_deref().and_then(|s| s.placement(node));
+        if let Some(m) = placement.or_else(|| Some(skinned.as_ref()?.first()?.1)) {
+            world_m = m;
+        }
         let flip_winding = mat4_det3(&world_m) < 0.0;
         for prim in prims {
             // TRIANGLES (default) or TRIANGLE_STRIP.
@@ -990,6 +1000,17 @@ pub(crate) fn read_glb_geometry(
                 }
             }
 
+            let weights = match (skins.as_deref_mut(), &skinned) {
+                (Some(reader), Some(joints)) => {
+                    let weights = reader.weights(&gltf, bin, &prim["attributes"], pos_count)?;
+                    if weights.iter().flatten().any(|(j, _)| *j >= joints.len()) {
+                        return Err("GLB skin weights name a missing joint".into());
+                    }
+                    reader.rebound |= placement.is_none();
+                    Some(weights)
+                }
+                _ => None,
+            };
             let mut world_pts: Vec<Vec3> = Vec::with_capacity(pos_count);
             let mut prim_bb = Aabb::empty();
             for i in 0..pos_count {
@@ -1009,7 +1030,14 @@ pub(crate) fn read_glb_geometry(
                 if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                     return Err("GLB contains non-finite vertex".into());
                 }
-                let wp_raw = mat4_transform_pt(&world_m, Vec3::new(x, y, z));
+                let mut wp_raw = mat4_transform_pt(&world_m, Vec3::new(x, y, z));
+                if let (None, Some(weights), Some(joints)) = (&placement, &weights, &skinned) {
+                    if !weights[i].is_empty() {
+                        wp_raw = weights[i].iter().fold(Vec3::ZERO, |sum, (j, w)| {
+                            sum + mat4_transform_pt(&joints[*j].1, Vec3::new(x, y, z)) * *w
+                        });
+                    }
+                }
                 let wp = if convert_yup {
                     Vec3::new(wp_raw.x, -wp_raw.z, wp_raw.y)
                 } else {
@@ -1020,8 +1048,23 @@ pub(crate) fn read_glb_geometry(
             }
             let quant = *weld_quant.get_or_insert_with(|| weld_quant_from_aabb(&prim_bb));
             let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
-            for wp in world_pts {
-                let vi = *weld.entry(weld_key_q(wp, quant)).or_insert_with(|| out.add_vert(wp));
+            for (i, wp) in world_pts.into_iter().enumerate() {
+                let own: Vec<(usize, f64)> = match (&weights, &skinned) {
+                    (Some(weights), Some(joints)) => weights[i].iter().map(|(j, w)| (joints[*j].0, *w)).collect(),
+                    _ => Vec::new(),
+                };
+                let next = weight_sets.len();
+                let set = if own.is_empty() {
+                    usize::MAX
+                } else {
+                    *weight_sets.entry(own.iter().map(|(b, w)| (*b, w.to_bits())).collect()).or_insert(next)
+                };
+                let vi = *weld.entry((weld_key_q(wp, quant), set)).or_insert_with(|| {
+                    if skinned.is_some() {
+                        part_weights.push(own);
+                    }
+                    out.add_vert(wp)
+                });
                 local_v.push(vi);
             }
 
@@ -1298,10 +1341,15 @@ pub(crate) fn read_glb_geometry(
                 }
                 segments.reverse();
                 parts.push((unique, segments.join("/"), std::mem::take(&mut out)));
+                if let Some(reader) = skins.as_deref_mut() {
+                    reader.parts.push((node, skinned.is_some().then(|| std::mem::take(&mut part_weights))));
+                }
             } else {
                 out = PolyMesh::new();
             }
             weld.clear();
+            weight_sets.clear();
+            part_weights.clear();
             weld_quant = None;
             mat_map.clear();
         }

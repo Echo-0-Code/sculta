@@ -12,7 +12,7 @@ use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::rig::{Clip, Rig};
 use crate::rig_join::{join_parts, unwrap_together, GameReady, PartOrder};
-use crate::rig_morph;
+use crate::{rig_import, rig_morph};
 use crate::bone_names::BoneNames;
 use crate::scene::{Scene, SceneError};
 use serde_json::{json, Value};
@@ -173,7 +173,17 @@ fn springs_with_end_length(rig: &Rig, k: f64) -> Vec<Value> {
         if let (Some(bone), Some(map)) = (end, spring.as_object_mut()) {
             let length = (Vec3::from_array(bone.tail) - Vec3::from_array(bone.head)).len() * k;
             map.entry("end_length").or_insert_with(|| length.into());
-            map.entry("end_axis").or_insert_with(|| end_axis(yup(std::array::from_fn(|i| bone.tail[i] - bone.head[i]))).into());
+            let mut along = yup(std::array::from_fn(|i| bone.tail[i] - bone.head[i]));
+            if rig.has_rest() {
+                // In the joint's own axes, which a loaded bone has turned.
+                let place = rig.bones.iter().position(|b| b.name == bone.name).map(|i| rig.rest_worlds(k)[i]);
+                if let Some(back) = place.and_then(|m| rig_import::inverse(&m)) {
+                    let origin = rig_import::apply(&back, [0.0; 3]);
+                    let tip = rig_import::apply(&back, along);
+                    along = std::array::from_fn(|i| tip[i] - origin[i]);
+                }
+            }
+            map.entry("end_axis").or_insert_with(|| end_axis(along).into());
         }
     }
     springs
@@ -215,8 +225,15 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
     for (name, mesh) in names.iter().zip(&meshes) {
         rig_morph::check(rig, name, mesh)?;
     }
-    let classes: std::collections::HashMap<&str, Vec<u32>> =
-        names.iter().filter_map(|n| Some((n.as_str(), rig_morph::weld_classes(rig, n)?))).collect();
+    // Loaded weights go by vertex, not by place: two vertices in one place may differ.
+    let mut loaded: Loaded<'_> = Default::default();
+    for (name, mesh) in names.iter().zip(&meshes).filter(|(n, _)| rig.loaded_skins.contains_key(*n)) {
+        loaded.insert(name, rig.mesh_skin_weights(name, mesh));
+    }
+    let classes: std::collections::HashMap<&str, Vec<u32>> = names
+        .iter()
+        .filter_map(|n| Some((n.as_str(), rig_morph::weld_classes(rig, n, loaded.get(n.as_str()))?)))
+        .collect();
     let separate = meshes.clone();
     if let Some(game) = game {
         let mut bound: Vec<(&str, &mut Arc<PolyMesh>)> = names
@@ -239,6 +256,9 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
         preserve_node_names: true,
     };
     let unit = scene.unit;
+    if rig.armature.as_ref().is_some_and(|a| (a.metres / unit.meters_per_unit() - 1.0).abs() > 1e-9) {
+        return Err("the model's unit changed after load_rig; set the unit before it".into());
+    }
     let glb = crate::export::write_grouped_scene_glb(&nodes, unit, options, &Default::default(), &classes)?;
     let k = unit.meters_per_unit();
     let (glb, joined) = match game {
@@ -258,17 +278,32 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
                 .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
             // Vertices keep the order they have as separate parts; the copies that UV seams add
             // come after all of them.
+            let mut images = Vec::new();
             let orders: std::collections::HashMap<&str, PartOrder> = names
                 .iter()
                 .enumerate()
                 .filter(|(_, name)| rig.bind.contains_key(*name))
                 .map(|(i, name)| {
-                    let packed = rig_morph::pack(rig, name, &meshes[i], k);
+                    let own = classes.get(name.as_str());
+                    let (alone, packed) = (rig_morph::pack(&separate[i], k, own), rig_morph::pack(&meshes[i], k, own));
                     let targets = rig_morph::targets(rig, name, &meshes[i], &packed, k);
-                    (name.as_str(), PartOrder::new(&rig_morph::pack(rig, name, &separate[i], k), &packed, targets))
+                    let mut order = PartOrder::new(&alone, &packed, targets);
+                    order.sources = crate::rig_join::sources(&separate[i], &packed, &mut images);
+                    order.loaded = loaded.get(name.as_str()).map(|weights| {
+                        [(&separate[i], &alone), (&meshes[i], &packed)].map(|(mesh, prims)| {
+                            let (mut joints, mut out) = (Vec::new(), Vec::new());
+                            for prim in prims {
+                                let (j, w) = rig_morph::written_weights(mesh, prim, weights);
+                                joints.extend(j);
+                                out.extend(w);
+                            }
+                            (joints, out)
+                        })
+                    });
+                    (name.as_str(), order)
                 })
                 .collect();
-            join_parts(&mut json, &mut bin, &joined, game, &orders, &|part, verts| {
+            join_parts(&mut json, &mut bin, &joined, game, &orders, &images, &|part, verts| {
                 Ok(lookups.get(part).map(|lookup| vertex_weights(rig, part, lookup, verts, k)))
             })?;
             (join_glb(&glb, json, bin)?, Some(joined))
@@ -281,7 +316,7 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
 
     let (mut json, mut bin) = split_glb(&glb)?;
     let mut unbound = Vec::new();
-    add_skin(rig, &names, &meshes, k, &mut json, &mut bin, &mut unbound)?;
+    add_skin(rig, &names, &meshes, &loaded, &classes, k, &mut json, &mut bin, &mut unbound)?;
     if let Some(name) = &joined {
         // The joined mesh already carries the weights of its parts.
         let node = json["nodes"]
@@ -292,10 +327,10 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
     }
     for (name, mesh) in names.iter().zip(&meshes) {
         let taken = joined.is_some() && rig.bind.contains_key(name);
-        if taken || !classes.contains_key(name.as_str()) {
+        if taken || !rig.shapes.iter().any(|s| s.part == *name) {
             continue;
         }
-        let packed = rig_morph::pack(rig, name, mesh, k);
+        let packed = rig_morph::pack(mesh, k, classes.get(name.as_str()));
         let targets = rig_morph::targets(rig, name, mesh, &packed, k);
         let counts: Vec<usize> = packed.iter().map(|p| p.positions.len()).collect();
         let slot = json["nodes"].as_array().and_then(|all| {
@@ -449,11 +484,16 @@ fn positions(json: &Value, bin: &[u8], index: usize) -> Result<Vec<[f32; 3]>, St
         .collect())
 }
 
+type Loaded<'a> = std::collections::HashMap<&'a str, rig_morph::VertexWeights>;
+
 /// Joint node index of bone `i`; joints are appended in rig order starting at `first`.
+#[expect(clippy::too_many_arguments, reason = "one call site; the parts of one export")]
 fn add_skin(
     rig: &Rig,
     parts: &[String],
     meshes: &[Arc<PolyMesh>],
+    loaded: &Loaded<'_>,
+    classes: &std::collections::HashMap<&str, Vec<u32>>,
     k: f64,
     json: &mut Value,
     bin: &mut Vec<u8>,
@@ -461,7 +501,13 @@ fn add_skin(
 ) -> Result<(), String> {
     let first = json["nodes"].as_array().map_or(0, Vec::len);
     let index_of = |name: &str| rig.bones.iter().position(|b| b.name == name);
-    for bone in &rig.bones {
+    let rested = rig.has_rest().then(|| rig_import::joint_nodes(rig, k)).transpose()?;
+    if let Some((nodes, _, _)) = &rested {
+        for node in nodes {
+            push(json, "nodes", node.clone());
+        }
+    }
+    for bone in rig.bones.iter().filter(|_| rested.is_none()) {
         let parent = index_of(&bone.parent).map_or([0.0; 3], |p| rig.bones[p].head);
         let local = yup(std::array::from_fn(|i| (bone.head[i] - parent[i]) * k));
         push(json, "nodes", json!({"name": bone.name, "translation": local.map(|v| v as f32)}));
@@ -476,7 +522,9 @@ fn add_skin(
             None => roots.push(first + i),
         }
     }
-    let skeleton = push(json, "nodes", json!({"name": "Skeleton", "children": roots}));
+    let mut armature = rested.as_ref().map_or(json!({"name": "Skeleton"}), |r| r.1.clone());
+    armature["children"] = json!(roots);
+    let skeleton = push(json, "nodes", armature);
     push(&mut json["scenes"][0], "nodes", json!(skeleton));
 
     // Column-major inverse bind matrices: the joints are unrotated, so each is a translation.
@@ -484,7 +532,11 @@ fn add_skin(
         let h = yup(b.head.map(|v| v * k));
         [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -h[0], -h[1], -h[2], 1.0]
     });
-    let inverse = accessor(json, bin, &floats(inverse), 5126, rig.bones.len(), "MAT4", None);
+    let inverse = match &rested {
+        Some((_, _, binds)) => floats(binds.iter().copied()),
+        None => floats(inverse),
+    };
+    let inverse = accessor(json, bin, &inverse, 5126, rig.bones.len(), "MAT4", None);
     let joints: Vec<usize> = (0..rig.bones.len()).map(|i| first + i).collect();
     let skin = push(
         json,
@@ -505,12 +557,22 @@ fn add_skin(
         json["nodes"][node]["skin"] = json!(skin);
         let mesh = json["nodes"][node]["mesh"].as_u64().ok_or("mesh node without a mesh")? as usize;
         let prims = json["meshes"][mesh]["primitives"].as_array().map_or(0, Vec::len);
-        let lookup = part_weights(rig, name, part_mesh, parts, meshes)?;
+        let packed = loaded.get(name.as_str()).map(|w| (rig_morph::pack(part_mesh, k, classes.get(name.as_str())), w));
+        let lookup = match packed {
+            Some(_) => None,
+            None => Some(part_weights(rig, name, part_mesh, parts, meshes)?),
+        };
         for p in 0..prims {
             let attr = &json["meshes"][mesh]["primitives"][p]["attributes"];
             let position = attr["POSITION"].as_u64().ok_or("primitive without POSITION")? as usize;
             let verts = positions(json, bin, position)?;
-            let (joints, weights) = vertex_weights(rig, name, &lookup, &verts, k);
+            let (joints, weights) = match (&lookup, &packed) {
+                (Some(lookup), _) => vertex_weights(rig, name, lookup, &verts, k),
+                (None, Some((packed, weights))) if packed.get(p).is_some_and(|q| q.positions.len() == verts.len()) => {
+                    rig_morph::written_weights(part_mesh, &packed[p], weights)
+                }
+                _ => return Err(format!("part '{name}' was written with another vertex count than planned")),
+            };
             let joint_bytes: Vec<u8> = joints.iter().flat_map(|v| v.to_le_bytes()).collect();
             let weights = weights.into_iter().map(f64::from);
             let j = accessor(json, bin, &joint_bytes, 5123, verts.len(), "VEC4", Some(34962));
@@ -575,9 +637,22 @@ fn attach_markers(scene: &Scene, rig: &Rig, k: f64, json: &mut Value) -> Result<
             .as_array()
             .and_then(|all| all.iter().position(|n| n["name"] == name.as_str() && n["extras"]["sculta_marker"] == true))
             .ok_or("marker node is missing")?;
+        if rig.has_rest() {
+            let turn = marker.rot_deg;
+            let world = rig_import::to_gltf(&Vec3::euler_xyz_deg_matrix(turn.x, turn.y, turn.z), marker.at.to_array(), k);
+            let joint = rig_import::inverse(&rig.rest_worlds(k)[index]).ok_or("a bone has no size")?;
+            let (t, q, s) = rig_import::decompose(&rig_import::mul(&joint, &world));
+            json["nodes"][node]["translation"] = json!(t.map(|v| v as f32));
+            json["nodes"][node]["rotation"] = json!(q.map(|v| v as f32));
+            if s.iter().any(|v| (v - 1.0).abs() > 1e-6) {
+                json["nodes"][node]["scale"] = json!(s.map(|v| v as f32));
+            }
+        }
         let (at, head) = (marker.at.to_array(), rig.bones[index].head);
         let local = yup(std::array::from_fn(|i| (at[i] - head[i]) * k));
-        json["nodes"][node]["translation"] = json!(local.map(|v| v as f32));
+        if !rig.has_rest() {
+            json["nodes"][node]["translation"] = json!(local.map(|v| v as f32));
+        }
         if let Some(roots) = json["scenes"][0]["nodes"].as_array_mut() {
             roots.retain(|n| *n != node);
         }
@@ -679,11 +754,66 @@ fn quaternion(rx: f64, ry: f64, rz: f64) -> [f64; 4] {
     [x, y, z, w]
 }
 
+/// Pose values of bone `i` as the local translation and rotation of a joint that has a rest
+/// transform of its own.
+fn local_motion(rig: &Rig, worlds: &[rig_import::Mat4], i: usize, v: &[f64; 6], k: f64) -> ([f64; 3], [f64; 4]) {
+    let bone = &rig.bones[i];
+    let turn = Vec3::euler_xyz_deg_matrix(v[0], v[1], v[2]);
+    let head = Vec3::from_array(bone.head);
+    let shift = head + Vec3::new(v[3], v[4], v[5]) - head.mul_mat3(&turn);
+    let motion = rig_import::to_gltf(&turn, shift.to_array(), k);
+    let parent = rig.bones.iter().position(|b| b.name == bone.parent).map_or(rig.armature_world(), |p| worlds[p]);
+    // `joint_nodes` has refused bones without size.
+    let back = rig_import::inverse(&parent).unwrap_or(parent);
+    let (t, q, _) = rig_import::decompose(&rig_import::mul(&back, &rig_import::mul(&motion, &worlds[i])));
+    (t, q)
+}
+
+/// Channels of a loaded clip as the file had them, for bones without keys of their own.
+fn add_loaded(
+    rig: &Rig,
+    clip: &Clip,
+    skeleton_start: usize,
+    json: &mut Value,
+    bin: &mut Vec<u8>,
+    samplers: &mut Vec<Value>,
+    channels: &mut Vec<Value>,
+) {
+    let mut inputs: std::collections::HashMap<Vec<u32>, usize> = std::collections::HashMap::new();
+    for (i, bone) in rig.bones.iter().enumerate() {
+        if clip.tracks.get(&bone.name).is_some_and(|k| !k.is_empty()) {
+            continue;
+        }
+        for channel in clip.loaded.get(&bone.name).into_iter().flatten() {
+            let wide = |v: &[f32]| floats(v.iter().map(|v| f64::from(*v)));
+            let input = *inputs.entry(channel.times.iter().map(|t| t.to_bits()).collect()).or_insert_with(|| {
+                let index = accessor(json, bin, &wide(&channel.times), 5126, channel.times.len(), "SCALAR", None);
+                json["accessors"][index]["min"] = json!([channel.times[0]]);
+                json["accessors"][index]["max"] = json!([channel.times[channel.times.len() - 1]]);
+                index
+            });
+            let (kind, width) = if channel.path == "rotation" { ("VEC4", 4) } else { ("VEC3", 3) };
+            let output = accessor(json, bin, &wide(&channel.values), 5126, channel.values.len() / width, kind, None);
+            channels.push(json!({"sampler": samplers.len(), "target": {"node": skeleton_start + i, "path": channel.path}}));
+            samplers.push(json!({"input": input, "output": output, "interpolation": channel.interpolation}));
+        }
+    }
+}
+
 fn add_clips(rig: &Rig, k: f64, json: &mut Value, bin: &mut Vec<u8>) -> Result<usize, String> {
     let skeleton_start = json["skins"][0]["joints"][0].as_u64().ok_or("no skin")? as usize;
+    let rested = rig.has_rest().then(|| rig.rest_worlds(k));
     let mut written = 0;
     for (name, clip) in &rig.anims {
         if clip.is_empty() {
+            continue;
+        }
+        let mut samplers = Vec::new();
+        let mut channels = Vec::new();
+        add_loaded(rig, clip, skeleton_start, json, bin, &mut samplers, &mut channels);
+        if clip.tracks.values().all(Vec::is_empty) && clip.shapes.values().all(Vec::is_empty) {
+            push(json, "animations", json!({"name": name, "samplers": samplers, "channels": channels}));
+            written += 1;
             continue;
         }
         let times = sample_times(clip)?;
@@ -691,8 +821,6 @@ fn add_clips(rig: &Rig, k: f64, json: &mut Value, bin: &mut Vec<u8>) -> Result<u
         let input = accessor(json, bin, &floats(times.iter().copied()), 5126, times.len(), "SCALAR", None);
         json["accessors"][input]["min"] = json!([times[0] as f32]);
         json["accessors"][input]["max"] = json!([times[times.len() - 1] as f32]);
-        let mut samplers = Vec::new();
-        let mut channels = Vec::new();
         for (i, bone) in rig.bones.iter().enumerate() {
             let Some(keys) = clip.tracks.get(&bone.name).filter(|k| !k.is_empty()) else {
                 continue;
@@ -708,7 +836,10 @@ fn add_clips(rig: &Rig, k: f64, json: &mut Value, bin: &mut Vec<u8>) -> Result<u
             let rotations: Vec<f64> = values
                 .iter()
                 .flat_map(|v| {
-                    let mut q = quaternion(v[0], v[1], v[2]);
+                    let mut q = match &rested {
+                        Some(worlds) => local_motion(rig, worlds, i, v, k).1,
+                        None => quaternion(v[0], v[1], v[2]),
+                    };
                     // Keep neighbours in the same hemisphere so the engine takes the short way.
                     if q.iter().zip(previous).map(|(a, b)| a * b).sum::<f64>() < 0.0 {
                         q = q.map(|c| -c);
@@ -722,6 +853,9 @@ fn add_clips(rig: &Rig, k: f64, json: &mut Value, bin: &mut Vec<u8>) -> Result<u
                 let rest = json["nodes"][node]["translation"].clone();
                 let rest: [f64; 3] = std::array::from_fn(|i| rest[i].as_f64().unwrap_or(0.0));
                 let moved = values.iter().flat_map(|v| {
+                    if let Some(worlds) = &rested {
+                        return local_motion(rig, worlds, i, v, k).0;
+                    }
                     let offset = yup([v[3] * k, v[4] * k, v[5] * k]);
                     std::array::from_fn::<f64, 3, _>(|i| rest[i] + offset[i])
                 });

@@ -5,7 +5,7 @@
 //! ones the multi-part export has. The written primitives are then joined and drawn into the atlas.
 
 use crate::export::linear_to_srgb;
-use crate::mesh::PolyMesh;
+use crate::mesh::{PolyMesh, Texture};
 use crate::export::PackedGlbPrim;
 use crate::rig_export::{accessor, floats, push};
 use crate::rig_morph::{write_targets, Target};
@@ -61,11 +61,9 @@ fn check_materials(name: &str, mesh: &PolyMesh) -> Result<(), String> {
         if !mesh.faces.iter().any(|f| f.mat_id as usize == i) {
             continue;
         }
-        let what = if m.base_color_tex.is_some() || m.emissive_tex.is_some() {
-            "an image texture"
-        } else if m.is_alpha_blended() || mesh.faces.iter().any(|f| f.mat_id as usize == i && f.colors.iter().any(|c| c[3] < 1.0)) {
+        let what = if m.is_alpha_blended() || mesh.faces.iter().any(|f| f.mat_id as usize == i && f.colors.iter().any(|c| c[3] < 1.0)) {
             "transparency"
-        } else if m.has_emissive() {
+        } else if m.has_emissive() || m.emissive_tex.is_some() {
             "emission"
         } else if m.transmission > 1e-4 || (m.ior - 1.5).abs() > 1e-4 {
             "transmission or a custom ior"
@@ -81,8 +79,42 @@ fn check_materials(name: &str, mesh: &PolyMesh) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the UVs of `parts` already are one atlas: inside the square, with no spot used twice
+/// and no triangle squeezed to a point or line, as models coloured from a palette image have them.
+fn one_layout(parts: &[(&str, &mut Arc<PolyMesh>)]) -> bool {
+    const GRID: usize = MAX_ATLAS_SIZE as usize;
+    let mut used = vec![false; GRID * GRID];
+    let mut areas = Vec::new();
+    for (_, mesh) in parts {
+        for (f, face) in mesh.faces.iter().enumerate() {
+            let inside = |uv: &[f32; 2]| uv.iter().all(|c| (-1e-4..=1.0001).contains(c));
+            if face.uvs.len() != face.verts.len() || !face.uvs.iter().all(inside) {
+                return false;
+            }
+            for corners in mesh.triangulate_face_corners(f) {
+                let uv = corners.map(|c| face.uvs[c]);
+                let [a, b, c] = corners.map(|c| mesh.verts[face.verts[c]]);
+                let flat = (uv[1][0] - uv[0][0]) * (uv[2][1] - uv[0][1]) - (uv[1][1] - uv[0][1]) * (uv[2][0] - uv[0][0]);
+                areas.push(((b - a).cross(c - a).len(), f64::from(flat.abs())));
+                let mut free = true;
+                for_texels(uv.map(|uv| uv.map(|v| v * GRID as f32)), GRID, 1e-3, |at, _| {
+                    free &= !std::mem::replace(&mut used[at], true);
+                });
+                if !free {
+                    return false;
+                }
+            }
+        }
+    }
+    let (solid, flat) = areas.iter().fold((0.0, 0.0), |s, a| (s.0 + a.0, s.1 + a.1));
+    // A few squeezed slivers do not make a layout useless; a visible share of the surface does.
+    let squeezed: f64 = areas.iter().filter(|a| a.1 * solid < 1e-3 * a.0 * flat).map(|a| a.0).sum();
+    flat > 0.0 && squeezed < 1e-3 * solid
+}
+
 /// Unwrap `parts` together into one `[0, 1]` square. Islands never cross a part or material
-/// border, so every island has one flat colour unless the part has vertex colours.
+/// border, so every island has one flat colour unless the part has vertex colours or an image.
+/// Textured parts whose UVs together already are one atlas keep them.
 pub(crate) fn unwrap_together(parts: &mut [(&str, &mut Arc<PolyMesh>)], opts: &GameReady) -> Result<(), String> {
     let mut all = PolyMesh::new();
     let mut groups = Vec::new();
@@ -93,6 +125,10 @@ pub(crate) fn unwrap_together(parts: &mut [(&str, &mut Arc<PolyMesh>)], opts: &G
     }
     if all.faces.is_empty() {
         return Err("game-ready: no part is bound to a bone, so there is nothing to join".into());
+    }
+    let textured = |mesh: &PolyMesh| mesh.faces.iter().any(|f| texture_of(mesh, f.mat_id as usize).is_some());
+    if parts.iter().any(|(_, mesh)| textured(mesh)) && one_layout(parts) {
+        return Ok(());
     }
     let gutter = GUTTER / opts.atlas_size as f32;
     crate::uv::unwrap_seams(&mut all, &groups, None, gutter)?;
@@ -127,6 +163,126 @@ pub(crate) fn unwrap_together(parts: &mut [(&str, &mut Arc<PolyMesh>)], opts: &G
         **mesh = Arc::new(own);
     }
     Ok(())
+}
+
+fn texture_of(mesh: &PolyMesh, material: usize) -> Option<&Texture> {
+    mesh.materials.get(material)?.base_color_tex.as_ref()
+}
+
+/// Where a triangle reads its image: the number of the image, and its corners' own UVs.
+type Source = Option<(usize, [[f32; 2]; 3])>;
+
+/// What each written triangle of `packed` reads from the image its part had. `mesh` is the part
+/// with its own UVs, face for face the one that was packed. New images are added to `images`.
+pub(crate) fn sources(mesh: &PolyMesh, packed: &[PackedGlbPrim], images: &mut Vec<Texture>) -> Vec<Source> {
+    let mut out = Vec::new();
+    for corners in packed.iter().flat_map(|p| p.corners.chunks_exact(3)) {
+        let face = &mesh.faces[corners[0].0 as usize];
+        let texture = texture_of(mesh, face.mat_id as usize).filter(|_| face.uvs.len() == face.verts.len());
+        out.push(texture.map(|t| {
+            let image = images.iter().position(|i| i == t).unwrap_or_else(|| {
+                images.push(t.clone());
+                images.len() - 1
+            });
+            // Faces hold V upwards; an image, like glTF, counts it down from the top.
+            (image, std::array::from_fn(|i| face.uvs[corners[i].1 as usize]).map(|[u, v]: [f32; 2]| [u, 1.0 - v]))
+        }));
+    }
+    out
+}
+
+/// A decoded image: sRGB bytes, row by row from the top, and how it is sampled.
+struct Picture {
+    size: [usize; 2],
+    rgb: Vec<u8>,
+    nearest: bool,
+    wrap: [u16; 2],
+    linear: [f32; 256],
+}
+
+impl Picture {
+    #[cfg(feature = "textures")]
+    fn decode(texture: &Texture) -> Result<Self, String> {
+        let image = image::load_from_memory(&texture.data)
+            .map_err(|e| format!("game-ready: image '{}' cannot be read: {e}", texture.name))?
+            .into_rgb8();
+        Ok(Self {
+            size: [image.width() as usize, image.height() as usize],
+            rgb: image.into_raw(),
+            nearest: texture.sampler[0] == 9728,
+            wrap: [texture.sampler[2], texture.sampler[3]],
+            linear: std::array::from_fn(|v| crate::export::srgb_to_linear(v as f32 / 255.0)),
+        })
+    }
+
+    #[cfg(not(feature = "textures"))]
+    fn decode(texture: &Texture) -> Result<Self, String> {
+        Err(format!("game-ready: this build cannot read the image '{}'", texture.name))
+    }
+
+    /// Linear colour of the pixel at `x`, `y`, which may lie outside the image.
+    fn pixel(&self, at: [i64; 2]) -> [f32; 3] {
+        let [x, y] = std::array::from_fn(|i| {
+            let n = self.size[i] as i64;
+            match self.wrap[i] {
+                33071 => at[i].clamp(0, n - 1),
+                33648 => {
+                    let v = at[i].rem_euclid(2 * n);
+                    v.min(2 * n - 1 - v)
+                }
+                _ => at[i].rem_euclid(n),
+            }
+        });
+        let i = (y as usize * self.size[0] + x as usize) * 3;
+        std::array::from_fn(|c| self.linear[self.rgb[i + c] as usize])
+    }
+
+    /// Linear colour at a place given in pixels.
+    fn sample(&self, at: [f32; 2]) -> [f32; 3] {
+        if self.nearest {
+            return self.pixel(at.map(|v| v.floor() as i64));
+        }
+        let low = at.map(|v| (v - 0.5).floor());
+        let part: [f32; 2] = std::array::from_fn(|i| at[i] - 0.5 - low[i]);
+        let low = low.map(|v| v as i64);
+        let mut out = [0.0; 3];
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let along = |d: i64, f: f32| if d == 1 { f } else { 1.0 - f };
+            let weight = along(dx, part[0]) * along(dy, part[1]);
+            if weight > 0.0 {
+                let pixel = self.pixel([low[0] + dx, low[1] + dy]);
+                out = std::array::from_fn(|c| out[c] + weight * pixel[c]);
+            }
+        }
+        out
+    }
+
+    /// Mean colour over one atlas texel around `at`, whose sides cover `step` in pixels.
+    fn mean(&self, at: [f32; 2], step: [[f32; 2]; 2]) -> [f32; 3] {
+        let side = step.iter().map(|s| s[0].hypot(s[1])).fold(0.0, f32::max);
+        let n = if side.is_finite() { (side - 0.01).ceil().clamp(1.0, 16.0) as usize } else { 1 };
+        let mut sum = [0.0; 3];
+        for i in 0..n * n {
+            let off = [i % n, i / n].map(|v| (v as f32 + 0.5) / n as f32 - 0.5);
+            let color = self.sample(std::array::from_fn(|c| at[c] + off[0] * step[0][c] + off[1] * step[1][c]));
+            sum = std::array::from_fn(|c| sum[c] + color[c]);
+        }
+        sum.map(|v| v / (n * n) as f32)
+    }
+}
+
+/// How a place in an image moves with one texel right and one texel down in the atlas.
+fn steps(atlas: [[f32; 2]; 3], image: [[f32; 2]; 3]) -> [[f32; 2]; 2] {
+    let side = |t: [[f32; 2]; 3], i: usize| [t[i][0] - t[0][0], t[i][1] - t[0][1]];
+    let (a, b, p, q) = (side(atlas, 1), side(atlas, 2), side(image, 1), side(image, 2));
+    let det = a[0] * b[1] - a[1] * b[0];
+    if det == 0.0 {
+        return [[0.0; 2]; 2];
+    }
+    [
+        std::array::from_fn(|c| (p[c] * b[1] - q[c] * a[1]) / det),
+        std::array::from_fn(|c| (q[c] * a[0] - p[c] * b[0]) / det),
+    ]
 }
 
 /// `faces` cut in two across their longest side.
@@ -270,6 +426,10 @@ pub(crate) struct PartOrder {
     first: Vec<Option<u32>>,
     alone: Vec<([f32; 3], [f32; 3])>,
     targets: Vec<Target>,
+    /// Loaded weights: of the separate part, then of the unwrapped one.
+    pub(crate) loaded: Option<[(Vec<u16>, Vec<f32>); 2]>,
+    /// Per written triangle of the unwrapped part, where it reads its image.
+    pub(crate) sources: Vec<Source>,
 }
 
 impl PartOrder {
@@ -295,7 +455,7 @@ impl PartOrder {
             }
         }
         let alone = alone.iter().flat_map(|p| p.positions.iter().copied().zip(p.normals.iter().copied())).collect();
-        Self { first, alone, targets }
+        Self { first, alone, targets, loaded: None, sources: Vec::new() }
     }
 }
 
@@ -309,6 +469,9 @@ struct Joined {
     joints: Vec<u16>,
     weights: Vec<f32>,
     indices: Vec<u32>,
+    /// Per triangle; shorter when the last ones have no image.
+    sources: Vec<Source>,
+    images: Vec<Picture>,
 }
 
 /// Replace the mesh nodes named in `weights` with one node called `name` that holds them all.
@@ -319,6 +482,7 @@ pub(crate) fn join_parts(
     name: &str,
     opts: &GameReady,
     orders: &HashMap<&str, PartOrder>,
+    images: &[Texture],
     weights: &WeightsOf<'_>,
 ) -> Result<(), String> {
     let nodes = json["nodes"].as_array().cloned().unwrap_or_default();
@@ -372,6 +536,7 @@ pub(crate) fn join_parts(
         return Err("game-ready: the bound parts have no triangles".into());
     }
     let targets = reorder(&mut out, &joined_parts, orders, weights)?;
+    out.images = images.iter().map(Picture::decode).collect::<Result<_, _>>()?;
     keep_only(json, bin, kept)?;
     let mesh = write_joined(json, bin, name, opts, &out, double_sided);
     write_targets(json, bin, mesh, &[out.positions.len()], &targets);
@@ -399,7 +564,7 @@ fn reorder(
         surfaces: vec![[0.0; 5]; total],
         joints: vec![0; total * 4],
         weights: vec![0.0; total * 4],
-        indices: Vec::new(),
+        ..Joined::default()
     };
     let mut base = 0;
     for (name, end) in parts {
@@ -407,9 +572,18 @@ fn reorder(
         if place.len() + order.first.len() != *end {
             return Err(format!("game-ready: part '{name}' was written with another vertex count than planned"));
         }
+        if let Some([_, (joints, w)]) = &order.loaded {
+            m.joints[place.len() * 4..end * 4].copy_from_slice(joints);
+            m.weights[place.len() * 4..end * 4].copy_from_slice(w);
+        }
+        out.sources.extend_from_slice(&order.sources);
         // Vertices of the separate part that no triangle uses still hold their number.
         let positions: Vec<[f32; 3]> = order.alone.iter().map(|v| v.0).collect();
-        if let Some((joints, w)) = weights(name, &positions)? {
+        let own = match &order.loaded {
+            Some([alone, _]) => Some(alone.clone()),
+            None => weights(name, &positions)?,
+        };
+        if let Some((joints, w)) = own {
             out.joints[base * 4..][..joints.len()].copy_from_slice(&joints);
             out.weights[base * 4..][..w.len()].copy_from_slice(&w);
         }
@@ -546,16 +720,43 @@ fn keep_only(json: &mut Value, bin: &mut Vec<u8>, mut nodes: Vec<Value>) -> Resu
             node["mesh"] = json!(next);
         }
     }
-    // Joined parts have no images of their own, so every image belongs to a part that stays.
-    let mut images = json["images"].take();
-    for image in images.as_array_mut().into_iter().flatten() {
-        keep_view(json, bin, &mut image["bufferView"])?;
+    // Images of the joined parts are in the atlas now; those of the other parts stay.
+    for key in ["textures", "images", "samplers"] {
+        json.as_object_mut().ok_or("malformed glTF")?.remove(key);
     }
-    if images.is_null() {
-        json.as_object_mut().ok_or("malformed glTF")?.remove("images");
-    } else {
-        json["images"] = images;
+    let mut kept: [BTreeMap<u64, usize>; 3] = Default::default();
+    let mut materials = json["materials"].take();
+    for material in materials.as_array_mut().into_iter().flatten() {
+        for path in ["/pbrMetallicRoughness/baseColorTexture/index", "/emissiveTexture/index"] {
+            let Some(slot) = material.pointer_mut(path) else { continue };
+            let id = slot.as_u64().ok_or("malformed texture")?;
+            if let Some(done) = kept[0].get(&id) {
+                *slot = json!(done);
+                continue;
+            }
+            let mut texture = old["textures"][id as usize].clone();
+            for (i, key, list) in [(1, "source", "images"), (2, "sampler", "samplers")] {
+                let Some(from) = texture[key].as_u64() else { continue };
+                let next = if let Some(done) = kept[i].get(&from) {
+                    *done
+                } else {
+                    let mut item = old[list][from as usize].clone();
+                    if list == "images" {
+                        keep_view(json, bin, &mut item["bufferView"])?;
+                    }
+                    let next = push(json, list, item);
+                    kept[i].insert(from, next);
+                    next
+                };
+                texture[key] = json!(next);
+            }
+            texture.as_object_mut().ok_or("malformed texture")?.retain(|_, v| !v.is_null());
+            let next = push(json, "textures", texture);
+            kept[0].insert(id, next);
+            *slot = json!(next);
+        }
     }
+    json["materials"] = materials;
     json["scenes"][0]["nodes"] = json!((0..nodes.len()).collect::<Vec<_>>());
     json["nodes"] = json!(nodes);
     Ok(())
@@ -652,23 +853,51 @@ fn mean_metal_rough(m: &Joined) -> [f32; 2] {
 /// nearest island, so filtering and mipmaps never pick up a background colour.
 fn bake(m: &Joined, size: usize) -> Vec<Surface> {
     let mut texels: Vec<Option<Surface>> = vec![None; size * size];
-    for t in m.indices.chunks_exact(3) {
+    // The image a triangle reads and its corners in that image's pixels.
+    let source = |t: usize| -> Option<(&Picture, [[f32; 2]; 3])> {
+        let (image, uvs) = (*m.sources.get(t)?)?;
+        let picture = &m.images[image];
+        Some((picture, uvs.map(|uv| std::array::from_fn(|c| uv[c] * picture.size[c] as f32))))
+    };
+    let tint = |mut surface: Surface, color: [f32; 3]| {
+        surface.iter_mut().zip(color).for_each(|(s, c)| *s *= c);
+        surface
+    };
+    for (n, t) in m.indices.chunks_exact(3).enumerate() {
         let corner = [t[0], t[1], t[2]].map(|i| i as usize);
         let surface = corner.map(|i| m.surfaces[i]);
-        for_texels(corner.map(|i| m.uvs[i].map(|c| c * size as f32)), size, 0.0, |at, w| {
-            texels[at] = Some(std::array::from_fn(|i| (0..3).map(|c| w[c] * surface[c][i]).sum()));
+        let atlas = corner.map(|i| m.uvs[i].map(|c| c * size as f32));
+        let source = source(n).map(|(picture, at)| (picture, at, steps(atlas, at)));
+        for_texels(atlas, size, 0.0, |at, w| {
+            let mut value: Surface = std::array::from_fn(|i| (0..3).map(|c| w[c] * surface[c][i]).sum());
+            if let Some((picture, from, step)) = &source {
+                let place = std::array::from_fn(|i| (0..3).map(|c| w[c] * from[c][i]).sum());
+                value = tint(value, picture.mean(place, *step));
+            }
+            texels[at] = Some(value);
         });
     }
     // Then the texels only an edge runs through: a thin triangle may hold no texel centre at all.
-    for t in m.indices.chunks_exact(3) {
-        for (i, j) in [(t[0] as usize, t[1] as usize), (t[1] as usize, t[2] as usize), (t[2] as usize, t[0] as usize)] {
+    for (n, t) in m.indices.chunks_exact(3).enumerate() {
+        let source = source(n);
+        for (from, to) in [(0, 1), (1, 2), (2, 0)] {
+            let (i, j) = (t[from] as usize, t[to] as usize);
             let (a, b) = (m.uvs[i].map(|c| c * size as f32), m.uvs[j].map(|c| c * size as f32));
             let steps = ((b[0] - a[0]).abs().max((b[1] - a[1]).abs()) * 4.0).ceil().clamp(1.0, 4.0 * size as f32);
             for step in 0..=steps as usize {
                 let f = step as f32 / steps;
                 let at = |k: usize| texel(a[k] + (b[k] - a[k]) * f, size);
                 texels[at(1) * size + at(0)]
-                    .get_or_insert_with(|| std::array::from_fn(|k| m.surfaces[i][k] * (1.0 - f) + m.surfaces[j][k] * f));
+                    .get_or_insert_with(|| {
+                        let value = std::array::from_fn(|k| m.surfaces[i][k] * (1.0 - f) + m.surfaces[j][k] * f);
+                        match &source {
+                            Some((picture, at)) => {
+                                let place = std::array::from_fn(|k| at[from][k] + (at[to][k] - at[from][k]) * f);
+                                tint(value, picture.sample(place))
+                            }
+                            None => value,
+                        }
+                    });
             }
         }
     }

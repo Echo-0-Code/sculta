@@ -671,7 +671,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "sweep" => 2,
         "text3d" | "text" => 3,
         "gear" => 5,
-        "load_scene" | "load_solid" => 2,
+        "load_scene" | "load_solid" | "load_rig" | "retarget" => 2,
         "load" | "import" => 2,
         "pivot" | "group" => 2,
         "smooth" => 3,
@@ -789,6 +789,8 @@ const CALL_NAMES: &[&str] = &[
     "import",
     "load_scene",
     "load_solid",
+    "load_rig",
+    "retarget",
     "bezier",
     "nurbs",
     "bspline",
@@ -1035,6 +1037,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
+        "load_rig" => &["path", "parts"],
+        "retarget" => &["clip", "from", "name", "map", "feet", "hands"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
         "pivot" => &["mode", "at"],
         "smooth" => &["angle", "weighted"],
@@ -2662,9 +2666,14 @@ impl<'a> Parser<'a> {
                     parent: text(1, "parent")?,
                     head: point(2, "head")?.to_array(),
                     tail: point(3, "tail")?.to_array(),
+                    rest: None,
                 };
                 if bone.name.is_empty() {
                     return Err(format!("{ctx}: bone name is empty"));
+                }
+                if self.scene.rig.bone(&bone.name).is_some_and(|b| b.rest.is_some()) {
+                    self.scene.rig.move_loaded_bone(&bone).map_err(|e| format!("{ctx}: {e}"))?;
+                    return Ok(Val::Bool(true));
                 }
                 if self.scene.rig.bone(&bone.name).is_some() {
                     return Err(format!("{ctx}: bone '{}' is already defined", bone.name));
@@ -2702,10 +2711,12 @@ impl<'a> Parser<'a> {
                         return Err(format!("{ctx}: bind(part, from=...) takes the bones from that part; give no bones"));
                     }
                     self.scene.rig.bind.insert(part.clone(), bind);
+                    self.scene.rig.loaded_skins.remove(&part);
                     self.scene.rig.transfer.insert(part, from);
                     return Ok(Val::Bool(true));
                 }
                 self.scene.rig.transfer.remove(&part);
+                self.scene.rig.loaded_skins.remove(&part);
                 let bones = pos
                     .get(1)
                     .or_else(|| kw.get("bones"))
@@ -3876,6 +3887,71 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(Val::Bool(true));
                 }
+            }
+            // load_rig("hero.glb") brings in the skeleton, weights and clips of a skinned file with
+            // its parts; parts=false puts the weights on parts that are here already.
+            "load_rig" => {
+                let path = kw
+                    .get("path")
+                    .or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing GLB path or asset"))?
+                    .as_str(&ctx)?;
+                let parts = kw.get("parts").or_else(|| pos.get(1)).map_or(Ok(true), |v| v.as_bool(&ctx))?;
+                let mut warnings = sculta_core::import::GlbImportWarnings::default();
+                let (moved, notes) =
+                    self.scene.import_rig(path, parts, &mut warnings).map_err(|err| self.map_scene_err(&ctx, err))?;
+                for note in warnings.message().into_iter().chain(notes) {
+                    self.scene.push_warning(format!("{ctx}: {note}"));
+                }
+                let rig = &self.scene.rig;
+                let note = format!("{ctx}: {} bones, {} clips, moving {}", rig.bones.len(), rig.anims.len(), if moved.is_empty() { "no parts".to_string() } else { moved.join(", ") });
+                self.scene.push_note(note);
+                if parts {
+                    for part in moved {
+                        self.vars.remove(&part);
+                    }
+                }
+                return Ok(Val::Bool(true));
+            }
+            // retarget("Walk", from="mocap.glb") takes a clip of another skeleton over to this one.
+            "retarget" => {
+                let text = |i: usize, key: &str| {
+                    let v = pos.get(i).or_else(|| kw.get(key));
+                    v.ok_or(format!("{ctx}: retarget(clip, from=\"file.glb\") is missing '{key}'"))?.as_str(&ctx)
+                };
+                let (clip, path) = (text(0, "clip")?, text(1, "from")?);
+                let pairs = |key: &str| -> Result<Vec<(String, String)>, String> {
+                    let wrong = || format!("{ctx}: {key} is a list of pairs of names, such as [(\"Hips\", \"pelvis\")]");
+                    let Some(value) = kw.get(key) else { return Ok(Vec::new()) };
+                    let Val::List(items) = value else { return Err(wrong()) };
+                    let pair = |v: &[Val]| match v {
+                        [Val::Str(a), Val::Str(b)] => Ok((a.clone(), b.clone())),
+                        _ => Err(wrong()),
+                    };
+                    if let [Val::Str(_), Val::Str(_)] = items.as_slice() {
+                        return Ok(vec![pair(items)?]);
+                    }
+                    items.iter().map(|v| if let Val::List(v) = v { pair(v) } else { Err(wrong()) }).collect()
+                };
+                let options = sculta_core::retarget::RetargetOptions {
+                    name: kw.get("name").map(|v| v.as_str(&ctx).map(str::to_string)).transpose()?,
+                    map: pairs("map")?,
+                    free_feet: !kw.get("feet").map_or(Ok(true), |v| v.as_bool(&ctx))?,
+                    hands: pairs("hands")?,
+                };
+                let done = self.scene.retarget(clip, path, &options).map_err(|err| self.map_scene_err(&ctx, err))?;
+                let slide = done.slide_mm.map_or(String::new(), |mm| format!(", feet on the ground slide at most {mm:.1} mm"));
+                self.scene.push_note(format!(
+                    "{ctx}: clip '{}' on {} bones, hip movement x{:.3}{slide}",
+                    done.clip, done.bones, done.scale
+                ));
+                if !done.unused.is_empty() {
+                    self.scene.push_warning(format!("{ctx}: no bone here takes the keys of {}", done.unused.join(", ")));
+                }
+                for (hand, mm) in done.short {
+                    self.scene.push_warning(format!("{ctx}: '{hand}' cannot reach its marker, by up to {mm:.0} mm"));
+                }
+                return Ok(Val::Bool(true));
             }
             "load" | "import" => {
                 let path_or_key = kw
