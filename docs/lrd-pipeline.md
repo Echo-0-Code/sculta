@@ -284,6 +284,18 @@ Pose the bones above the limb first. `chain=5` solves that many bones at once (t
 tentacles, spines), with `bend` setting which way the middle arches. A target out of range is an error. A clip meets the target at its
 keys and interpolates angles between them, so add keys where a foot must stay planted.
 
+`aim=` and `up=` also turn the bone after the solved one (a hand, a foot), so a grip gets a position
+and an orientation. Both are world directions: `aim` is where the bone points head to tail (the
+fingers), `up` where its upper side faces (on a T-posed or forward-held arm, the back of the hand). At rest that side is +Z made square to
+the bone, or -Y (the front) for a bone within 10 degrees of vertical. `up` need not be square to `aim`
+but cannot be parallel to it. `aim` alone turns the hand the shortest way from where the arm carries it;
+`up` alone only rolls it. The solved bone needs exactly one child bone, and a `limit` on that child wins.
+
+```
+bone("HandR", "ElbowR", (-0.26, 0, 0.82), (-0.26, 0, 0.73))   # hangs down: its "up" side is the front
+reach("grab", "ElbowR", (-0.2, -0.45, 1.20), bend=(-1, 0, -1), aim=(0, -1, 0), up=(-1, 0, 0))
+```
+
 A rotation turns the bone about its `head` on the model's own axes (Euler XYZ, the same as `rot()`), and a child follows
 its parent. A six-number tuple `(rx, ry, rz, ox, oy, oz)` also offsets the bone. Clip keys are interpolated linearly and
 held before the first and after the last key. Parts with no `bind` stay where they are.

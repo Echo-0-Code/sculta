@@ -10,6 +10,7 @@
 use crate::pipe_expr;
 use sculta_core::boolean::BoolOp;
 use sculta_core::math::{Aabb, Vec3};
+use sculta_core::rig::EndTurn;
 use sculta_core::selector::{EdgeSelector, FaceSelector};
 use sculta_core::{PolyMesh, Scene};
 use std::collections::HashMap;
@@ -1012,8 +1013,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "weight" => &["part", "bone", "center", "radius", "strength", "hardness"],
         "spring" => &["root", "end", "stiffness", "drag", "gravity", "end_length"],
         "pose" | "key" => &[],
-        "reach" => &["pose", "bone", "target", "bend", "chain", "twist"],
-        "reach_key" => &["clip", "time", "bone", "target", "bend", "chain", "twist"],
+        "reach" => &["pose", "bone", "target", "bend", "chain", "twist", "aim", "up"],
+        "reach_key" => &["clip", "time", "bone", "target", "bend", "chain", "twist", "aim", "up"],
         "spin" => &["clip", "bone", "axis", "rpm", "duration", "turns", "start", "from"],
         "limit" => &["bone", "min", "max"],
         "motion" => &["clip", "source", "from", "at", "speed", "start", "end", "mirror", "in_place", "bones"],
@@ -2930,11 +2931,13 @@ impl<'a> Parser<'a> {
                 };
                 let chain = kw.get("chain").map(|v| whole_count(v.as_num(&ctx)?, &ctx)).transpose()?.unwrap_or(2);
                 let twist = kw.get("twist").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let direction = |key: &str| kw.get(key).map(|v| v.as_vec3(&ctx).map(|d| d.to_array())).transpose();
+                let turn = EndTurn { twist, aim: direction("aim")?, up: direction("up")? };
                 let solved = if is_key {
                     let time = arg(1, "time")?.as_num(&ctx)?;
-                    self.scene.rig.reach_key(&label, time, &bone, target, bend, chain, twist)
+                    self.scene.rig.reach_key(&label, time, &bone, target, bend, chain, turn)
                 } else {
-                    self.scene.rig.reach_pose(&label, &bone, target, bend, chain, twist)
+                    self.scene.rig.reach_pose(&label, &bone, target, bend, chain, turn)
                 };
                 solved.map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
