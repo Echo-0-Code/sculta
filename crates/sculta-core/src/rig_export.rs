@@ -13,6 +13,7 @@ use crate::mesh::PolyMesh;
 use crate::rig::{Clip, Rig};
 use crate::rig_join::{join_parts, unwrap_together, GameReady, PartOrder};
 use crate::rig_morph;
+use crate::bone_names::BoneNames;
 use crate::scene::{Scene, SceneError};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -74,6 +75,49 @@ impl Scene {
         game: Option<&GameReady>,
     ) -> Result<Vec<String>, SceneError> {
         let out = self.export_rigged_glb_with(rig, game)?;
+        self.write_rigged(rig, path, &out, game)
+    }
+
+    /// [`Scene::export_rigged_glb_path_with`] with the bones named as `names` says. A part whose
+    /// name a renamed bone takes gets `_mesh` added, since engines would rename one of the two.
+    pub fn export_rigged_glb_path_named(
+        &self,
+        rig: &Rig,
+        path: &Path,
+        game: Option<&GameReady>,
+        names: &BoneNames,
+    ) -> Result<Vec<String>, SceneError> {
+        rig.validate().map_err(SceneError::OpFailed)?;
+        let plan = names.plan(rig).map_err(SceneError::OpFailed)?;
+        let (scene, rig) = (plan.scene(self), plan.rig(rig));
+        let mut out = scene.export_rigged_glb_with(&rig, game)?;
+        let (mut json, bin) = split_glb(&out.bytes).map_err(SceneError::OpFailed)?;
+        let mut moved = Vec::new();
+        for node in json["nodes"].as_array_mut().into_iter().flatten().filter(|n| !n["mesh"].is_null()) {
+            let name = node["name"].as_str().unwrap_or_default().to_string();
+            if plan.names.values().any(|bone| *bone == name) {
+                node["name"] = json!(format!("{name}_mesh"));
+                moved.push(name);
+            }
+        }
+        if !moved.is_empty() {
+            out.bytes = join_glb(&out.bytes, json, bin).map_err(SceneError::OpFailed)?;
+        }
+        let mut notes = scene.write_rigged(&rig, path, &out, game)?;
+        notes.extend(plan.notes());
+        if !moved.is_empty() {
+            notes.push(format!("parts named like a bone, written with _mesh added: {}", moved.join(", ")));
+        }
+        Ok(notes)
+    }
+
+    fn write_rigged(
+        &self,
+        rig: &Rig,
+        path: &Path,
+        out: &RiggedGlb,
+        game: Option<&GameReady>,
+    ) -> Result<Vec<String>, SceneError> {
         let write = |to: &Path, data: &[u8]| {
             std::fs::write(to, data)
                 .map_err(|e| SceneError::OpFailed(format!("write {}: {e}", to.display())))

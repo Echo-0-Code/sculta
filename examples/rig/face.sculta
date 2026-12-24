@@ -1,6 +1,8 @@
 # A head with shape keys (morph targets): blink, smile and four mouth shapes, and a clip that uses
 # them. Z up, facing -Y. Skinned export with every shape as a glTF morph target:
 #   sculta eval --rigged --game-ready --out face.glb examples/rig/face.sculta
+# With another tool's bone names (Jaw, brow and mouth-corner bones keep theirs):
+#   sculta eval --rigged --bone-names mixamo --out face.glb examples/rig/face.sculta
 units("m")
 
 _skin = (0.86, 0.66, 0.54)

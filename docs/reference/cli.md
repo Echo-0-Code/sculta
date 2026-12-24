@@ -56,6 +56,7 @@ Run `sculta spec` for the language reference.
 | `--game-ready` | Disabled | Yes | No | With `--rigged`: join all bound parts into one skinned mesh with one material and one colour atlas. See [Game-ready characters](#game-ready-characters). |
 | `--atlas-size <PX>` | `2048` | Yes | No | Atlas side for `--game-ready`: a power of two from `64` to `2048`, else exit `2`. |
 | `--roughness-map` | Disabled | Yes | No | With `--game-ready`: write a second texture that keeps each part's roughness and metalness. |
+| `--bone-names <NAME\|FILE>` | `keep` | Yes | No | With `--rigged`: name humanoid bones for `godot`, `unity`, `unreal`, `blender` or `mixamo`, or as a JSON file says. See [Bone names](#bone-names). |
 | `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. Use `--` before a file name that starts with `-`. |
 
 ## `render`, `draw`, and `spec` options
@@ -166,6 +167,28 @@ key("talk", 0.4, "blink", 1, "Head", (6, 0, 0))
 
 Limits: a shape moves vertices in straight lines, so a lid that turns over an eye passes a little closer to it halfway. `--pose` previews and `.springs.json`/`.hitboxes.json` ignore shapes. `examples/rig/face.sculta` has a blink, a smile, four mouth shapes and a clip.
 
+### Bone names
+
+```
+sculta eval --rigged --bone-names mixamo -o face.glb examples/rig/face.sculta
+```
+
+`--bone-names` renames the humanoid bones it recognises, in the skeleton, clips, markers, springs and hitboxes (`crates/sculta-core/src/bone_names.rs`):
+
+| Scheme | Upper left arm | Second index joint |
+|---|---|---|
+| `godot` (`SkeletonProfileHumanoid`) | `LeftUpperArm` | `LeftIndexIntermediate` |
+| `unity` (`HumanBodyBones`) | `LeftUpperArm` | `LeftIndexIntermediate` |
+| `unreal` (Manny, Quinn) | `upperarm_l` | `index_02_l` |
+| `blender` (`.L`/`.R`, for mirroring) | `upper_arm.L` | `f_index.02.L` |
+| `mixamo` | `mixamorig:LeftArm` | `mixamorig:LeftHandIndex2` |
+
+Any of these spellings is understood in the script, and common ones such as `ElbowL`, `LeftForeArm`, `pelvis` and `calf_r`; twist bones too. Bones that are not recognised (`BrowL`), or that the scheme has no name for (`Jaw` and eyes in `mixamo` and `unreal`), keep their name and are listed. Two bones that would get the same name are an error naming both. A part whose name a renamed bone takes (a part `head` with `unreal`) gets `_mesh` added. Only names change: rest pose, axes and bone roll also differ between engines and stay as they are.
+
+A JSON file sets names of your own. Keys are bones of the script or Godot humanoid names, and `base` (default `keep`) names the rest: `{"base": "mixamo", "names": {"LeftHand": "paw_l", "Tail1": "tail_a"}}`.
+
+Checked in the real program: Godot 4.7 finds every bone its `SkeletonProfileHumanoid` requires, under the right parent, in a full humanoid exported with `godot`; Blender 5.0 pastes a flipped pose from left to right exactly with `blender`. Checked by name only: `unity`, `unreal` and `mixamo`. Godot shows `mixamorig:Hips` as `mixamorig_Hips`, because it does not allow a colon in a bone name; the file has the colon.
+
 ## shot
 
 ```
@@ -241,7 +264,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | In-script `units("mm")` declaration | Yes | Yes | Portable across every runtime surface. |
 | CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
 | CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. Native also accepts `uv`. |
-| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged`, `--game-ready` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
+| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged`, `--game-ready`, `--bone-names` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
 | `--profile`, `--no-fs`, `--allow-import-dir` / `--fs-root`, `--max-statements`, `--max-macro-calls`, `--report-disjoint`, `--contact-tolerance` | Yes | No | Native only. The npm CLI rejects these as unknown flags. |
 | `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
 | `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |

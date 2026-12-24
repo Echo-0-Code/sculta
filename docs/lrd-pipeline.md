@@ -206,7 +206,8 @@ It joins the bound parts and bakes their colours into one atlas of up to 2048 px
   torsos). A part with no `bind` is written as a static mesh and listed in a note.
 - Joints sit at each bone's `head` with no rest rotation, on the model's axes, so the engine moves exactly
   like the posed preview. Bone tails only steer weighting.
-- For humanoids use the `SkeletonProfileHumanoid` bone names so Godot can retarget clips onto them.
+- For humanoids use the `SkeletonProfileHumanoid` bone names so Godot can retarget clips onto them, or export with
+  `--bone-names godot`; the same flag names bones for Unity, Unreal, Blender and Mixamo ([details](reference/cli.md#bone-names)).
 - `shape("smile", "head", ...)` adds a morph target and `key("talk", 0.4, "smile", 1)` animates it
   ([details](reference/cli.md#shapes-morph-targets)).
 - Spring bones cannot be stored in glTF. Declare them with

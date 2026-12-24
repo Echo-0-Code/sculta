@@ -43,12 +43,29 @@ fn game_ready_writes_one_mesh_and_rigged_alone_still_writes_every_part() {
 }
 
 #[test]
+fn bone_names_come_from_a_scheme_or_a_file() {
+    let own = std::env::temp_dir().join(format!("sculta-bone-names-{}.json", std::process::id()));
+    std::fs::write(&own, r#"{"names": {"Hand": "Paw"}}"#).unwrap();
+    for (name, value, bone) in [("scheme", "godot", "Hand"), ("file", own.to_str().unwrap(), "Paw")] {
+        let (output, glb) = run(name, &["--rigged", "--bone-names", value]);
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stderr.contains("not recognised): Root, Hand"), name == "scheme", "{stderr}");
+        assert!(json(&glb)["nodes"].as_array().unwrap().iter().any(|n| n["name"] == bone), "{name}");
+        std::fs::remove_dir_all(glb.parent().unwrap()).unwrap();
+    }
+    std::fs::remove_file(own).unwrap();
+}
+
+#[test]
 fn misplaced_game_ready_flags_are_usage_errors() {
     for (name, flags) in [
         ("unrigged", &["--scene", "--game-ready"][..]),
         ("size-alone", &["--rigged", "--atlas-size", "512"][..]),
         ("map-alone", &["--rigged", "--roughness-map"][..]),
         ("odd-size", &["--rigged", "--game-ready", "--atlas-size", "1000"][..]),
+        ("names-unrigged", &["--scene", "--bone-names", "godot"][..]),
+        ("names-unknown", &["--rigged", "--bone-names", "maya"][..]),
         ("too-big", &["--rigged", "--game-ready", "--atlas-size", "4096"][..]),
     ] {
         let (output, glb) = run(name, flags);

@@ -1660,6 +1660,13 @@ impl Scene {
         Ok(())
     }
 
+    /// Give the bone every marker follows the name `new` returns for it.
+    pub(crate) fn rename_marker_bones(&mut self, new: impl Fn(&str) -> String) {
+        for bone in self.markers.values_mut().filter_map(|m| m.bone.as_mut()) {
+            *bone = new(bone);
+        }
+    }
+
     /// Named markers in name order.
     pub fn markers(&self) -> &BTreeMap<String, SceneMarker> {
         &self.markers
