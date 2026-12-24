@@ -2055,7 +2055,12 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(inner) = next_for {
                     // A later clause sees this one's variables; its results join one flat list.
-                    let Val::List(values) = self.parse_comp_clause(body_start, body_end, inner, line)? else {
+                    // Each clause recurses, so it counts against the nesting limit like a bracket.
+                    let clause = self
+                        .enter()
+                        .and_then(|()| self.parse_comp_clause(body_start, body_end, inner, line));
+                    self.leave();
+                    let Val::List(values) = clause? else {
                         unreachable!("a clause returns a list");
                     };
                     out.extend(values);

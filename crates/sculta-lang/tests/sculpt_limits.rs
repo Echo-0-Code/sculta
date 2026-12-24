@@ -25,3 +25,11 @@ fn a_tube_may_pass_through_itself_only_when_asked() {
     assert!(faces(&format!("a = tube({path}, 0.1)")).is_err());
     assert!(faces(&format!("a = tube({path}, 0.1, overlap=true)")).unwrap() > 0);
 }
+
+#[test]
+fn too_many_for_clauses_are_an_error_not_a_stack_overflow() {
+    let script = |clauses: usize| format!("n = len([1 {}])\na = box(n, 1, 1)", "for i in [1] ".repeat(clauses));
+    assert!(faces(&script(8)).is_ok());
+    let err = faces(&script(2000)).unwrap_err();
+    assert!(err.contains("nesting exceeds limit"), "{err}");
+}
