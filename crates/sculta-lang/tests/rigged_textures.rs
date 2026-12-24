@@ -38,7 +38,7 @@ fn scene(both: bool, place: impl Fn(bool, f32, f32) -> [f32; 2]) -> Scene {
         if name == "a" || both {
             for m in &mut mesh.materials {
                 m.base_color_tex =
-                    Some(Texture { name: "skin".into(), mime: "image/png", data: quarters().into(), sampler: [9729, 9987, 10497, 10497] });
+                    Some(Texture { name: "skin".into(), mime: "image/png", data: quarters().into(), sampler: [9729, 9987, 10497, 10497], alpha: Default::default() });
             }
         }
         scene.set_part(name, mesh).unwrap();

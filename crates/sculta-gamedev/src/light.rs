@@ -902,6 +902,7 @@ fn bake_merged(
             mime: "image/png",
             data: png.clone().into(),
             sampler: [0; 4],
+            alpha: Default::default(),
         }),
         ..Material::default()
     }];

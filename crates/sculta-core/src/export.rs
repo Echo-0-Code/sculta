@@ -3,7 +3,7 @@
 
 use crate::analytic::ortho_ref_dir;
 use crate::math::Vec3;
-use crate::mesh::{Material, PolyMesh, TangentMode, Texture};
+use crate::mesh::{Material, PolyMesh, TangentMode, Texture, TextureAlpha};
 use crate::units::Unit;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -136,6 +136,14 @@ impl<'a> GlbTextures<'a> {
         }
         if let Some(t) = &mat.base_color_tex {
             obj["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({ "index": self.index(t) });
+            match t.alpha {
+                TextureAlpha::Opaque => {}
+                TextureAlpha::Blend => obj["alphaMode"] = serde_json::json!("BLEND"),
+                TextureAlpha::Mask(cutoff) => {
+                    obj["alphaMode"] = serde_json::json!("MASK");
+                    obj["alphaCutoff"] = serde_json::json!(f32::from_bits(cutoff));
+                }
+            }
         }
         if let Some(t) = &mat.emissive_tex {
             obj["emissiveTexture"] = serde_json::json!({ "index": self.index(t) });
@@ -1360,10 +1368,12 @@ pub(crate) fn write_grouped_scene_glb(
                 textures.attach(&mut obj, mat, !p.uvs.is_empty());
                 // Same factors but different images (or none) must stay separate materials.
                 let key = format!(
-                    "{}:{}:{}",
+                    "{}:{}:{}:{}:{}",
                     gltf_material_dedup_key(mat),
                     obj["pbrMetallicRoughness"]["baseColorTexture"],
-                    obj["emissiveTexture"]
+                    obj["emissiveTexture"],
+                    obj["alphaMode"],
+                    obj["alphaCutoff"]
                 );
                 let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                     let idx = gltf_materials.len();

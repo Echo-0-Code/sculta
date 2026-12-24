@@ -130,7 +130,7 @@ fn nearest_filter_shows_whole_texels() {
     let mut enc = png::Encoder::new(&mut data, 2, 1);
     enc.set_color(png::ColorType::Rgb);
     enc.write_header().expect("png header").write_image_data(&[0, 0, 0, 255, 255, 255]).expect("png data");
-    let tex = sculta_core::mesh::Texture { name: "t".into(), mime: "image/png", data: data.into(), sampler: [0; 4] };
+    let tex = sculta_core::mesh::Texture { name: "t".into(), mime: "image/png", data: data.into(), sampler: [0; 4], alpha: Default::default() };
     let scene_with = |f: &dyn Fn(&mut sculta_core::mesh::Material)| {
         let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
         mesh.materials = vec![sculta_core::mesh::Material { name: "m".into(), color: [1.0; 4], ..Default::default() }];
@@ -769,7 +769,7 @@ fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
 
 #[test]
 fn embedded_images_colour_and_light_the_surface() {
-    let tex = |rgb: [u8; 3]| sculta_core::mesh::Texture { name: "t".into(), mime: "image/png", data: solid_png(rgb).into(), sampler: [0; 4] };
+    let tex = |rgb: [u8; 3]| sculta_core::mesh::Texture { name: "t".into(), mime: "image/png", data: solid_png(rgb).into(), sampler: [0; 4], alpha: Default::default() };
     let scene_with = |f: &dyn Fn(&mut sculta_core::mesh::Material)| {
         let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
         mesh.materials = vec![sculta_core::mesh::Material { name: "m".into(), color: [1.0, 1.0, 1.0, 1.0], ..Default::default() }];
