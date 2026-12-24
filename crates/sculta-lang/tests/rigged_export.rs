@@ -560,7 +560,6 @@ fn orient_is_refused_where_it_has_no_meaning() {
     }
 }
 
-#[test]
 /// A thin string pulled at its middle: `tube()` gives it an extra ring near each end for Booleans,
 /// which must not reach the skin, or its weights kink the straight runs (issue #130).
 #[test]

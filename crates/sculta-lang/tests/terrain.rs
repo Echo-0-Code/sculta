@@ -129,7 +129,7 @@ fn raise_and_dig_move_the_ground_and_the_base_follows() {
 #[test]
 fn ground_z_matches_the_mesh_surface() {
     let script = format!("{HILLS}\n  | dig(at=(3, 4), radius=6, depth=2)\n  | move(1, 2, 3)");
-    let mut lines = script.clone();
+    let mut lines = script;
     let spots: Vec<(f64, f64)> = (0..60)
         .map(|i| (-18.0 + f64::from(i) * 0.61, -27.0 + f64::from(i * 17 % 60) * 0.93))
         .collect();
