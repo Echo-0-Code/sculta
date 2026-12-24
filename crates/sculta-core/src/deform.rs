@@ -250,6 +250,39 @@ fn curved_top_faces(mesh: &PolyMesh, z_max: f64, z_tol: f64) -> std::collections
     top
 }
 
+/// Offset for a hard corner of two or three planes that moves each of them by exactly
+/// `thickness`, when `current` misses one of them by more than 10%. `None` keeps `current`:
+/// more planes, planes within 25° of each other (facets of a curved surface), or a corner
+/// past the 2.2 miter limit.
+fn plane_miter(face_normals: &[Vec3], current: Vec3, thickness: f64) -> Option<Vec3> {
+    let mut planes: SmallVec<[Vec3; 4]> = SmallVec::new();
+    for &n in face_normals {
+        if planes.iter().all(|p| p.dot(n) < 1.0 - 1e-9) {
+            // cos 25°
+            if planes.len() == 3 || planes.iter().any(|p| p.dot(n) > 0.906) {
+                return None;
+            }
+            planes.push(n);
+        }
+    }
+    let tol = 0.1 * thickness.abs();
+    if planes.iter().all(|p| (p.dot(current) - thickness).abs() <= tol) {
+        return None;
+    }
+    let d = match planes[..] {
+        [a, b] if 1.0 + a.dot(b) > 1e-6 => (a + b) * (thickness / (1.0 + a.dot(b))),
+        [a, b, c] => {
+            let det = a.dot(b.cross(c));
+            if det.abs() < 1e-6 {
+                return None;
+            }
+            (b.cross(c) + c.cross(a) + a.cross(b)) * (thickness / det)
+        }
+        _ => return None,
+    };
+    (d.len() <= 2.2 * thickness.abs()).then_some(d)
+}
+
 /// True normal-offset Solidify modifier (angle-weighted vertex pseudonormals + miter clamping).
 /// Works cleanly on concave L-shapes, curved vaults, and open shells without AABB distortion!
 /// When `open_top == true` on a closed solid, removes top faces (`normal.z > 0.85` at `z_max`) first,
@@ -336,6 +369,11 @@ pub fn solidify_mesh(
         }
         let miter = (1.0 / min_dot.max(0.45)).clamp(1.0, 2.2);
         v_disp[vi] = n * (thickness * miter);
+        // Angle weighting leans towards the plane with the most corner angle (a boss meeting
+        // a flat top: 270 degrees of top, 90 per side), leaving walls far from `thickness`.
+        if let Some(d) = plane_miter(&v_face_normals[vi], v_disp[vi], thickness) {
+            v_disp[vi] = d;
+        }
     }
 
     // offset in [-1.0, +1.0]: -1.0 = inward only, 0.0 = centered, +1.0 = outward only
