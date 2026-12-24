@@ -55,7 +55,7 @@ fn permissive_mode_keeps_the_part_and_warns_with_its_name() {
     let mut s = Scene::new();
     s.strict_manifold = false;
     let obs = eval_script_typed(&mut s, Dialect::Pipe, &format!("stays = union({STAYS})\n")).expect("permissive");
-    assert!(s.part_names().contains(&"stays".to_string()));
+    assert!(s.part_names().iter().any(|p| p == "stays"));
     let text = format!("{obs:?}");
     assert!(text.contains("line 1: stays = [list union]: SCULTA_BOOLEAN_APPROXIMATE"), "{text}");
 }

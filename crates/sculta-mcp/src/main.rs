@@ -773,7 +773,7 @@ fn read_frame<R: io::BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Fr
         if !too_long {
             if raw.len() + take > max_bytes {
                 too_long = true;
-                raw = Vec::new(); // drop the oversized prefix instead of buffering it
+                drop(std::mem::take(&mut raw)); // free the oversized prefix instead of buffering it
             } else {
                 raw.extend_from_slice(&avail[..take]);
             }
