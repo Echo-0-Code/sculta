@@ -267,14 +267,16 @@ fn normalize_f32_unit(n: [f32; 3], fallback: [f32; 3], yup: bool) -> [f32; 3] {
     }
 }
 
-struct PackedGlbPrim {
+pub(crate) struct PackedGlbPrim {
     gid: usize,
-    positions: Vec<[f32; 3]>,
-    normals: Vec<[f32; 3]>,
+    pub(crate) positions: Vec<[f32; 3]>,
+    pub(crate) normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     tangents: Vec<[f32; 4]>,
     colors: Vec<[u16; 4]>,
-    indices: Vec<u32>,
+    pub(crate) indices: Vec<u32>,
+    /// Face and corner each index came from; filled only when weld classes are given.
+    pub(crate) corners: Vec<(u32, u32)>,
     bmin: [f32; 3],
     bmax: [f32; 3],
 }
@@ -486,7 +488,14 @@ fn compute_group_tangents(
 /// Build per-material-group compacted, unconditionally welded triangle primitives with
 /// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
-fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
+///
+/// `classes` gives each mesh vertex a number; vertices with different numbers are never welded.
+pub(crate) fn pack_glb_primitives(
+    mesh: &PolyMesh,
+    yup: bool,
+    scale: f64,
+    classes: Option<&[u32]>,
+) -> Vec<PackedGlbPrim> {
     let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
         if yup {
@@ -532,7 +541,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     }
     let (corner_normals_flat, corner_offsets) = mesh.compute_corner_normals_flat();
 
-    type WeldKey = ([i64; 3], [i64; 3], [u32; 2], [u16; 4]);
+    type WeldKey = ([i64; 3], [i64; 3], [u32; 2], [u16; 4], u32);
 
     #[inline]
     fn hash_weld_key(k: &WeldKey) -> u64 {
@@ -556,6 +565,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             | ((k.3[2] as u64) << 32)
             | ((k.3[3] as u64) << 48);
         h ^= col64.wrapping_mul(0x5899_65CC_7537_4CC3);
+        h ^= u64::from(k.4).wrapping_mul(0x2545_F491_4F6C_DD1D);
         h ^ (h >> 32)
     }
 
@@ -565,6 +575,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
         uvs: Vec<[f32; 2]>,
         colors: Vec<[u16; 4]>,
         indices: Vec<u32>,
+        corners: Vec<(u32, u32)>,
         bmin: [f32; 3],
         bmax: [f32; 3],
         keys: Vec<WeldKey>,
@@ -590,6 +601,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                     Vec::new()
                 },
                 indices: Vec::with_capacity(nf * 6),
+                corners: Vec::new(),
                 bmin: [f32::INFINITY; 3],
                 bmax: [f32::NEG_INFINITY; 3],
                 keys: Vec::with_capacity(v_est),
@@ -732,6 +744,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                     ],
                     uv_key,
                     col_key,
+                    classes.map_or(0, |c| c[vi]),
                 );
                 if (grp.keys.len() + 1) * 2 > grp.slots.len() {
                     grp.grow_table();
@@ -766,6 +779,9 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             }
             if tri_idx[0] != tri_idx[1] && tri_idx[1] != tri_idx[2] && tri_idx[2] != tri_idx[0] {
                 grp.indices.extend_from_slice(&tri_idx);
+                if classes.is_some() {
+                    grp.corners.extend([ca, cb, cc].map(|c| (fi as u32, c as u32)));
+                }
             }
         }
     }
@@ -788,6 +804,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                 tangents,
                 colors: g.colors,
                 indices: g.indices,
+                corners: g.corners,
                 bmin: g.bmin,
                 bmax: g.bmax,
             }
@@ -818,7 +835,7 @@ pub(crate) fn write_named_glb_bytes(
     name: &str,
 ) -> Result<Vec<u8>, String> {
     let has_mats = !mesh.materials.is_empty();
-    let prims = pack_glb_primitives(mesh, yup, unit.meters_per_unit());
+    let prims = pack_glb_primitives(mesh, yup, unit.meters_per_unit(), None);
     if prims.is_empty() {
         return Err("cannot export empty mesh to GLB".into());
     }
@@ -1161,7 +1178,7 @@ pub fn write_scene_glb_bytes_with_options(
     unit: Unit,
     opts: crate::instancing::GlbSceneOptions,
 ) -> Result<Vec<u8>, String> {
-    write_grouped_scene_glb(nodes, unit, opts, &Default::default())
+    write_grouped_scene_glb(nodes, unit, opts, &Default::default(), &Default::default())
 }
 
 pub(crate) fn write_grouped_scene_glb(
@@ -1169,6 +1186,8 @@ pub(crate) fn write_grouped_scene_glb(
     unit: Unit,
     opts: crate::instancing::GlbSceneOptions,
     frames: &std::collections::BTreeMap<&str, crate::instancing::Trs>,
+    // Weld classes of `pack_glb_primitives` per node name.
+    classes: &std::collections::HashMap<&str, Vec<u32>>,
 ) -> Result<Vec<u8>, String> {
     use crate::instancing::{
         choose_scene_pack_strategy, deduplicate_scene_nodes, partition_spatial_cells,
@@ -1231,7 +1250,10 @@ pub(crate) fn write_grouped_scene_glb(
     for (pi, arc_mesh) in prototypes.iter().enumerate() {
         let mesh = arc_mesh.as_ref();
         let has_mats = !mesh.materials.is_empty();
-        let packed = pack_glb_primitives(mesh, opts.yup, k);
+        let packed = {
+            let name = proto_clusters[pi].first().map(|&ii| instances[ii].name);
+            pack_glb_primitives(mesh, opts.yup, k, name.and_then(|n| classes.get(n)).map(Vec::as_slice))
+        };
         if packed.is_empty() {
             continue;
         }

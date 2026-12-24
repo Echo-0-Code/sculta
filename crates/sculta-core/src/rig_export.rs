@@ -11,7 +11,9 @@ use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::rig::{Clip, Rig};
-use crate::rig_join::{join_parts, unwrap_together, GameReady};
+use crate::rig_join::{join_parts, unwrap_together, GameReady, PartOrder};
+use crate::rig_morph;
+use crate::bone_names::BoneNames;
 use crate::scene::{Scene, SceneError};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -73,6 +75,49 @@ impl Scene {
         game: Option<&GameReady>,
     ) -> Result<Vec<String>, SceneError> {
         let out = self.export_rigged_glb_with(rig, game)?;
+        self.write_rigged(rig, path, &out, game)
+    }
+
+    /// [`Scene::export_rigged_glb_path_with`] with the bones named as `names` says. A part whose
+    /// name a renamed bone takes gets `_mesh` added, since engines would rename one of the two.
+    pub fn export_rigged_glb_path_named(
+        &self,
+        rig: &Rig,
+        path: &Path,
+        game: Option<&GameReady>,
+        names: &BoneNames,
+    ) -> Result<Vec<String>, SceneError> {
+        rig.validate().map_err(SceneError::OpFailed)?;
+        let plan = names.plan(rig).map_err(SceneError::OpFailed)?;
+        let (scene, rig) = (plan.scene(self), plan.rig(rig));
+        let mut out = scene.export_rigged_glb_with(&rig, game)?;
+        let (mut json, bin) = split_glb(&out.bytes).map_err(SceneError::OpFailed)?;
+        let mut moved = Vec::new();
+        for node in json["nodes"].as_array_mut().into_iter().flatten().filter(|n| !n["mesh"].is_null()) {
+            let name = node["name"].as_str().unwrap_or_default().to_string();
+            if plan.names.values().any(|bone| *bone == name) {
+                node["name"] = json!(format!("{name}_mesh"));
+                moved.push(name);
+            }
+        }
+        if !moved.is_empty() {
+            out.bytes = join_glb(&out.bytes, json, bin).map_err(SceneError::OpFailed)?;
+        }
+        let mut notes = scene.write_rigged(&rig, path, &out, game)?;
+        notes.extend(plan.notes());
+        if !moved.is_empty() {
+            notes.push(format!("parts named like a bone, written with _mesh added: {}", moved.join(", ")));
+        }
+        Ok(notes)
+    }
+
+    fn write_rigged(
+        &self,
+        rig: &Rig,
+        path: &Path,
+        out: &RiggedGlb,
+        game: Option<&GameReady>,
+    ) -> Result<Vec<String>, SceneError> {
         let write = |to: &Path, data: &[u8]| {
             std::fs::write(to, data)
                 .map_err(|e| SceneError::OpFailed(format!("write {}: {e}", to.display())))
@@ -164,6 +209,15 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
     if let Some(missing) = rig.bind.keys().find(|p| !names.contains(*p)) {
         return Err(format!("rig binds part '{missing}', which is not in the scene"));
     }
+    if let Some(missing) = rig.shapes.iter().find(|s| !names.contains(&s.part)) {
+        return Err(format!("shape '{}' is for part '{}', which is not in the scene", missing.name, missing.part));
+    }
+    for (name, mesh) in names.iter().zip(&meshes) {
+        rig_morph::check(rig, name, mesh)?;
+    }
+    let classes: std::collections::HashMap<&str, Vec<u32>> =
+        names.iter().filter_map(|n| Some((n.as_str(), rig_morph::weld_classes(rig, n)?))).collect();
+    let separate = meshes.clone();
     if let Some(game) = game {
         let mut bound: Vec<(&str, &mut Arc<PolyMesh>)> = names
             .iter()
@@ -185,7 +239,7 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
         preserve_node_names: true,
     };
     let unit = scene.unit;
-    let glb = crate::export::write_scene_glb_bytes_with_options(&nodes, unit, options)?;
+    let glb = crate::export::write_grouped_scene_glb(&nodes, unit, options, &Default::default(), &classes)?;
     let k = unit.meters_per_unit();
     let (glb, joined) = match game {
         Some(game) => {
@@ -202,7 +256,19 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
                 .filter(|(name, _)| rig.bind.contains_key(*name))
                 .map(|(name, mesh)| Ok((name.as_str(), part_weights(rig, name, mesh, &names, &meshes)?)))
                 .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
-            join_parts(&mut json, &mut bin, &joined, game, &|part, verts| {
+            // Vertices keep the order they have as separate parts; the copies that UV seams add
+            // come after all of them.
+            let orders: std::collections::HashMap<&str, PartOrder> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| rig.bind.contains_key(*name))
+                .map(|(i, name)| {
+                    let packed = rig_morph::pack(rig, name, &meshes[i], k);
+                    let targets = rig_morph::targets(rig, name, &meshes[i], &packed, k);
+                    (name.as_str(), PartOrder::new(&rig_morph::pack(rig, name, &separate[i], k), &packed, targets))
+                })
+                .collect();
+            join_parts(&mut json, &mut bin, &joined, game, &orders, &|part, verts| {
                 Ok(lookups.get(part).map(|lookup| vertex_weights(rig, part, lookup, verts, k)))
             })?;
             (join_glb(&glb, json, bin)?, Some(joined))
@@ -216,13 +282,28 @@ fn rigged(scene: &Scene, rig: &Rig, game: Option<&GameReady>) -> Result<RiggedGl
     let (mut json, mut bin) = split_glb(&glb)?;
     let mut unbound = Vec::new();
     add_skin(rig, &names, &meshes, k, &mut json, &mut bin, &mut unbound)?;
-    if let Some(name) = joined {
+    if let Some(name) = &joined {
         // The joined mesh already carries the weights of its parts.
         let node = json["nodes"]
             .as_array_mut()
             .and_then(|all| all.iter_mut().find(|n| n["name"] == name.as_str() && !n["mesh"].is_null()))
             .ok_or("joined mesh is missing")?;
         node["skin"] = json!(0);
+    }
+    for (name, mesh) in names.iter().zip(&meshes) {
+        let taken = joined.is_some() && rig.bind.contains_key(name);
+        if taken || !classes.contains_key(name.as_str()) {
+            continue;
+        }
+        let packed = rig_morph::pack(rig, name, mesh, k);
+        let targets = rig_morph::targets(rig, name, mesh, &packed, k);
+        let counts: Vec<usize> = packed.iter().map(|p| p.positions.len()).collect();
+        let slot = json["nodes"].as_array().and_then(|all| {
+            all.iter().find(|n| n["name"] == name.as_str() && !n["mesh"].is_null())?["mesh"].as_u64()
+        });
+        if let Some(slot) = slot {
+            rig_morph::write_targets(&mut json, &mut bin, slot as usize, &counts, &targets);
+        }
     }
     let attachments = attach_markers(scene, rig, k, &mut json)?;
     let clips = add_clips(rig, k, &mut json, &mut bin)?;
@@ -284,7 +365,7 @@ pub fn hitboxes_json(scene: &Scene, rig: &Rig, k: f64) -> Result<Value, String> 
 }
 
 /// Model (Z-up) to glTF (Y-up) axes.
-fn yup(v: [f64; 3]) -> [f64; 3] {
+pub(crate) fn yup(v: [f64; 3]) -> [f64; 3] {
     [v[0], v[2], -v[1]]
 }
 
@@ -602,7 +683,7 @@ fn add_clips(rig: &Rig, k: f64, json: &mut Value, bin: &mut Vec<u8>) -> Result<u
     let skeleton_start = json["skins"][0]["joints"][0].as_u64().ok_or("no skin")? as usize;
     let mut written = 0;
     for (name, clip) in &rig.anims {
-        if clip.tracks.values().all(Vec::is_empty) {
+        if clip.is_empty() {
             continue;
         }
         let times = sample_times(clip)?;
@@ -647,6 +728,7 @@ fn add_clips(rig: &Rig, k: f64, json: &mut Value, bin: &mut Vec<u8>) -> Result<u
                 channel(json, bin, "translation", "VEC3", floats(moved));
             }
         }
+        rig_morph::weight_channels(clip, json, bin, &mut samplers, &mut channels);
         push(json, "animations", json!({"name": name, "samplers": samplers, "channels": channels}));
         written += 1;
     }

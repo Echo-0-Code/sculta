@@ -650,6 +650,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "reach_key" => 5,
         "spin" => 5,
         "limit" => 3,
+        "shape" => 3,
         "undo" => 0,
         "box" => 3,
         "cyl" | "cylinder" | "prism" => 4,
@@ -811,6 +812,7 @@ const CALL_NAMES: &[&str] = &[
     "reach_key",
     "spin",
     "limit",
+    "shape",
     "inst",
     "instance",
     "between",
@@ -1006,6 +1008,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "reach_key" => &["clip", "time", "bone", "target", "bend", "chain", "twist"],
         "spin" => &["clip", "bone", "axis", "rpm", "duration", "turns", "start", "from"],
         "limit" => &["bone", "min", "max"],
+        "shape" => &["name", "part", "mesh", "at", "radius", "move", "hardness"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
@@ -2813,6 +2816,73 @@ impl<'a> Parser<'a> {
                 self.scene.rig.set_limit(&bone, min, max).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
+            // shape("smile", "head", variant) or shape("smile", "head", at=, radius=, move=) names a
+            // variant of a part: a morph target in rigged exports.
+            "shape" => {
+                let usage = "shape(name, part, mesh) or shape(name, part, at=(x,y,z), radius=, move=(dx,dy,dz))";
+                let arg = |i: usize, key: &str| {
+                    pos.get(i).or_else(|| kw.get(key)).ok_or(format!("{ctx}: {usage} is missing '{key}'"))
+                };
+                let label = arg(0, "name")?.as_str(&ctx)?.to_string();
+                let part = arg(1, "part")?.as_str(&ctx)?.to_string();
+                if label.trim().is_empty() {
+                    return Err(format!("{ctx}: shape name is empty"));
+                }
+                let base = Arc::clone(self.scene.get_part(&part).map_err(|e| format!("{ctx}: {e}"))?);
+                let brush = ["at", "radius", "move", "hardness"].iter().any(|k| kw.contains_key(*k));
+                let same = |s: &sculta_core::rig_morph::Shape| s.name == label && s.part == part;
+                let old = self.scene.rig.shapes.iter().position(same);
+                let shape = if let Some(v) = pos.get(2).or_else(|| kw.get("mesh")) {
+                    if brush {
+                        return Err(format!("{ctx}: give shape either a mesh or at=, radius= and move=, not both"));
+                    }
+                    let Val::Mesh(variant) = v else { return Err(format!("{ctx}: {usage}")) };
+                    sculta_core::rig_morph::Shape::between(&label, &part, &base, variant).map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    let at = arg(usize::MAX, "at")?;
+                    let centres = match (at.as_vec3(&ctx), at) {
+                        (Ok(one), _) => vec![one],
+                        (Err(_), Val::List(items)) => items.iter().map(|v| v.as_vec3(&ctx)).collect::<Result<_, _>>()?,
+                        (Err(e), _) => return Err(e),
+                    };
+                    let radius = arg(usize::MAX, "radius")?.as_num(&ctx)?;
+                    let by = arg(usize::MAX, "move")?.as_vec3(&ctx)?;
+                    let hardness = kw.get("hardness").map_or(Ok(0.0), |v| v.as_num(&ctx))?.clamp(0.0, 0.999);
+                    if !(radius.is_finite() && radius > 0.0) {
+                        return Err(format!("{ctx}: radius must be above 0"));
+                    }
+                    // A second brush with the same name and part adds to the first.
+                    let mut shape = match old {
+                        Some(i) if self.scene.rig.shapes[i].offsets.len() == base.verts.len() => self.scene.rig.shapes[i].clone(),
+                        _ => sculta_core::rig_morph::Shape {
+                            name: label.clone(),
+                            part: part.clone(),
+                            offsets: vec![[0.0; 3]; base.verts.len()],
+                        },
+                    };
+                    let mut touched = false;
+                    for (v, offset) in base.verts.iter().zip(&mut shape.offsets) {
+                        for c in &centres {
+                            let reach = (*v - *c).len() / radius;
+                            if reach < 1.0 {
+                                let fade = ((1.0 - reach) / (1.0 - hardness)).min(1.0);
+                                let amount = fade * fade * (3.0 - 2.0 * fade);
+                                *offset = (Vec3::from_array(*offset) + by * amount).to_array();
+                                touched = true;
+                            }
+                        }
+                    }
+                    if !touched {
+                        return Err(format!("{ctx}: shape '{label}' reaches no vertex of part '{part}'; check at= and radius="));
+                    }
+                    shape
+                };
+                match old {
+                    Some(i) => self.scene.rig.shapes[i] = shape,
+                    None => self.scene.rig.shapes.push(shape),
+                }
+                return Ok(Val::Bool(true));
+            }
             // reach("pose", "ElbowR", (x,y,z), bend=(..)) and reach_key("clip", t, ...) solve a limb.
             "reach" | "reach_key" => {
                 let is_key = name == "reach_key";
@@ -2912,6 +2982,18 @@ impl<'a> Parser<'a> {
                 }
                 for pair in rest.chunks(2) {
                     let bone = pair[0].as_str(&ctx)?.to_string();
+                    // A number instead of angles is the weight of a shape.
+                    if let (true, Val::Num(weight)) = (is_key, &pair[1]) {
+                        if !self.scene.rig.shapes.iter().any(|s| s.name == bone) {
+                            return Err(format!("{ctx}: unknown shape '{bone}' (define it with shape(...) first)"));
+                        }
+                        if !(weight.is_finite() && time.is_finite() && time >= 0.0) {
+                            return Err(format!("{ctx}: a shape key needs a finite weight and time >= 0"));
+                        }
+                        let clip = self.scene.rig.anims.entry(label.clone()).or_default();
+                        clip.shapes.entry(bone).or_default().push([time, *weight]);
+                        continue;
+                    }
                     if self.scene.rig.bone(&bone).is_none() {
                         return Err(format!("{ctx}: unknown bone '{bone}' (define it with bone(...) first)"));
                     }
