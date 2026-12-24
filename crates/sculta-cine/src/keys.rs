@@ -186,6 +186,9 @@ pub(crate) fn mat_hash(m: &crate::Mat) -> u64 {
     if let Some(w) = &m.wear {
         h.text(&format!("{w:?}"));
     }
+    if m.alpha_mode != crate::AlphaMode::Opaque {
+        h.text(&format!("{:?}", m.alpha_mode));
+    }
     h.u64(m.maps.as_ref().map_or(0, |t| t.hash)).u64(m.emissive_map.as_ref().map_or(0, |e| e.1));
     h.finish()
 }

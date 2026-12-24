@@ -445,6 +445,13 @@ pub struct MatOverride {
     pub metallic: Option<f32>,
     #[serde(default)]
     pub alpha: Option<f32>,
+    /// `"opaque"`, `"mask"` or `"blend"`: how the base colour image's alpha is
+    /// used, in place of the model's `alphaMode`.
+    #[serde(default)]
+    pub alpha_mode: Option<String>,
+    /// In `mask` mode, the image alpha below which there is a hole.
+    #[serde(default)]
+    pub alpha_cutoff: Option<f32>,
     /// Linear emissive colour.
     #[serde(default)]
     pub emissive: Option<V3>,
@@ -1078,6 +1085,12 @@ impl Shot {
             }
         }
         for (name, m) in &self.materials {
+            if m.alpha_mode.as_deref().is_some_and(|v| !matches!(v, "opaque" | "mask" | "blend")) {
+                return Err(format!("material {name}: alpha_mode must be opaque|mask|blend"));
+            }
+            if m.alpha_cutoff.is_some_and(|c| !(0.0..=1.0).contains(&c)) {
+                return Err(format!("material {name}: alpha_cutoff must be in 0..=1"));
+            }
             if let Some(pr) = &m.procedural {
                 if !matches!(pr.pattern.as_str(), "noise" | "bands" | "cells") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
                     return Err(format!("material {name}: procedural pattern must be noise|bands|cells and axis x|y|z"));

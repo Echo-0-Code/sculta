@@ -120,10 +120,29 @@ pub struct ShadowMap {
     /// Caster corners in texels (x, y) and depth along the light, and their triangles.
     verts: Vec<V3>,
     tris: Vec<[u32; 3]>,
+    /// The triangles with holes, by index into `tris`, in order.
+    holes: Vec<(u32, Hole)>,
     /// Per tile, the triangles that touch it: `list[start[t]..start[t + 1]]`.
     start: Vec<u32>,
     list: Vec<u32>,
     tiles: Vec<std::sync::OnceLock<Box<[f32]>>>,
+}
+
+/// Where a caster lets light through: its image's alpha below `cutoff`.
+struct Hole {
+    uv: [[f32; 2]; 3],
+    maps: std::sync::Arc<crate::tex::PbrMaps>,
+    cutoff: f32,
+    nearest: bool,
+}
+
+impl Hole {
+    fn solid(&self, w: V3) -> bool {
+        let Some(map) = &self.maps.alpha else { return true };
+        let uv = crate::mix_uv(self.uv, w);
+        let a = if self.nearest { map.nearest(uv) } else { map.sample(uv, 0.0) };
+        a[0] >= self.cutoff
+    }
 }
 
 /// Texels along a tile's side.
@@ -138,6 +157,8 @@ pub(crate) struct Casters<'a> {
     pub tan: [f32; 2],
     pub xf: &'a [Xform],
     pub alpha: &'a [f32],
+    /// Whether textures show hard-edged texels.
+    pub nearest: bool,
     /// Per sub-frame: where each part is, and whether the camera sees it.
     pub receivers: &'a [(&'a [Xform], &'a [bool])],
 }
@@ -327,8 +348,19 @@ fn cast(c: &Casters, mut map: ShadowMap) -> Result<ShadowMap, String> {
         let at: Vec<V3> = world.iter().map(|&p| map.project(p)).collect();
         map.verts.extend(at);
         let keep = |t: &[u32; 3]| behind.is_empty() || !t.iter().any(|&v| behind[v as usize]);
-        let tris = geo.tris.iter().enumerate().filter(|(ti, t)| opaque(part.tri_mat[*ti]) && keep(t)).map(|(_, t)| t.map(|v| v + first));
-        map.tris.extend(tris);
+        for (ti, t) in geo.tris.iter().enumerate().filter(|(ti, t)| opaque(part.tri_mat[*ti]) && keep(t)) {
+            let m = &c.scene.mats[part.tri_mat[ti] as usize];
+            if let (Some(_), Some(maps)) = (m.alpha_map(), &m.maps) {
+                // A blended texel casts where it is at least half opaque, as whole materials do.
+                let cutoff = match m.alpha_mode {
+                    crate::AlphaMode::Mask(cutoff) => cutoff,
+                    _ => 0.5 / m.alpha,
+                };
+                let uv = [part.uv[3 * ti], part.uv[3 * ti + 1], part.uv[3 * ti + 2]];
+                map.holes.push((map.tris.len() as u32, Hole { uv, maps: std::sync::Arc::clone(maps), cutoff, nearest: c.nearest }));
+            }
+            map.tris.push(t.map(|v| v + first));
+        }
     }
     // Bin the triangles by tile: count, then fill.
     let tiles_of = |t: &[u32; 3]| -> Option<[usize; 4]> {
@@ -384,6 +416,7 @@ impl ShadowMap {
             texel,
             verts: Vec::new(),
             tris: Vec::new(),
+            holes: Vec::new(),
             start: vec![0; n * n + 1],
             list: Vec::new(),
             tiles: (0..n * n).map(|_| std::sync::OnceLock::new()).collect(),
@@ -413,7 +446,13 @@ impl ShadowMap {
                     let q = self.verts[v as usize];
                     [q[0] - at[0] as f32, q[1] - at[1] as f32, q[2]]
                 });
-                raster_depth(&mut depth, dims, p);
+                match self.holes.binary_search_by_key(&ti, |h| h.0).ok().map(|i| &self.holes[i].1) {
+                    None => raster_depth(&mut depth, dims, p, |_, _| true),
+                    Some(hole) => raster_depth(&mut depth, dims, p, |w, d| {
+                        // A perspective map's weights want the same correction as the camera's.
+                        hole.solid(if self.eye.is_some() { [0, 1, 2].map(|k| w[k] * p[k][2] / d) } else { w })
+                    }),
+                }
             }
             depth
         }))
@@ -514,7 +553,7 @@ impl ShadowMap {
 }
 
 /// Draw a triangle (texel x, y and depth) into a tile of `dims` texels, keeping the nearest depth.
-fn raster_depth(depth: &mut [f32], dims: [usize; 2], p: [V3; 3]) {
+fn raster_depth(depth: &mut [f32], dims: [usize; 2], p: [V3; 3], keep: impl Fn(V3, f32) -> bool) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     if area.abs() < 1e-12 {
         return;
@@ -535,7 +574,7 @@ fn raster_depth(depth: &mut [f32], dims: [usize; 2], p: [V3; 3]) {
             }
             let d = w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2];
             let i = y * TILE + x;
-            if d < depth[i] {
+            if d < depth[i] && keep([w0, w1, w2], d) {
                 depth[i] = d;
             }
         }

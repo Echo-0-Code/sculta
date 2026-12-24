@@ -305,6 +305,11 @@ pub(crate) fn has_node(bytes: &[u8], prefixes: &[&str]) -> Result<bool, String> 
     Ok(names.into_iter().any(|n| prefixes.iter().any(|p| n.starts_with(p))))
 }
 
+/// The glTF materials of `bytes`.
+pub(crate) fn materials(bytes: &[u8]) -> Result<Vec<Value>, String> {
+    Ok(Glb::parse(bytes)?.json["materials"].as_array().cloned().unwrap_or_default())
+}
+
 /// Read `bytes` as an animated model: one part per mesh node, posed at
 /// `frame`, and the record to pose them again later. Without a `clip` it stays at rest.
 pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32, group: Option<String>, fps: f32, frame: f32) -> Result<(), String> {
@@ -448,6 +453,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             fade: None,
             emissive_map,
             wear: None,
+            alpha_mode: crate::AlphaMode::Opaque,
         });
     }
     // Primitives without a material, or a model without any, get the default.
@@ -466,6 +472,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             fade: None,
             emissive_map: None,
             wear: None,
+            alpha_mode: crate::AlphaMode::Opaque,
         });
     }
     let first = scene.posed.len();
