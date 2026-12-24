@@ -100,6 +100,8 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             continue;
         }
         if c == '\n' {
+            // The Newline token belongs to the line it ends, not to the next statement.
+            let ended = line;
             line += 1;
             i += 1;
             if depth == 0 {
@@ -122,7 +124,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 if i < chars.len() && chars[i] == '|' {
                     continue;
                 }
-                out.push((Tok::Newline, line));
+                out.push((Tok::Newline, ended));
             }
             continue;
         }

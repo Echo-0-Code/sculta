@@ -59,3 +59,16 @@ fn permissive_mode_keeps_the_part_and_warns_with_its_name() {
     let text = format!("{obs:?}");
     assert!(text.contains("line 1: stays = [list union]: SCULTA_BOOLEAN_APPROXIMATE"), "{text}");
 }
+
+#[test]
+fn an_error_at_the_end_of_a_line_names_that_line() {
+    for (src, line) in [
+        ("x = 1 +\ny = 2\n", 1),
+        ("x = 1 +  # why\n\n# note\n\ny = 2\n", 1),
+        ("a = box(1, 1, 1)\n\nb = a |\n  move(1, 0, 0)\n", 3),
+    ] {
+        let mut s = Scene::new();
+        let err = eval_script_typed(&mut s, Dialect::Pipe, src).expect_err("must fail").to_string();
+        assert!(err.starts_with(&format!("line {line}: ")), "{src:?}: {err}");
+    }
+}
