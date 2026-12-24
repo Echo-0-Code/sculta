@@ -1,5 +1,5 @@
 //! Characters that talk: a mouth track (`NAME.mouth.json`, as `lrd-voice` writes beside each
-//! line) moves a model's mouth and jaw parts, and the lines are mixed to one sound file.
+//! line) drives a model's face shapes, or else moves its mouth and jaw parts, and the lines are mixed to one sound file.
 
 use crate::math::{self, V3};
 use crate::shot::{Shot, Speech};
@@ -47,6 +47,27 @@ impl Talk {
         let i = (t as usize).min(last);
         let (a, b, k) = (self.frames[i], self.frames[(i + 1).min(last)], t.fract());
         [0, 1, 2, 3].map(|c| (a[c] + (b[c] - a[c]) * k).clamp(0.0, 1.0))
+    }
+}
+
+/// A line that drives a part's morph targets.
+#[derive(Clone)]
+pub(crate) struct Voice {
+    pub(crate) talk: Arc<Talk>,
+    /// A morph target, and the column of the track that is its weight.
+    drives: Vec<(usize, usize)>,
+}
+
+impl Voice {
+    /// Raise the targets' weights to what is being said at frame time `f`. A shape the clip
+    /// already holds further stays there, so an acted face is not flattened by speech.
+    pub(crate) fn speak(&self, weights: &mut [f32], f: f32, fps: f32) {
+        let m = self.talk.at(f, fps);
+        for &(target, sound) in &self.drives {
+            if let Some(w) = weights.get_mut(target).filter(|_| m[sound] > 0.0) {
+                *w = w.max(m[sound]);
+            }
+        }
     }
 }
 
@@ -118,16 +139,46 @@ pub(crate) fn prefixes<'a>(shot: &'a Shot, group: Option<&str>) -> Vec<&'a str> 
     shot.speech.iter().filter(|s| speaks_for(s, group)).flat_map(|s| std::iter::once(s.mouth.as_str()).chain(s.jaw.as_ref().map(|j| j.part.as_str()))).collect()
 }
 
+/// The names of the face shapes that speech drives in models of `group`.
+pub(crate) fn shapes<'a>(shot: &'a Shot, group: Option<&str>) -> Vec<&'a str> {
+    shot.speech.iter().filter(|s| speaks_for(s, group)).flat_map(|s| s.shapes.names()).flatten().collect()
+}
+
+/// Tie a line to the morph targets it drives. Returns the models that have some.
+fn drive(scene: &mut Scene, s: &Speech, talk: &Arc<Talk>) -> Result<Vec<*const crate::skin::Rig>, String> {
+    let (names, mut models) = (s.shapes.names(), Vec::new());
+    let mut known: Vec<String> = Vec::new();
+    for p in &mut scene.posed {
+        if !speaks_for(s, scene.parts[p.part].group.as_deref()) {
+            continue;
+        }
+        let find = |(target, own): (usize, &String)| (0..4).filter(|&k| names[k].contains(&own.as_str())).map(|k| (target, k)).collect::<Vec<_>>();
+        let drives: Vec<(usize, usize)> = p.shapes().iter().enumerate().flat_map(find).collect();
+        known.extend(p.shapes().iter().filter(|n| !known.contains(n)).cloned().collect::<Vec<_>>());
+        if !drives.is_empty() {
+            models.push(Arc::as_ptr(&p.rig));
+            p.voices.push(Voice { talk: Arc::clone(talk), drives });
+        }
+    }
+    if let Some(lost) = s.shapes.given().find(|n| !known.iter().any(|k| k == n)) {
+        let near = s.group.as_ref().map_or(String::new(), |g| format!(" in group `{g}`"));
+        return Err(format!("speech {}: no model{near} has a face shape `{lost}` (they have {known:?})", s.track));
+    }
+    Ok(models)
+}
+
 /// Read every line's track and tie it to the parts it moves.
 pub(crate) fn attach(scene: &mut Scene, shot: &Shot, root: &Path) -> Result<(), String> {
     for s in &shot.speech {
         let talk = Arc::new(Talk::load(&root.join(&s.track), s.start.unwrap_or(shot.frames[0] as f32))?);
-        let mut moved = 0;
+        // A face with shapes of its own is not stretched as well.
+        let shaped = drive(scene, s, &talk)?;
+        let mut moved = shaped.len();
         for (prefix, jaw) in std::iter::once((s.mouth.as_str(), None)).chain(s.jaw.as_ref().map(|j| (j.part.as_str(), Some(j)))) {
             let hits: Vec<usize> = (0..scene.posed.len())
                 .filter(|&i| {
                     let p = &scene.parts[scene.posed[i].part];
-                    p.name.starts_with(prefix) && speaks_for(s, p.group.as_deref())
+                    p.name.starts_with(prefix) && speaks_for(s, p.group.as_deref()) && (jaw.is_some() || !shaped.contains(&Arc::as_ptr(&scene.posed[i].rig)))
                 })
                 .collect();
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -150,7 +201,7 @@ pub(crate) fn attach(scene: &mut Scene, shot: &Shot, root: &Path) -> Result<(), 
         if moved == 0 {
             let near = s.group.as_ref().map_or(String::new(), |g| format!(" in group `{g}`"));
             let jaw = s.jaw.as_ref().map_or(String::new(), |j| format!(" or `{}`", j.part));
-            return Err(format!("speech {}: no part{near} has a name starting with `{}`{jaw}", s.track, s.mouth));
+            return Err(format!("speech {}: no part{near} has a name starting with `{}`{jaw}, and no face shape is called aa, ee, oo or mbp", s.track, s.mouth));
         }
     }
     Ok(())

@@ -225,9 +225,15 @@ Characters talk when the shot lists their lines:
 | `track` | A mouth track relative to `root`: `{"version": 1, "fps": 50, "frames": [[aa, ee, oo, mbp], ...]}`, each 0 to 1 (open, wide, round, lips shut). |
 | `start` | The frame the line starts on (default the shot's first). |
 | `group` | Only models in this group talk. Without it, every model with the parts below does. |
-| `mouth` | Parts whose name starts with this (default `mouth`) are stretched about their middle: `aa` tall, `ee` wide, `oo` narrow, `mbp` flat. |
+| `shapes` | Which of the model's face shapes (morph targets, such as `shape()` in a rigged export or Blender's shape keys) each sound drives. A sound left out drives the shape with its own name, so a face with shapes called `aa`, `ee`, `oo` and `mbp` needs nothing here. For other names, give one or a list: `{"aa": "jawOpen", "ee": ["mouthSmileLeft", "mouthSmileRight"], "oo": "mouthPucker", "mbp": "mouthClose"}`. A name that no model in the group has is an error. |
+| `mouth` | For faces without such shapes: parts whose name starts with this (default `mouth`) are stretched about their middle: `aa` tall, `ee` wide, `oo` narrow, `mbp` flat. |
 | `jaw` | Parts that swing open instead: `{"part": "jaw", "open": 20, "hinge": [x, y, z]}`. `open` is in degrees for a face towards +Y (negative for -Y); `hinge` is Z up in the mesh's own space, by default the parts' top edge at the back. |
 | `sound` | The line's 16-bit WAV (default: the track's name with `.wav`). Only `--audio` reads it. |
+
+A model that has the face shapes speaks with them: lips, cheeks and chin move together, and its `mouth`
+parts are not stretched as well (a `jaw` still swings if the line has one). Speech adds to the clip: a smile or
+a blink the clip keys stays, and where both move the same shape the larger weight counts. `examples/rig/face.sculta`
+is a head with the four shapes.
 
 The mouth moves before the model's `clip` poses it, so a walking, nodding head can talk, and motion
 blur and `--changed` see it. A model that talks is not `cull`ed or `displace`d, like a clip's.
