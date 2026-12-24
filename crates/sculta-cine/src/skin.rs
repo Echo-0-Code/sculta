@@ -265,6 +265,8 @@ struct Target {
 #[derive(Clone, Default)]
 struct Morph {
     targets: Arc<[Target]>,
+    /// The targets' names (`extras.targetNames`), as far as the file gives them.
+    names: Arc<[String]>,
     rest: Vec<f32>,
     /// Per triangle: it has no normals of its own, so its face normal follows the morph.
     flat: Vec<bool>,
@@ -308,6 +310,18 @@ pub(crate) fn has_default_weights(bytes: &[u8]) -> bool {
 /// How many morph targets the mesh's primitives have.
 fn target_count(mesh: &Value) -> usize {
     mesh["primitives"].as_array().into_iter().flatten().filter_map(|p| p["targets"].as_array().map(Vec::len)).max().unwrap_or(0)
+}
+
+/// The names of a mesh's morph targets, which glTF keeps by convention in `extras.targetNames`.
+fn target_names(mesh: &Value) -> impl Iterator<Item = &str> {
+    mesh["extras"]["targetNames"].as_array().into_iter().flatten().map(|n| n.as_str().unwrap_or(""))
+}
+
+/// Whether a mesh of the model has a morph target called one of `names`.
+pub(crate) fn has_shape(bytes: &[u8], names: &[&str]) -> Result<bool, String> {
+    let g = Glb::parse(bytes)?;
+    let mut meshes = g.json["meshes"].as_array().into_iter().flatten();
+    Ok(meshes.any(|m| target_count(m) > 0 && target_names(m).any(|n| names.contains(&n))))
 }
 
 /// The node's own morph weights, or else its mesh's.
@@ -406,6 +420,15 @@ pub struct Posed {
     morph: Morph,
     /// How speech moves the part, before its rig does.
     pub face: Option<crate::speech::Face>,
+    /// The morph targets that speech drives, on top of the clip.
+    pub(crate) voices: Vec<crate::speech::Voice>,
+}
+
+impl Posed {
+    /// The names of the part's morph targets.
+    pub(crate) fn shapes(&self) -> &[String] {
+        &self.morph.names
+    }
 }
 
 /// Whether the model has a node whose name starts with one of `prefixes`.
@@ -621,7 +644,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             return Err(format!("node {ni}: skin is not there"));
         }
         let name = node["name"].as_str().or_else(|| mesh["name"].as_str()).map_or_else(|| format!("node{ni}"), str::to_string);
-        let mut posed = Posed { part: scene.parts.len(), rig: Arc::clone(&rig), node: ni, skin, pos: Vec::new(), nrm: Vec::new(), joints: Vec::new(), weights: Vec::new(), morph: Morph::default(), face: None };
+        let mut posed = Posed { part: scene.parts.len(), rig: Arc::clone(&rig), node: ni, skin, pos: Vec::new(), nrm: Vec::new(), joints: Vec::new(), weights: Vec::new(), morph: Morph::default(), face: None, voices: Vec::new() };
         let count_targets = target_count(mesh);
         let mut targets: Vec<Target> = (0..count_targets).map(|_| Target { pos: Vec::new(), nrm: Vec::new() }).collect();
         let (mut uv, mut col, mut tri_mat) = (Vec::new(), Vec::new(), Vec::new());
@@ -712,6 +735,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
         }
         if count_targets > 0 {
             posed.morph.targets = targets.into();
+            posed.morph.names = target_names(mesh).take(count_targets).map(str::to_string).collect();
             posed.morph.rest = default_weights(node, mesh);
             posed.morph.rest.resize(count_targets, 0.0);
         }
@@ -768,7 +792,10 @@ pub(crate) fn pose_parts(posed: &[Posed], parts: &mut [Arc<Part>], fps: f32, f: 
         let bend = p.face.as_ref().map(|s| s.at(f, fps));
         // Morph targets shape the rest mesh, which speech and then the rig move.
         let morphed = (!p.morph.targets.is_empty()).then(|| {
-            let weights = p.rig.weights.iter().find(|c| c.node == p.node).map_or_else(|| p.morph.rest.clone(), |c| c.at(t));
+            let mut weights = p.rig.weights.iter().find(|c| c.node == p.node).map_or_else(|| p.morph.rest.clone(), |c| c.at(t));
+            for v in &p.voices {
+                v.speak(&mut weights, f, fps);
+            }
             p.morph.apply(&p.pos, &p.nrm, &weights)
         });
         let (pos, nrm) = morphed.as_ref().map_or((&p.pos, &p.nrm), |(pos, nrm)| (pos, nrm));

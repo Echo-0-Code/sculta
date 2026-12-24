@@ -81,6 +81,66 @@ fn a_jaw_drops_at_the_front() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A shot of `face.glb`, playing its clip unless `clip` is false, saying `speech`.
+fn face(dir: &Path, clip: bool, speech: &str) -> Result<Scene, String> {
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/face.glb"), dir.join("face.glb")).expect("model");
+    let clip = if clip { r#", "clip": {"name": "act"}"# } else { "" };
+    let s: Shot = serde_json::from_str(&format!(
+        r#"{{"width": 32, "height": 32, "fps": 25, "frames": [1, 50], "groups": {{"g": {{}}}}, "models": [{{"glb": "face.glb", "group": "g"{clip}}}],
+          "cameras": [{{"start": 1, "lens": 50, "eye": [0, -9, 0], "target": [0, 0, 0]}}], "speech": [{speech}]}}"#
+    ))
+    .expect("shot parses");
+    s.validate()?;
+    load_scene(&s, dir)
+}
+
+#[test]
+fn a_face_with_shapes_speaks_with_them() {
+    let dir = folder("shapes");
+    let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3);
+    // "ah" makes the head three times as tall and "ee" twice as wide; the clip holds a quarter of
+    // a grin (a quarter deeper) throughout. The `mouth` part is not stretched as well.
+    for (clip, deep) in [(true, 1.25), (false, 1.0)] {
+        let mut scene = face(&dir, clip, r#"{"track": "a.mouth.json", "start": 10}"#).expect("loads");
+        for (f, want) in [(5.0, [1.0, deep, 1.0]), (13.0, [1.0, deep, 3.0]), (22.0, [2.0, deep, 1.0]), (30.0, [1.0, deep, 1.0])] {
+            skin::pose(&mut scene, 25.0, f);
+            assert!(near(size(&scene, "g", "head"), want), "frame {f}: {:?}", size(&scene, "g", "head"));
+            assert!(near(size(&scene, "g", "mouth"), [0.4, 0.1, 0.1]), "frame {f}: {:?}", size(&scene, "g", "mouth"));
+        }
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn sounds_can_drive_shapes_by_any_name() {
+    let dir = folder("names");
+    // "ah" drives two shapes at once; the clip's own quarter of a grin gives way to the louder one.
+    let mut scene = face(&dir, true, r#"{"track": "a.mouth.json", "shapes": {"aa": ["aa", "grin"], "ee": "grin"}}"#).expect("loads");
+    skin::pose(&mut scene, 25.0, 4.0);
+    assert_eq!(size(&scene, "g", "head").map(|v| v.round()), [1.0, 2.0, 3.0]);
+    skin::pose(&mut scene, 25.0, 13.0);
+    assert_eq!(size(&scene, "g", "head").map(|v| v.round()), [1.0, 2.0, 1.0], "`ee` was given to the grin");
+    skin::pose(&mut scene, 25.0, 45.0);
+    assert!((size(&scene, "g", "head")[1] - 1.25).abs() < 1e-3, "the acted grin is back");
+    let e = face(&dir, true, r#"{"track": "a.mouth.json", "shapes": {"oo": "pucker"}}"#).err().expect("fails");
+    assert!(e.contains("`pucker`") && e.contains("grin"), "{e}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_shaped_face_notices_a_new_take() {
+    let dir = folder("shape_keys");
+    let shot = r#"{"width": 32, "height": 32, "frames": [1, 50], "models": [{"glb": "face.glb"}], "cameras": [{"start": 1, "lens": 50, "eye": [0, -9, 0], "target": [0, 0, 0]}], "speech": [{"track": "a.mouth.json"}]}"#;
+    let s: Shot = serde_json::from_str(shot).expect("parses");
+    face(&dir, false, r#"{"track": "a.mouth.json"}"#).expect("copies the model");
+    let key = || Renderer::bare(&s, &load_scene(&s, &dir).expect("loads")).frame_key(5);
+    let before = key();
+    assert_eq!(before, key());
+    std::fs::write(dir.join("a.mouth.json"), r#"{"version":1,"fps":50,"frames":[[0,0,1,0]]}"#).expect("track");
+    assert_ne!(before, key());
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn changed_frames_notice_a_new_take() {
     let dir = folder("keys");

@@ -77,7 +77,7 @@ fn global(r: &Renderer) -> u64 {
     }
     for p in &r.scene.posed {
         h.u64(p.rig.hash);
-        for t in p.face.iter().flat_map(|s| &s.talks) {
+        for t in p.face.iter().flat_map(|s| &s.talks).chain(p.voices.iter().map(|v| &v.talk)) {
             h.u64(t.hash);
         }
     }

@@ -1,0 +1,13 @@
+# sculta eval --rigged --out face.glb face.sculta
+# A head whose shape keys carry both usual names (aa, ee, oo, mbp) and one of its own ("grin"),
+# with a part called "mouth", which speech must leave alone here.
+head = box(1,1,1) | mat("skin", color=(0.8,0.5,0.4))
+mouth = box(0.4,0.1,0.1, at=(0,-0.55,0)) | mat("mouth", color=(0.1,0,0))
+bone("Head", "", (0,0,0), (0,0,1))
+bind("head", "Head")
+bind("mouth", "Head")
+shape("aa", "head", box(1,1,1) | scale(1,1,3))
+shape("ee", "head", box(1,1,1) | scale(2,1,1))
+shape("grin", "head", box(1,1,1) | scale(1,2,1))
+key("act", 0, "grin", 0.25)
+key("act", 1, "grin", 0.25)

@@ -102,6 +102,9 @@ pub struct Speech {
     /// Parts whose name starts with this are stretched to the mouth's shapes.
     #[serde(default = "mouth_part")]
     pub mouth: String,
+    /// Which face shapes (morph targets) each mouth sound drives.
+    #[serde(default)]
+    pub shapes: Shapes,
     /// Parts that swing open like a jaw.
     #[serde(default)]
     pub jaw: Option<Jaw>,
@@ -112,6 +115,48 @@ pub struct Speech {
 
 fn mouth_part() -> String {
     "mouth".into()
+}
+
+/// The morph targets that each mouth sound drives, by name. A sound left out drives the
+/// target with its own name, where a model has one.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shapes {
+    #[serde(default)]
+    pub aa: Option<Names>,
+    #[serde(default)]
+    pub ee: Option<Names>,
+    #[serde(default)]
+    pub oo: Option<Names>,
+    #[serde(default)]
+    pub mbp: Option<Names>,
+}
+
+impl Shapes {
+    /// The target names of each sound, in the order of a mouth track's columns.
+    pub fn names(&self) -> [Vec<&str>; 4] {
+        [("aa", &self.aa), ("ee", &self.ee), ("oo", &self.oo), ("mbp", &self.mbp)].map(|(own, given)| match given {
+            None => vec![own],
+            Some(Names::One(n)) => vec![n.as_str()],
+            Some(Names::Many(n)) => n.iter().map(String::as_str).collect(),
+        })
+    }
+
+    /// The names the shot file gives, which must exist.
+    pub fn given(&self) -> impl Iterator<Item = &str> {
+        [&self.aa, &self.ee, &self.oo, &self.mbp].into_iter().flatten().flat_map(|n| match n {
+            Names::One(n) => std::slice::from_ref(n),
+            Names::Many(n) => n.as_slice(),
+        }).map(String::as_str)
+    }
+}
+
+/// One name or a list of them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Names {
+    One(String),
+    Many(Vec<String>),
 }
 
 /// A jaw: parts that turn about a hinge as the mouth opens.
