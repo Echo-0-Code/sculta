@@ -520,7 +520,6 @@ fn recognise(rig: &Rig) -> HashMap<&str, Slot> {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
     use crate::rig::Bone;
