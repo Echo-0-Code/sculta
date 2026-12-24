@@ -512,7 +512,8 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
                     let i = i as usize;
                     posed.pos.push(v3(&p, i));
                     posed.nrm.push(nrm.as_ref().map_or(face, |nv| norm(v3(nv, i))));
-                    uv.push(tex.as_ref().map_or([0.0; 2], |tv| [tv[2 * i], tv[2 * i + 1]]));
+                    // glTF counts V down from the top; parts hold it upwards, as the importer does.
+                    uv.push(tex.as_ref().map_or([0.0; 2], |tv| [tv[2 * i], 1.0 - tv[2 * i + 1]]));
                     if painted {
                         col.push(paint.as_ref().map_or([1.0; 3], |(cv, per)| [0, 1, 2].map(|k| cv.get(per * i + k).copied().unwrap_or(1.0))));
                     }

@@ -912,3 +912,24 @@ fn frames_before_first_cut_use_earliest_cut() {
     assert_eq!(s.camera_at(4).start, 3);
     assert_eq!(s.camera_at(5).start, 5);
 }
+
+#[test]
+fn clips_read_embedded_images_the_right_way_up() {
+    // card.glb: a skinned card facing -Y whose image is red over blue (glTF UVs, V down).
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let colours = |clip: &str| {
+        let s = shot(&format!(
+            r#"{{"width": 64, "height": 64, "frames": [1, 1],
+              "models": [{{"glb": "card.glb"{clip}}}],
+              "cameras": [{{"start": 1, "lens": 50, "eye": [0, -4, 0], "target": [0, 0, 0]}}],
+              "world": {{"ambient": [1, 1, 1]}}}}"#
+        ));
+        let scene = sculta_cine::load_scene(&s, &data).expect("the card loads");
+        let rgb = render_rgb(&s, &scene, 1);
+        [px(&rgb, 64, 32, 20), px(&rgb, 64, 32, 44)]
+    };
+    let still = colours("");
+    let [top, bottom] = still;
+    assert!(top[0] > 2 * top[2] && bottom[2] > 2 * bottom[0], "red over blue: {still:?}");
+    assert_eq!(colours(r#", "clip": {"name": "idle"}"#), still, "a posed model samples the same texels");
+}
