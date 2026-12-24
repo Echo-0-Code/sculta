@@ -38,7 +38,9 @@ pub struct Mat {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: V3,
-    /// An emissive image (from the glTF) multiplied into `emissive`, with its bytes' hash.
+    /// The glTF's emissive strength, already part of `emissive`; scales an emissive map from a `textures` folder.
+    pub emissive_strength: f32,
+    /// An emissive image (from the glTF or a `textures` folder) multiplied into `emissive`, with its bytes' hash.
     pub emissive_map: Option<std::sync::Arc<(tex::Mipped, u64)>>,
     pub double_sided: bool,
     pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
@@ -205,6 +207,7 @@ impl Scene {
                 metallic: m.metallic,
                 roughness: m.roughness,
                 emissive: m.emissive.map(|c| srgb_to_linear(c) * em),
+                emissive_strength: em,
                 emissive_map,
                 double_sided: m.double_sided,
                 maps,
@@ -222,6 +225,7 @@ impl Scene {
                 metallic: 0.0,
                 roughness: 0.6,
                 emissive: [0.0; 3],
+                emissive_strength: 1.0,
                 emissive_map: None,
                 double_sided: false,
                 maps: None,
@@ -406,6 +410,8 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     // Texture sets to read, by directory, pattern, material, AO and alpha flags, and the materials that use each.
     type TexKey = (PathBuf, String, String, bool, bool);
     let mut wanted: Vec<(TexKey, Vec<usize>)> = Vec::new();
+    // Emissive images to read, by path, and the materials that glow with each.
+    let mut glows: Vec<(PathBuf, Vec<usize>)> = Vec::new();
     for m in &shot.models {
         let path = root.join(&m.glb);
         let first_mat = scene.mats.len();
@@ -441,6 +447,15 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
                     Some(w) => w.1.push(mi),
                     None => wanted.push((key, vec![mi])),
                 }
+                if !t.emissive {
+                    continue;
+                }
+                let path = dir.join(t.pattern.replace("{mat}", &mat.name).replace("{channel}", "emissive"));
+                match glows.iter_mut().find(|g| g.0 == path) {
+                    Some(g) => g.1.push(mi),
+                    None if path.exists() => glows.push((path, vec![mi])),
+                    None => {}
+                }
             }
         }
     }
@@ -459,8 +474,22 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
         }
     }
+    // The image gives the colour and the glTF's strength scales it, with or without a base colour map.
+    let loaded = par_map(&glows, |(path, _)| {
+        sky::read_png(path, false).map(|img| std::sync::Arc::new((tex::Mipped::new(img), keys::file_hash(path))))
+    });
+    let mut from_folder = std::collections::HashSet::new();
+    for ((_, users), map) in glows.iter().zip(loaded) {
+        let map = map?;
+        for &mi in users {
+            let mat = &mut scene.mats[mi];
+            mat.emissive = [mat.emissive_strength; 3];
+            mat.emissive_map = Some(std::sync::Arc::clone(&map));
+            from_folder.insert(mi);
+        }
+    }
     keep_embedded_alpha(&mut scene.mats)?;
-    for mat in &mut scene.mats {
+    for (mi, mat) in scene.mats.iter_mut().enumerate() {
         // Without an image to cut, a mask keeps or drops the whole material.
         if let AlphaMode::Mask(cutoff) = mat.alpha_mode {
             mat.alpha = if mat.alpha_map().is_none() && cutoff > 1.0 { 0.0 } else { 1.0 };
@@ -484,6 +513,8 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             if let Some(e) = o.emissive {
                 mat.emissive = scale(e, o.emissive_strength.unwrap_or(1.0));
                 mat.emissive_map = None;
+            } else if let Some(s) = o.emissive_strength.filter(|_| from_folder.contains(&mi)) {
+                mat.emissive = [s; 3];
             }
         }
     }

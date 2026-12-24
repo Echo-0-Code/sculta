@@ -991,3 +991,46 @@ fn default_morph_weights_shape_a_model_without_a_clip() {
     let hi = scene.expect("the shaped model loads").parts[0].hi;
     assert!((hi[2] - 1.0).abs() < 1e-3, "half of `tall` by default: {hi:?}");
 }
+
+#[test]
+fn textures_folder_emissive_map_is_opt_in_glows_and_changes_frame_keys() {
+    let dir = std::env::temp_dir().join(format!("sculta_emissive_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("tex")).expect("temp dir");
+    let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+    mesh.materials = vec![sculta_core::mesh::Material { name: "m".into(), color: [0.0, 0.0, 0.0, 1.0], ..Default::default() }];
+    for face in &mut mesh.faces {
+        face.uvs = vec![[0.5, 0.5]; face.verts.len()];
+    }
+    let glb = sculta_core::export::write_glb_bytes(&mesh, false).expect("glb");
+    std::fs::write(dir.join("box.glb"), glb).expect("write glb");
+    let image = dir.join("tex/mesh_m_emissive.png");
+    std::fs::write(&image, solid_png([0, 255, 0])).expect("write png");
+
+    let lit = |textures: &str, material: &str| {
+        shot(&format!(
+            r#"{{"width": 64, "height": 48, "frames": [1, 1],
+              "models": [{{"glb": "box.glb", "textures": {{"dir": "tex"{textures}}}}}],
+              "materials": {{"m": {{{material}}}}},
+              "cameras": [{{"start": 1, "lens": 50, "eye": [10, 0, 0], "target": [0, 0, 0]}}]}}"#
+        ))
+    };
+    let frame = |s: &Shot| {
+        let scene = sculta_cine::load_scene(s, &dir).expect("the shot loads");
+        let key = sculta_cine::Renderer::bare(s, &scene).frame_key(1);
+        (px(&render_rgb(s, &scene, 1), 64, 32, 24), key)
+    };
+    let on = lit(r#", "emissive": true"#, "");
+    // A file already in the folder changes nothing until the shot asks for it.
+    assert_eq!(frame(&lit("", "")).0, [0, 0, 0], "off by default");
+    let (green, key) = frame(&on);
+    assert!(green[1] > 200 && green[0] < 20, "glows with no baseColor map: {green:?}");
+    let (dim, _) = frame(&lit(r#", "emissive": true"#, r#""emissive_strength": 0.25"#));
+    assert!(dim[1] > 60 && dim[1] < 180, "the shot's strength scales the map: {dim:?}");
+    let (red, _) = frame(&lit(r#", "emissive": true"#, r#""emissive": [1, 0, 0]"#));
+    assert!(red[0] > 200 && red[1] < 20, "a shot emissive replaces the map: {red:?}");
+    std::fs::write(&image, solid_png([0, 0, 255])).expect("repaint");
+    let (blue, repainted) = frame(&on);
+    assert!(blue[2] > 200 && blue[1] < 20, "the new image shows: {blue:?}");
+    assert_ne!(key, repainted, "--changed sees the new image");
+    std::fs::remove_dir_all(&dir).ok();
+}

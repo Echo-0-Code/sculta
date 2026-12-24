@@ -345,6 +345,9 @@ pub struct Textures {
     /// Multiply in the `ambientOcclusion` map too.
     #[serde(default)]
     pub ao: bool,
+    /// Glow with the `emissive` map (sRGB), times the material's emissive strength.
+    #[serde(default)]
+    pub emissive: bool,
 }
 
 fn tex_pattern() -> String {
