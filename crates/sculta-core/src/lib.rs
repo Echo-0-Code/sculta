@@ -37,6 +37,7 @@ pub mod render;
 pub mod rig;
 pub mod rig_export;
 mod rig_join;
+pub mod rig_morph;
 pub mod scene;
 pub mod sdf;
 pub mod selector;

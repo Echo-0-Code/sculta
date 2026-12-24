@@ -147,11 +147,24 @@ sculta eval --rigged --game-ready --atlas-size 1024 --roughness-map -o humanoid.
 
 - All bound parts become one skinned mesh named `Character`, with at most 4 weights per vertex. Positions, normals, weights, bone names and clips are the same as in the multi-part file. Parts with no `bind` stay separate static meshes with their own materials.
 - The parts are unwrapped together and their colours (material and vertex colours) are baked into one PNG inside the `.glb`. Existing UVs are replaced. Islands do not cross a part or material border.
+- Vertices keep the order of the multi-part file, part after part; the copies that UV seams add come after all of them. Shapes (morph targets) are carried over, and parts that share a shape name share one target.
 - The vertex count rises, because a vertex on a UV seam is stored once per side. A 69-part figure went from 22,068 to 25,087.
 - One texture holds colour only, so the material gets one roughness and one metalness, averaged over the surface. Glossy parts such as eyes lose some shine. `--roughness-map` keeps the values per part, in a second texture.
 - A bound part with an image texture, transparency, emission, transmission or a custom `ior` is an error that names the part, because the atlas cannot hold it.
 
 `marker("RacketGrip", at=(x,y,z), rot=(rx,ry,rz), bone="RightHand")` in the script adds an attachment point: an empty node parented to the bone, with or without `--game-ready`. `at` and `rot` are given in model space for the rest pose. A bone that is not in the rig is an error.
+
+### Shapes (morph targets)
+
+```
+shape("blink", "lid_l", _lid | rot(45, 0, 0) | move(0.04, -0.098, 1.675))
+shape("smile", "lips", at=[(0.03, -0.11, 1.6), (-0.03, -0.11, 1.6)], radius=0.03, move=(0, 0, 0.012))
+key("talk", 0.4, "blink", 1, "Head", (6, 0, 0))
+```
+
+`shape` gives a part a named variant, which `--rigged` writes as a glTF morph target (`extras.targetNames`), with or without `--game-ready` (`crates/sculta-core/src/rig_morph.rs`). The variant is either a mesh with the same vertices in the same order, or a brush that moves the vertices within `radius` of `at` and fades out towards the edge; brushes with the same name and part add up. A variant with another vertex or face count is an error that names the shape and the part. `key` takes a weight where a bone takes angles, and exports as a `weights` channel. Weights are linear between keys.
+
+Limits: a shape moves vertices in straight lines, so a lid that turns over an eye passes a little closer to it halfway. `--pose` previews and `.springs.json`/`.hitboxes.json` ignore shapes. `examples/rig/face.sculta` has a blink, a smile, four mouth shapes and a clip.
 
 ## shot
 

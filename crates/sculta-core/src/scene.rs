@@ -959,7 +959,7 @@ impl Scene {
         {
             opts.deduplicate = false;
         }
-        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_transforms())
+        let glb = crate::export::write_grouped_scene_glb(&nodes, self.unit, opts, &self.group_transforms(), &Default::default())
             .map_err(SceneError::OpFailed)?;
         let extras: Vec<(&str, serde_json::Value)> = self
             .parts
