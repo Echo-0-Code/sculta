@@ -5,6 +5,7 @@
 use crate::math::{self, norm, V3};
 use crate::shot::ClipRef;
 use crate::{Mat, Part, Scene};
+use sculta_core::import::texture_transform;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -556,13 +557,24 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
     let mats = g.json["materials"].as_array().cloned().unwrap_or_default();
     let mat_base = scene.mats.len() as u32;
     let (mut cut, mut images) = (Vec::new(), crate::Embeds::default());
+    // What each material's images sample `TEXCOORD_0` through (`KHR_texture_transform`).
+    let mut uv_xfs = Vec::with_capacity(mats.len());
     for m in &mats {
         let pbr = &m["pbrMetallicRoughness"];
         let base = pbr["baseColorFactor"].as_array().map_or([1.0; 4], |a| [0, 1, 2, 3].map(|k| a.get(k).and_then(Value::as_f64).unwrap_or(1.0) as f32));
         let strength = m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap_or(1.0) as f32;
         let label = m["name"].as_str().unwrap_or("default");
         let maps = g.image(&pbr["baseColorTexture"], &mut cut).and_then(|(d, n)| images.base(label, &n, &d));
-        let emissive_map = g.image(&m["emissiveTexture"], &mut cut).and_then(|(d, n)| images.emissive(label, &n, &d));
+        // As static models: the first image kept sets the transform, and an emissive image
+        // that needs another one is dropped.
+        let base_xf = maps.as_ref().map(|_| texture_transform(Some(&pbr["baseColorTexture"])));
+        let emissive_xf = texture_transform(Some(&m["emissiveTexture"]));
+        let emissive_map = if base_xf.is_none_or(|xf| xf == emissive_xf) {
+            g.image(&m["emissiveTexture"], &mut cut).and_then(|(d, n)| images.emissive(label, &n, &d))
+        } else {
+            None
+        };
+        uv_xfs.push(base_xf.unwrap_or(emissive_xf));
         scene.mats.push(Mat {
             name: m["name"].as_str().unwrap_or("default").to_string(),
             base: [base[0], base[1], base[2]],
@@ -647,6 +659,12 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
                 None => (0..count as u32).collect(),
             };
             let pm = prim["material"].as_u64().map_or(fallback, |m| mat_base + (m as u32).min(mats.len().max(1) as u32 - 1));
+            let xf = prim["material"].as_u64().and_then(|m| uv_xfs.get(m as usize)).copied().unwrap_or_else(|| texture_transform(None));
+            // Sculta's images have V up and glTF's V down, as the static reader converts them.
+            let tex = tex.map(|tv| {
+                let moved = tv.chunks_exact(2).map(|t| xf.map(|r| (r[0] * f64::from(t[0]) + r[1] * f64::from(t[1]) + r[2]) as f32));
+                moved.map(|[u, v]| [u, 1.0 - v]).collect::<Vec<_>>()
+            });
             for t in idx.chunks_exact(3) {
                 if t.iter().any(|&i| i as usize >= count) {
                     return Err(format!("mesh {mi}: an index is past the end of its vertices"));
@@ -664,8 +682,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
                     }
                     posed.pos.push(v3(&p, i));
                     posed.nrm.push(nrm.as_ref().map_or(face, |nv| norm(v3(nv, i))));
-                    // glTF counts V down from the top; parts hold it upwards, as the importer does.
-                    uv.push(tex.as_ref().map_or([0.0; 2], |tv| [tv[2 * i], 1.0 - tv[2 * i + 1]]));
+                    uv.push(tex.as_ref().map_or([0.0; 2], |tv| tv[i]));
                     if painted {
                         col.push(paint.as_ref().map_or([1.0; 3], |(cv, per)| [0, 1, 2].map(|k| cv.get(per * i + k).copied().unwrap_or(1.0))));
                     }

@@ -482,11 +482,11 @@ fn is_helper_node(name: &str) -> bool {
 }
 
 /// Rows of a 2D affine UV transform: `u' = r[0]*u + r[1]*v + r[2]` for each row `r`.
-type UvTransform = [[f64; 3]; 2];
+pub type UvTransform = [[f64; 3]; 2];
 
 /// `KHR_texture_transform` on a glTF `textureInfo` as `offset * rotation * scale` in the file's
 /// UV space (V down); the identity without the extension.
-fn texture_transform(info: Option<&Value>) -> UvTransform {
+pub fn texture_transform(info: Option<&Value>) -> UvTransform {
     let ext = info.map_or(&Value::Null, |i| &i["extensions"]["KHR_texture_transform"]);
     let pair = |key: &str, default: f64| [0usize, 1].map(|i| ext[key][i].as_f64().unwrap_or(default));
     let (offset, scale) = (pair("offset", 0.0), pair("scale", 1.0));
