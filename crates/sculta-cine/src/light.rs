@@ -1,6 +1,6 @@
 //! Lights for one frame: suns with orthographic shadow maps, and point lights.
 
-use crate::math::{add, cross, dot, mul, norm, scale, sub, Xform, V3};
+use crate::math::{add, cross, dot, lerp, mul, norm, scale, sub, Xform, V3};
 use crate::shot::Shot;
 use crate::{centres, Scene, View, Welded};
 
@@ -129,6 +129,7 @@ pub struct ShadowMap {
 }
 
 /// Where a caster lets light through: its image's alpha below `cutoff`.
+#[derive(Clone)]
 struct Hole {
     uv: [[f32; 2]; 3],
     maps: std::sync::Arc<crate::tex::PbrMaps>,
@@ -340,26 +341,34 @@ fn cast(c: &Casters, mut map: ShadowMap) -> Result<ShadowMap, String> {
         let first = map.verts.len() as u32;
         let geo = &c.welded[pi];
         let world: Vec<V3> = geo.verts.iter().map(|&p| x.point(p)).collect();
-        // A perspective map cannot hold corners at or behind the lamp: drop their triangles.
+        // A perspective map cannot hold corners at or behind the lamp: clip their triangles.
         let behind: Vec<bool> = match map.eye {
             Some(e) => world.iter().map(|&p| dot(sub(p, e), map.along) < NEAR).collect(),
             None => Vec::new(),
         };
         let at: Vec<V3> = world.iter().map(|&p| map.project(p)).collect();
         map.verts.extend(at);
-        let keep = |t: &[u32; 3]| behind.is_empty() || !t.iter().any(|&v| behind[v as usize]);
-        for (ti, t) in geo.tris.iter().enumerate().filter(|(ti, t)| opaque(part.tri_mat[*ti]) && keep(t)) {
+        for (ti, t) in geo.tris.iter().enumerate().filter(|(ti, _)| opaque(part.tri_mat[*ti])) {
             let m = &c.scene.mats[part.tri_mat[ti] as usize];
-            if let (Some(_), Some(maps)) = (m.alpha_map(), &m.maps) {
-                // A blended texel casts where it is at least half opaque, as whole materials do.
-                let cutoff = match m.alpha_mode {
-                    crate::AlphaMode::Mask(cutoff) => cutoff,
-                    _ => 0.5 / m.alpha,
-                };
-                let uv = [part.uv[3 * ti], part.uv[3 * ti + 1], part.uv[3 * ti + 2]];
-                map.holes.push((map.tris.len() as u32, Hole { uv, maps: std::sync::Arc::clone(maps), cutoff, nearest: c.nearest }));
+            let hole = match (m.alpha_map(), &m.maps) {
+                (Some(_), Some(maps)) => {
+                    // A blended texel casts where it is at least half opaque, as whole materials do.
+                    let cutoff = match m.alpha_mode {
+                        crate::AlphaMode::Mask(cutoff) => cutoff,
+                        _ => 0.5 / m.alpha,
+                    };
+                    let uv = [part.uv[3 * ti], part.uv[3 * ti + 1], part.uv[3 * ti + 2]];
+                    Some(Hole { uv, maps: std::sync::Arc::clone(maps), cutoff, nearest: c.nearest })
+                }
+                _ => None,
+            };
+            match map.eye {
+                Some(eye) if t.iter().any(|&v| behind[v as usize]) => cast_clipped(&mut map, eye, t.map(|v| world[v as usize]), hole.as_ref()),
+                _ => {
+                    map.holes.extend(hole.map(|h| (map.tris.len() as u32, h)));
+                    map.tris.push(t.map(|v| v + first));
+                }
             }
-            map.tris.push(t.map(|v| v + first));
         }
     }
     // Bin the triangles by tile: count, then fill.
@@ -398,6 +407,48 @@ fn cast(c: &Casters, mut map: ShadowMap) -> Result<ShadowMap, String> {
         }
     }
     Ok(map)
+}
+
+/// Add what a perspective map can hold of a world-space triangle that reaches
+/// behind its lamp: the part in front, cut a little outside the map's edges so
+/// that texel coordinates stay small enough to rasterise exactly. A triangle with
+/// holes keeps them: its image coordinates follow the cut.
+fn cast_clipped(map: &mut ShadowMap, eye: V3, tri: [V3; 3], hole: Option<&Hole>) {
+    let (along, right, up) = (map.along, map.right, map.up);
+    // `origin` is minus the tangent of the map's half angle.
+    let lean = scale(along, -1.25 * map.origin[0]);
+    // Each plane keeps the points `d` (from the lamp) with `dot(d, n) >= least`.
+    let planes = [(along, NEAR), (sub(lean, right), 0.0), (add(lean, right), 0.0), (sub(lean, up), 0.0), (add(lean, up), 0.0)];
+    // Each corner carries its weights on the whole triangle, to place it in the image.
+    let [a, b, c] = tri.map(|p| sub(p, eye));
+    let mut poly = vec![(a, [1.0, 0.0, 0.0]), (b, [0.0, 1.0, 0.0]), (c, [0.0, 0.0, 1.0])];
+    for (n, least) in planes {
+        let mut kept = Vec::with_capacity(poly.len() + 1);
+        for (i, &(p, pw)) in poly.iter().enumerate() {
+            let (q, qw) = poly[(i + 1) % poly.len()];
+            let (dp, dq) = (dot(p, n) - least, dot(q, n) - least);
+            if dp >= 0.0 {
+                kept.push((p, pw));
+            }
+            if (dp >= 0.0) != (dq >= 0.0) {
+                let t = dp / (dp - dq);
+                kept.push((lerp(p, q, t), lerp(pw, qw, t)));
+            }
+        }
+        poly = kept;
+    }
+    let first = map.verts.len() as u32;
+    for &(d, _) in &poly {
+        let at = map.project(add(d, eye));
+        map.verts.push(at);
+    }
+    for k in 2..poly.len() {
+        if let Some(h) = hole {
+            let uv = [0, k - 1, k].map(|i| crate::mix_uv(h.uv, poly[i].1));
+            map.holes.push((map.tris.len() as u32, Hole { uv, ..h.clone() }));
+        }
+        map.tris.push([0, k - 1, k].map(|i| first + i as u32));
+    }
 }
 
 impl ShadowMap {

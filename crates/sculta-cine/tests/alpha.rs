@@ -198,3 +198,32 @@ fn alpha_settings_are_checked() {
         assert!(s.validate().is_err_and(|e| e.contains(say)));
     }
 }
+
+#[test]
+fn masked_card_reaching_behind_a_lamp_casts_the_image_shape() {
+    let root = dir("mask_behind_lamp");
+    glb(&root.join("mask.glb"), Some(&half_leaf(255)), Some("MASK"));
+    // Half a metre above the card and looking along +X, so both of the card's
+    // triangles reach behind the lamp. A ground point x is seen through the card at
+    // -0.4 + 0.2 x, so the hole begins at x = 2.
+    let lamp = |shadow: bool| {
+        let lamp = json!({"type": "spot", "pos": [-0.5, 0, 2.5], "dir": [1, 0, -0.4], "angle": 150, "energy": 600, "shadow": shadow});
+        let s = shot(json!({"lights": [lamp]}), json!({"glb": "mask.glb"}));
+        let scene = load_scene(&s, &root).expect("the card loads");
+        let img = render_rgb(&s, &scene, 1);
+        (s, img)
+    };
+    let ((s, cast), (_, open)) = (lamp(true), lamp(false));
+    for y in [-1.5, 0.0, 1.5] {
+        for x in [1.4, 1.7] {
+            let p = [x, y, 0.0];
+            let (with, without) = (seen(&s, &cast, p)[1], seen(&s, &open, p)[1]);
+            assert!(with < 0.5 * without, "the solid half casts at {p:?}: {with} against {without}");
+        }
+        for x in [2.5, 3.5] {
+            let p = [x, y, 0.0];
+            let (with, without) = (seen(&s, &cast, p)[1], seen(&s, &open, p)[1]);
+            assert!(with > 0.9 * without, "the clear half does not at {p:?}: {with} against {without}");
+        }
+    }
+}
