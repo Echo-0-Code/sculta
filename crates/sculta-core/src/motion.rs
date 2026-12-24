@@ -11,9 +11,9 @@
 //! between the hip joints and measured in leg lengths (hip joint to ankle), so they scale.
 
 use crate::math::Vec3;
-use crate::rig::Rig;
+use crate::rig::{Clip, Rig};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The humanoid bones a clip can drive, named as in Godot's `SkeletonProfileHumanoid`.
 pub const BONES: [&str; 22] = [
@@ -264,9 +264,18 @@ impl Motion {
 
     /// The same clip with its sideways and forward drift taken out: it ends over the spot it started on.
     pub fn in_place(&self) -> Self {
-        let (from, to) = (self.travel_at(0.0), self.travel_at(self.length));
-        let drift = Vec3::new(to.x - from.x, to.y - from.y, 0.0) / self.length.max(1e-9);
-        Self { travel: self.travel.iter().map(|&(t, v)| (t, v - drift * t)).collect(), ..self.clone() }
+        self.without_drift(0.0, self.length)
+    }
+
+    /// [`Self::in_place`] for the stretch `start..end` alone: it starts and ends over the spot
+    /// the whole clip starts on.
+    fn without_drift(&self, start: f64, end: f64) -> Self {
+        let (from, to) = (self.travel_at(start), self.travel_at(end));
+        let drift = Vec3::new(to.x - from.x, to.y - from.y, 0.0) / (end - start).max(1e-9);
+        let gone = from - self.travel_at(0.0);
+        let gone = Vec3::new(gone.x, gone.y, 0.0);
+        let travel = self.travel.iter().map(|&(t, v)| (t, v - gone - drift * (t - start))).collect();
+        Self { travel, ..self.clone() }
     }
 
     /// Sample to a fixed rate and drop the keys interpolation gives back within the tolerance.
@@ -345,7 +354,8 @@ impl Default for MotionOptions {
 impl MotionOptions {
     fn applied(&self, m: &Motion) -> Motion {
         let m = if self.mirror { m.mirrored() } else { m.clone() };
-        if self.in_place { m.in_place() } else { m }
+        let end = self.end.unwrap_or(m.length).min(m.length);
+        if self.in_place { m.without_drift(self.start, end) } else { m }
     }
 }
 
@@ -550,13 +560,18 @@ impl Rig {
         let (first, last) = (opts.at, on_clip(end));
 
         let old = self.anims.get(clip);
+        // In a loaded clip a bone's track takes over from all of its loaded keys, so what they
+        // did outside the new stretch has to be in the track too.
+        let mut kept = old.map(|c| self.loaded_keys(c, &frames[0].1, first, last)).unwrap_or_default();
+        let held = old.into_iter().flat_map(|c| c.loaded.values().flatten()).filter_map(|c| c.times.last());
+        let held = held.map(|t| f64::from(*t)).fold(0.0, f64::max);
         let mut tracks: Vec<(String, Vec<Vec<f64>>)> = Vec::new();
         for (n, &(bone, _, _)) in frames[0].1.iter().enumerate() {
             let name = &self.bones[bone].name;
             let mut keys: Vec<Vec<f64>> = old
                 .and_then(|c| c.tracks.get(name))
                 .map(|k| k.iter().filter(|k| !k.is_empty() && (k[0] < first - 1e-9 || k[0] > last + 1e-9)).cloned().collect())
-                .unwrap_or_default();
+                .unwrap_or_else(|| kept.remove(name).unwrap_or_default());
             // Carry on from the angles the bone was last left at, so a joined clip does not unwind.
             let mut prev = keys
                 .iter()
@@ -573,26 +588,12 @@ impl Rig {
             for (i, (t, frame)) in frames.iter().enumerate() {
                 let (_, q, o) = frame[n];
                 if i > 0 {
-                    // Near a gimbal lock the angles run far between two close poses: add keys.
                     let (t0, f0) = &frames[i - 1];
-                    let mut from = (*t0, f0[n].1, prev);
-                    let mut left = vec![(*t, q, 0)];
-                    while let Some(&(tb, qb, depth)) = left.last() {
-                        let eb = euler_near(qb, from.2);
-                        let half = q_from_euler(std::array::from_fn(|k| 0.5 * (from.2[k] + eb[k])));
-                        let want = q_slerp(from.1, qb, 0.5);
-                        if depth < 6 && q_angle(half, want) > KEY_TOLERANCE_DEG {
-                            left.push((0.5 * (from.0 + tb), want, depth + 1));
-                            continue;
-                        }
-                        left.pop();
-                        from = (tb, qb, eb);
-                        if !left.is_empty() {
-                            let u = (tb - t0) / (t - t0);
-                            push(tb, eb, f0[n].2.lerp(o, u));
-                        }
+                    let mut between = keys_between((*t0, f0[n].1, prev), (*t, q));
+                    prev = between.pop().map_or(prev, |k| k.1);
+                    for (tb, eb) in between {
+                        push(tb, eb, f0[n].2.lerp(o, (tb - t0) / (t - t0)));
                     }
-                    prev = from.2;
                 } else {
                     prev = euler_near(q, prev);
                 }
@@ -604,9 +605,52 @@ impl Rig {
         }
         let entry = self.anims.entry(clip.to_string()).or_default();
         entry.tracks.extend(tracks);
-        let length = entry.length.unwrap_or(0.0).max(entry.tracks.values().flatten().map(|k| k[0]).fold(last, f64::max));
+        let length = entry.length.unwrap_or(held).max(entry.tracks.values().flatten().map(|k| k[0]).fold(last, f64::max));
         entry.length = Some(length);
         Ok(length)
+    }
+
+    /// For each bone of `frame` that a loaded clip moves and no track does yet: the loaded motion
+    /// as track keys, at 30 fps and at its own key times, outside `first..=last`.
+    fn loaded_keys(&self, clip: &Clip, frame: &Frame, first: f64, last: f64) -> BTreeMap<String, Vec<Vec<f64>>> {
+        let mut only = Clip::default();
+        for &(bone, _, _) in frame {
+            let name = &self.bones[bone].name;
+            if let Some(channels) = clip.loaded.get(name).filter(|_| !clip.tracks.contains_key(name)) {
+                only.loaded.insert(name.clone(), channels.clone());
+            }
+        }
+        let mut times: Vec<f64> = only.loaded.values().flatten().flat_map(|c| c.times.iter().map(|t| f64::from(*t))).collect();
+        let end = times.iter().copied().fold(0.0, f64::max).min(MAX_SECONDS * 10.0);
+        times.extend((0..(end * FPS).ceil() as usize).map(|i| i as f64 / FPS));
+        times.retain(|&t| t >= 0.0 && t <= end && (t < first - 1e-9 || t > last + 1e-9));
+        times.sort_by(f64::total_cmp);
+        times.dedup_by(|a, b| *a - *b < 1e-4);
+        let mut out: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+        let mut at: BTreeMap<String, (f64, Quat, [f64; 3], Vec3)> = BTreeMap::new();
+        for t in times {
+            for (name, v) in self.sample_loaded(&only, t) {
+                let (q, o) = (q_from_euler([v[0], v[1], v[2]]), Vec3::new(v[3], v[4], v[5]));
+                let keys = out.entry(name.clone()).or_default();
+                let mut push = |t: f64, e: [f64; 3], o: Vec3| keys.push(vec![t, e[0], e[1], e[2], o.x, o.y, o.z]);
+                let e = match at.get(&name) {
+                    None => euler_near(q, [0.0; 3]),
+                    // The new stretch lies between these two: nothing to fill in.
+                    Some(&(t0, _, e0, _)) if t0 < first && t > last => euler_near(q, e0),
+                    Some(&(t0, q0, e0, o0)) => {
+                        let mut between = keys_between((t0, q0, e0), (t, q));
+                        let e = between.pop().map_or(e0, |k| k.1);
+                        for (tb, eb) in between {
+                            push(tb, eb, o0.lerp(o, (tb - t0) / (t - t0)));
+                        }
+                        e
+                    }
+                };
+                push(t, e, o);
+                at.insert(name, (t, q, e, o));
+            }
+        }
+        out
     }
 
     /// Store the moment `t` (seconds) of `motion` as named pose `pose`. Bones the pose already has
@@ -631,6 +675,27 @@ impl Rig {
         self.poses.entry(pose.to_string()).or_default().extend(set);
         Ok(())
     }
+}
+
+/// The keys that take a bone from turn `from` (with the angles written there) to turn `to`: the
+/// one at `to`, last, and more before it near a gimbal lock, where the angles run far between two
+/// close poses.
+fn keys_between(mut from: (f64, Quat, [f64; 3]), to: (f64, Quat)) -> Vec<(f64, [f64; 3])> {
+    let mut left = vec![(to.0, to.1, 0)];
+    let mut out = Vec::new();
+    while let Some(&(tb, qb, depth)) = left.last() {
+        let eb = euler_near(qb, from.2);
+        let half = q_from_euler(std::array::from_fn(|k| 0.5 * (from.2[k] + eb[k])));
+        let want = q_slerp(from.1, qb, 0.5);
+        if depth < 6 && q_angle(half, want) > KEY_TOLERANCE_DEG {
+            left.push((0.5 * (from.0 + tb), want, depth + 1));
+            continue;
+        }
+        left.pop();
+        from = (tb, qb, eb);
+        out.push((tb, eb));
+    }
+    out
 }
 
 fn bone_moves(o: Vec3) -> bool {
@@ -1317,6 +1382,44 @@ mod tests {
 
         rig.add_motion_pose("mid", walk, quarter, &MotionOptions::default()).expect("pose");
         assert!((at(&rig, "mid", 0.0, "LeftFoot").0 - a).len() < 0.01);
+    }
+
+    #[test]
+    fn a_loaded_clip_keeps_its_keys_outside_the_new_stretch() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let swing = crate::rig_import::Channel {
+            path: "rotation".into(),
+            interpolation: "LINEAR".into(),
+            times: vec![0.0, 1.0, 2.0],
+            values: vec![0.0, 0.0, 0.0, 1.0, half, 0.0, 0.0, half, 0.0, 0.0, 0.0, 1.0],
+        };
+        let mut rig = figure(1.0);
+        let mut clip = crate::rig::Clip::default();
+        clip.loaded.insert("LeftUpperArm".into(), vec![std::sync::Arc::new(swing)]);
+        rig.anims.insert("swing".into(), clip);
+        let old = rig.clone();
+        let walk = find("ual1/Walk").expect("clip");
+        let part = MotionOptions { at: 0.5, end: Some(0.5), bones: vec!["LeftUpperArm".into()], ..Default::default() };
+        let length = rig.add_motion("swing", walk, &part).expect("walk");
+        assert!((length - 2.0).abs() < 1e-6, "{length}");
+        for t in [0.0, 0.25, 0.45, 1.05, 1.5, 2.0] {
+            let (a, b) = (at(&old, "swing", t, "LeftUpperArm").1, at(&rig, "swing", t, "LeftUpperArm").1);
+            assert!((a - b).len() < 2e-3, "t={t}: {a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn in_place_holds_for_part_of_a_clip() {
+        let dodge = find("kaykit/Dodge_Forward").expect("clip");
+        let cut = MotionOptions { start: dodge.length * 0.7, in_place: true, ..Default::default() };
+        let mut rig = figure(1.0);
+        let length = rig.add_motion("d", dodge, &cut).expect("dodge");
+        rig.add_motion("whole", dodge, &MotionOptions::default()).expect("dodge");
+        let spot = at(&rig, "whole", 0.0, "Hips").0;
+        for t in [0.0, length] {
+            let hips = at(&rig, "d", t, "Hips").0;
+            assert!((hips.x - spot.x).hypot(hips.y - spot.y) < 0.02, "t={t}: {hips:?} {spot:?}");
+        }
     }
 
     #[test]
