@@ -443,6 +443,19 @@ fn bands_skip_clusters_and_still_match_one_thread() {
 }
 
 #[test]
+fn a_see_through_part_before_a_smaller_clustered_one_draws_in_bands() {
+    // The glass is drawn whole and has more corners than the ball after it,
+    // which bands draw cluster by cluster.
+    let mut scene = Scene::new();
+    scene.add_mesh("glass", Some("aside".into()), &sculta_core::primitives::make_icosphere(1.0, 4, 0));
+    scene.mats.last_mut().expect("glass material").alpha = 0.3;
+    scene.add_mesh("ball", None, &sculta_core::primitives::make_sphere(1.0, 48, 24, 0));
+    let s = shot(&SHOT.replace(r#""mover": {"loc": [[1, [0, 0, 0]], [10, [0, 0, 100]]]}"#, r#""aside": {"loc": [0, 1.5, 0]}"#));
+    let one = render_rgb(&s, &scene, 1);
+    assert_eq!(sculta_cine::render_rgb_on(&s, &scene, 1, 4), one);
+}
+
+#[test]
 fn post_split_into_bands_matches_one_thread() {
     let scene = corner_scene();
     // Big enough that bloom, focus blur and tone mapping (with lens effects and grain) are split between threads.

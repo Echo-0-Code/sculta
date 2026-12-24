@@ -1151,6 +1151,9 @@ impl<'a> Renderer<'a> {
                 if vs.len() < n {
                     vs.resize(n, [0.0; 3]);
                     ps.resize(n, [0.0; 3]);
+                }
+                // On its own: a part drawn whole grows `vs` and `ps` but not this.
+                if t.stamp.len() < n {
                     t.stamp.resize(n, 0);
                 }
                 t.pass = t.pass.wrapping_add(1);
