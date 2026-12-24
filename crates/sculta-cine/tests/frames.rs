@@ -933,3 +933,61 @@ fn clips_read_embedded_images_the_right_way_up() {
     assert!(top[0] > 2 * top[2] && bottom[2] > 2 * bottom[0], "red over blue: {still:?}");
     assert_eq!(colours(r#", "clip": {"name": "idle"}"#), still, "a posed model samples the same texels");
 }
+
+#[test]
+fn clips_apply_morph_targets_and_their_weights() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let json = r#"{
+      "width": 96, "height": 96, "fps": 30, "frames": [1, 46],
+      "models": [{"glb": "morph.glb", "clip": {"name": "grow", "loop": false}}],
+      "cameras": [{"start": 1, "lens": 50, "eye": [0, -8, 0], "target": [0, 0, 0]}],
+      "lights": [{"type": "sun", "rot": [45, 0, 0], "energy": 3}]
+    }"#;
+    // The height comes from `tall`, the reach along x from `spike`, one sparse corner.
+    let near = |scene: &Scene, x: f32, z: f32| {
+        let p = &scene.parts[0];
+        assert!((p.hi[0] - x).abs() < 1e-3 && (p.hi[2] - z).abs() < 1e-3, "{:?}, wanted x {x} and z {z}", p.hi);
+    };
+    let s = shot(json);
+    let mut scene = sculta_cine::load_scene(&s, &data).expect("the morphing model loads");
+    near(&scene, 0.5, 0.5);
+    sculta_cine::skin::pose(&mut scene, 30.0, 16.0);
+    near(&scene, 1.0, 1.0);
+    sculta_cine::skin::pose(&mut scene, 30.0, 46.0);
+    near(&scene, 1.5, 1.5);
+    let scene = sculta_cine::load_scene(&s, &data).expect("the morphing model loads");
+    assert_ne!(render_rgb(&s, &scene, 1), render_rgb(&s, &scene, 31));
+    // A looping clip comes round again.
+    let looped = shot(&json.replace(r#""loop": false"#, r#""loop": true"#));
+    let mut scene = sculta_cine::load_scene(&looped, &data).expect("the morphing model loads");
+    sculta_cine::skin::pose(&mut scene, 30.0, 46.0);
+    near(&scene, 1.0, 1.0);
+    // The weights move within the shutter too.
+    let blur = |shutter: f32| shot(&json.replacen('{', &format!(r#"{{"samples": 8, "shutter": {shutter},"#), 1));
+    let scene = sculta_cine::load_scene(&blur(0.0), &data).expect("the morphing model loads");
+    assert_ne!(render_rgb(&blur(0.0), &scene, 16), render_rgb(&blur(1.0), &scene, 16));
+}
+
+#[test]
+fn default_morph_weights_shape_a_model_without_a_clip() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let glb = std::fs::read(data.join("morph.glb")).expect("test data");
+    let len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let text = String::from_utf8(glb[20..20 + len].to_vec()).expect("JSON chunk");
+    // The mesh's default weights, raised from zero: half of `tall`.
+    let mut text = text.replace(r#""weights":[0.0,0.0]"#, r#""weights":[0.5,0.0]"#).into_bytes();
+    assert_eq!(text.len(), len, "the chunk keeps its length");
+    let mut out = glb;
+    out[20..20 + len].swap_with_slice(&mut text);
+    let dir = std::env::temp_dir().join(format!("sculta-cine-morph-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join("shaped.glb"), out).expect("write");
+    let s = shot(
+        r#"{"width": 64, "height": 48, "frames": [1, 1], "models": [{"glb": "shaped.glb"}],
+           "cameras": [{"start": 1, "lens": 50, "eye": [0, -8, 0], "target": [0, 0, 0]}]}"#,
+    );
+    let scene = sculta_cine::load_scene(&s, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let hi = scene.expect("the shaped model loads").parts[0].hi;
+    assert!((hi[2] - 1.0).abs() < 1e-3, "half of `tall` by default: {hi:?}");
+}

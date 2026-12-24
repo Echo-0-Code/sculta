@@ -81,9 +81,6 @@ impl<'a> Glb<'a> {
     /// An accessor's elements as floats (normalised integers scaled to 0..1 or -1..1).
     fn floats(&self, i: usize) -> Result<(Vec<f32>, usize), String> {
         let acc = self.get("accessors", i)?;
-        if acc.get("sparse").is_some() {
-            return Err(format!("accessor {i}: sparse accessors are not read"));
-        }
         let per = match acc["type"].as_str() {
             Some("SCALAR") => 1,
             Some("VEC2") => 2,
@@ -94,19 +91,41 @@ impl<'a> Glb<'a> {
         };
         let count = acc["count"].as_u64().unwrap_or(0) as usize;
         let ty = acc["componentType"].as_u64().unwrap_or(0);
+        let norm = acc["normalized"].as_bool().unwrap_or(false);
+        // Without a buffer view the elements are zeros, to which `sparse` may add some.
+        let mut out = match acc["bufferView"].as_u64() {
+            Some(_) => self.elements(i, acc, count, per, ty, norm)?,
+            None => vec![0.0; count * per],
+        };
+        let sparse = &acc["sparse"];
+        if !sparse.is_null() {
+            let n = sparse["count"].as_u64().unwrap_or(0) as usize;
+            let (at, values) = (&sparse["indices"], &sparse["values"]);
+            let places = self.elements(i, at, n, 1, at["componentType"].as_u64().unwrap_or(0), false)?;
+            let values = self.elements(i, values, n, per, ty, norm)?;
+            for (&place, value) in places.iter().zip(values.chunks_exact(per)) {
+                let k = place as usize * per;
+                out.get_mut(k..k + per).ok_or_else(|| format!("accessor {i}: a sparse index is past the end"))?.copy_from_slice(value);
+            }
+        }
+        Ok((out, per))
+    }
+
+    /// `count` elements of `per` components of type `ty` where `at` (an accessor, or a part
+    /// of its `sparse`) says they are, as floats.
+    fn elements(&self, i: usize, at: &Value, count: usize, per: usize, ty: u64, norm: bool) -> Result<Vec<f32>, String> {
         let size = match ty {
             5120 | 5121 => 1,
             5122 | 5123 => 2,
             5125 | 5126 => 4,
             _ => return Err(format!("accessor {i}: component type {ty} is not read")),
         };
-        let norm = acc["normalized"].as_bool().unwrap_or(false);
-        let Some(vi) = acc["bufferView"].as_u64() else { return Ok((vec![0.0; count * per], per)) };
+        let vi = at["bufferView"].as_u64().ok_or_else(|| format!("accessor {i}: sparse data without a buffer view"))?;
         let view = self.get("bufferViews", vi as usize)?;
         if view["buffer"].as_u64().unwrap_or(0) != 0 {
             return Err(format!("accessor {i}: only the .glb's own buffer is read"));
         }
-        let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let start = view["byteOffset"].as_u64().unwrap_or(0) as usize + at["byteOffset"].as_u64().unwrap_or(0) as usize;
         let stride = view["byteStride"].as_u64().map_or(per * size, |s| s as usize);
         let mut out = Vec::with_capacity(count * per);
         for e in 0..count {
@@ -135,7 +154,7 @@ impl<'a> Glb<'a> {
                 out.push(v);
             }
         }
-        Ok((out, per))
+        Ok(out)
     }
 
     /// The PNG or JPEG bytes of a material's texture (`baseColorTexture` and so on), with
@@ -208,6 +227,94 @@ impl Channel {
     }
 }
 
+/// The animated morph target weights of one node: `per` of them at every key.
+struct Weights {
+    node: usize,
+    times: Vec<f32>,
+    values: Vec<f32>,
+    per: usize,
+    step: bool,
+}
+
+impl Weights {
+    fn at(&self, t: f32) -> Vec<f32> {
+        let n = self.times.len();
+        let k = self.times.partition_point(|&x| x <= t);
+        let key = |k: usize| &self.values[k * self.per..(k + 1) * self.per];
+        if k == 0 {
+            return key(0).to_vec();
+        }
+        if k >= n || self.step {
+            return key(k.min(n) - 1).to_vec();
+        }
+        let (t0, t1) = (self.times[k - 1], self.times[k]);
+        let u = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+        key(k - 1).iter().zip(key(k)).map(|(a, b)| a + (b - a) * u).collect()
+    }
+}
+
+/// What one morph target adds to every corner at full weight (glTF space).
+struct Target {
+    pos: Vec<V3>,
+    /// Zero where the target gives no normals.
+    nrm: Vec<V3>,
+}
+
+/// The morph targets of a part, with the weights it has when no clip moves them.
+#[derive(Clone, Default)]
+struct Morph {
+    targets: Arc<[Target]>,
+    rest: Vec<f32>,
+    /// Per triangle: it has no normals of its own, so its face normal follows the morph.
+    flat: Vec<bool>,
+}
+
+impl Morph {
+    /// Rest corners and normals with `weights` of every target added.
+    fn apply(&self, pos: &[V3], nrm: &[V3], weights: &[f32]) -> (Vec<V3>, Vec<V3>) {
+        let (mut p, mut n) = (pos.to_vec(), nrm.to_vec());
+        let mut turned = vec![false; n.len()];
+        for (target, &w) in self.targets.iter().zip(weights).filter(|(_, &w)| w != 0.0) {
+            for (p, d) in p.iter_mut().zip(&target.pos) {
+                *p = math::add(*p, math::scale(*d, w));
+            }
+            for ((n, d), turned) in n.iter_mut().zip(&target.nrm).zip(&mut turned) {
+                if *d != [0.0; 3] {
+                    *n = math::add(*n, math::scale(*d, w));
+                    *turned = true;
+                }
+            }
+        }
+        for (n, _) in n.iter_mut().zip(turned).filter(|(_, turned)| *turned) {
+            *n = norm(*n);
+        }
+        for ((c, n), _) in p.chunks_exact(3).zip(n.chunks_exact_mut(3)).zip(&self.flat).filter(|(_, &flat)| flat) {
+            n.fill(norm(math::cross(math::sub(c[1], c[0]), math::sub(c[2], c[0]))));
+        }
+        (p, n)
+    }
+}
+
+/// Whether a mesh with morph targets is shaped away from its base by default weights.
+pub(crate) fn has_default_weights(bytes: &[u8]) -> bool {
+    let Ok(g) = Glb::parse(bytes) else { return false };
+    g.json["nodes"].as_array().into_iter().flatten().any(|node| {
+        let Some(mesh) = node["mesh"].as_u64().and_then(|m| g.json["meshes"].get(m as usize)) else { return false };
+        target_count(mesh) > 0 && default_weights(node, mesh).iter().any(|&w| w != 0.0)
+    })
+}
+
+/// How many morph targets the mesh's primitives have.
+fn target_count(mesh: &Value) -> usize {
+    mesh["primitives"].as_array().into_iter().flatten().filter_map(|p| p["targets"].as_array().map(Vec::len)).max().unwrap_or(0)
+}
+
+/// The node's own morph weights, or else its mesh's.
+fn default_weights(node: &Value, mesh: &Value) -> Vec<f32> {
+    let list = node["weights"].as_array().or_else(|| mesh["weights"].as_array());
+    list.into_iter().flatten().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect()
+}
+
 fn slerp(a: [f32; 4], mut b: [f32; 4], u: f32) -> [f32; 4] {
     let mut d: f32 = (0..4).map(|i| a[i] * b[i]).sum();
     if d < 0.0 {
@@ -236,6 +343,7 @@ pub struct Rig {
     /// Parents before children.
     order: Vec<usize>,
     channels: Vec<Channel>,
+    weights: Vec<Weights>,
     duration: f32,
     /// Per skin: its joints and their inverse bind matrices.
     skins: Vec<(Vec<usize>, Vec<M4>)>,
@@ -294,6 +402,7 @@ pub struct Posed {
     nrm: Vec<V3>,
     joints: Vec<[u16; 4]>,
     weights: Vec<[f32; 4]>,
+    morph: Morph,
     /// How speech moves the part, before its rig does.
     pub face: Option<crate::speech::Face>,
 }
@@ -368,6 +477,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
         Some(None) => anims.first(),
     };
     let mut channels = Vec::new();
+    let mut weight_channels = Vec::new();
     let mut duration = 0.0f32;
     if let Some(a) = anim {
         let samplers = a["samplers"].as_array().cloned().unwrap_or_default();
@@ -377,6 +487,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
                 Some("translation") => 0,
                 Some("rotation") => 1,
                 Some("scale") => 2,
+                Some("weights") => 3,
                 _ => continue,
             };
             let s = samplers.get(ch["sampler"].as_u64().unwrap_or(u64::MAX) as usize).ok_or("animation channel without a sampler")?;
@@ -385,6 +496,17 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             let interp = s["interpolation"].as_str().unwrap_or("LINEAR");
             // Cubic splines store in-tangent, value, out-tangent per key: keep the values.
             let (skip, off) = if interp == "CUBICSPLINE" { (3, 1) } else { (1, 0) };
+            if path == 3 {
+                // One scalar per morph target at every key.
+                let per = vals.len() / (times.len() * skip).max(1);
+                if per == 0 || times.is_empty() {
+                    continue;
+                }
+                let values = (0..times.len()).flat_map(|k| &vals[(k * skip + off) * per..][..per]).copied().collect();
+                duration = duration.max(times[times.len() - 1]);
+                weight_channels.push(Weights { node, times, values, per, step: interp == "STEP" });
+                continue;
+            }
             let values: Vec<[f32; 4]> = (0..times.len())
                 .map(|k| {
                     let b = (k * skip + off) * per;
@@ -422,6 +544,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
         fixed,
         order,
         channels,
+        weights: weight_channels,
         duration,
         skins,
         clip: clip.cloned().unwrap_or(ClipRef { name: None, start: None, speed: 1.0, looped: false }),
@@ -484,7 +607,9 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             return Err(format!("node {ni}: skin is not there"));
         }
         let name = node["name"].as_str().or_else(|| mesh["name"].as_str()).map_or_else(|| format!("node{ni}"), str::to_string);
-        let mut posed = Posed { part: scene.parts.len(), rig: Arc::clone(&rig), node: ni, skin, pos: Vec::new(), nrm: Vec::new(), joints: Vec::new(), weights: Vec::new(), face: None };
+        let mut posed = Posed { part: scene.parts.len(), rig: Arc::clone(&rig), node: ni, skin, pos: Vec::new(), nrm: Vec::new(), joints: Vec::new(), weights: Vec::new(), morph: Morph::default(), face: None };
+        let count_targets = target_count(mesh);
+        let mut targets: Vec<Target> = (0..count_targets).map(|_| Target { pos: Vec::new(), nrm: Vec::new() }).collect();
         let (mut uv, mut col, mut tri_mat) = (Vec::new(), Vec::new(), Vec::new());
         // glTF `COLOR_0` is linear already; a mesh that paints some primitives leaves the rest white.
         let painted = mesh["primitives"].as_array().into_iter().flatten().any(|p| p["mode"].as_u64().unwrap_or(4) == 4 && p["attributes"]["COLOR_0"].is_u64());
@@ -504,6 +629,19 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
                 (Some(_), Some(j), Some(w)) => (Some(g.floats(j)?.0), Some(g.floats(w)?.0)),
                 _ => (None, None),
             };
+            // Per target: what it adds to this primitive's positions and normals.
+            let mut moves = Vec::with_capacity(count_targets);
+            for k in 0..count_targets {
+                let read = |key: &str| -> Result<Option<Vec<f32>>, String> {
+                    let Some(a) = prim["targets"][k][key].as_u64() else { return Ok(None) };
+                    let (v, per) = g.floats(a as usize)?;
+                    if per != 3 || v.len() != 3 * count {
+                        return Err(format!("mesh {mi}: morph target {k} does not fit its vertices"));
+                    }
+                    Ok(Some(v))
+                };
+                moves.push((read("POSITION")?, read("NORMAL")?));
+            }
             let idx = match prim["indices"].as_u64() {
                 Some(a) => g.indices(a as usize)?,
                 None => (0..count as u32).collect(),
@@ -515,8 +653,15 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
                 }
                 let c = [0, 1, 2].map(|k| v3(&p, t[k] as usize));
                 let face = norm(math::cross(math::sub(c[1], c[0]), math::sub(c[2], c[0])));
+                if count_targets > 0 {
+                    posed.morph.flat.push(nrm.is_none());
+                }
                 for &i in t {
                     let i = i as usize;
+                    for (target, (dp, dn)) in targets.iter_mut().zip(&moves) {
+                        target.pos.push(dp.as_ref().map_or([0.0; 3], |v| v3(v, i)));
+                        target.nrm.push(dn.as_ref().map_or([0.0; 3], |v| v3(v, i)));
+                    }
                     posed.pos.push(v3(&p, i));
                     posed.nrm.push(nrm.as_ref().map_or(face, |nv| norm(v3(nv, i))));
                     // glTF counts V down from the top; parts hold it upwards, as the importer does.
@@ -545,6 +690,11 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
         }
         if posed.joints.is_empty() {
             posed.skin = None;
+        }
+        if count_targets > 0 {
+            posed.morph.targets = targets.into();
+            posed.morph.rest = default_weights(node, mesh);
+            posed.morph.rest.resize(count_targets, 0.0);
         }
         let ntri = tri_mat.len();
         scene.parts.push(Arc::new(Part {
@@ -580,23 +730,30 @@ fn pose_range(scene: &mut Scene, from: usize, fps: f32, f: f32) {
 
 /// Pose the parts that `posed` names, in `parts`, for frame time `f`.
 pub(crate) fn pose_parts(posed: &[Posed], parts: &mut [Arc<Part>], fps: f32, f: f32) {
-    let mut cache: Vec<(*const Rig, Vec<M4>)> = Vec::new();
+    let mut cache: Vec<(*const Rig, f32, Vec<M4>)> = Vec::new();
     for p in posed {
         let key = Arc::as_ptr(&p.rig);
-        let wi = match cache.iter().position(|(r, _)| *r == key) {
+        let wi = match cache.iter().position(|(r, ..)| *r == key) {
             Some(i) => i,
             None => {
-                cache.push((key, p.rig.worlds(p.rig.time(f, fps))));
+                let t = p.rig.time(f, fps);
+                cache.push((key, t, p.rig.worlds(t)));
                 cache.len() - 1
             }
         };
-        let world = &cache[wi].1;
+        let (t, world) = (cache[wi].1, &cache[wi].2);
         // Copy-on-write: a copy of the scene re-poses its own parts only.
         let part = Arc::make_mut(&mut parts[p.part]);
         part.pos.clear();
         part.nrm.clear();
         let bend = p.face.as_ref().map(|s| s.at(f, fps));
-        let corners = p.pos.iter().zip(&p.nrm).map(|(&q, &n)| bend.as_ref().map_or((q, n), |b| b.apply(q, n)));
+        // Morph targets shape the rest mesh, which speech and then the rig move.
+        let morphed = (!p.morph.targets.is_empty()).then(|| {
+            let weights = p.rig.weights.iter().find(|c| c.node == p.node).map_or_else(|| p.morph.rest.clone(), |c| c.at(t));
+            p.morph.apply(&p.pos, &p.nrm, &weights)
+        });
+        let (pos, nrm) = morphed.as_ref().map_or((&p.pos, &p.nrm), |(pos, nrm)| (pos, nrm));
+        let corners = pos.iter().zip(nrm).map(|(&q, &n)| bend.as_ref().map_or((q, n), |b| b.apply(q, n)));
         match p.skin {
             Some(s) => {
                 let (joints, inv) = &p.rig.skins[s];

@@ -410,12 +410,13 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         let path = root.join(&m.glb);
         let first_mat = scene.mats.len();
         // A model with a clip, or with a mouth that talks, is posed again every frame.
+        // So is one that default morph weights shape, which the plain importer does not read.
         let talking = speech::prefixes(shot, m.group.as_deref());
         let bytes = if m.clip.is_some() || !talking.is_empty() { Some(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?) } else { None };
         let talks = |b: &[u8]| skin::has_node(b, &talking).map_err(|e| format!("{}: {e}", path.display()));
         let posed = match bytes {
-            Some(b) if m.clip.is_some() || talks(&b)? => Some(b),
-            _ => None,
+            Some(b) if m.clip.is_some() || talks(&b)? || skin::has_default_weights(&b) => Some(b),
+            _ => std::fs::read(&path).ok().filter(|b| skin::has_default_weights(b)),
         };
         if let Some(bytes) = posed {
             let start = m.clip.as_ref().and_then(|c| c.start).unwrap_or(shot.frames[0] as f32);
