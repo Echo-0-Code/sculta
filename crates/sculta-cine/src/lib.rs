@@ -2081,13 +2081,17 @@ fn wear_cover(w: &shot::Wear, part: &Part, lp: V3, p: V3, n: V3) -> f32 {
 
 /// Call `f(pixel, [b0, b1, b2, 1/z])` for each pixel centre inside a screen triangle
 /// (`[x, y, 1/z]`, `y` in frame rows) on rows `top..top + h`, with perspective-correct
-/// barycentrics; `pixel` counts from row `top`. Both windings draw.
+/// barycentrics; `pixel` counts from row `top`. Both windings draw. A centre exactly
+/// on an edge shared by two triangles goes to one of them only (the top-left rule),
+/// so a blended surface has no doubled seams.
 fn raster_each(w: usize, top: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f32; 4])) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     if area.abs() < 1e-12 {
         return;
     }
     let inv_area = 1.0 / area;
+    // Wound so that the inside is on the positive side of every edge.
+    let q = if area > 0.0 { p } else { [p[0], p[2], p[1]] };
     let x0 = p.iter().map(|v| v[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
     let x1 = (p.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil() as isize).min(w as isize - 1);
     let y0 = (p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize).max(top);
@@ -2096,16 +2100,28 @@ fn raster_each(w: usize, top: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnM
         return;
     }
     let edge = |a: [f32; 3], c: [f32; 3], x: f32, y: f32| (c[0] - a[0]) * (y - a[1]) - (c[1] - a[1]) * (x - a[0]);
+    // Each edge as a start and a direction, taken from the same end by both triangles
+    // sharing it, so their two answers are exact opposites. A left or top edge (`owns`)
+    // keeps the centres lying on it.
+    let [e0, e1, e2] = [(q[0], q[1]), (q[1], q[2]), (q[2], q[0])].map(|(a, c)| {
+        let owns = c[1] < a[1] || (c[1] == a[1] && c[0] > a[0]);
+        let (from, to, side) = if (c[1], c[0]) < (a[1], a[0]) { (c, a, -1.0) } else { (a, c, 1.0) };
+        (from, side * (to[0] - from[0]), side * (to[1] - from[1]), owns)
+    });
+    let covers = |(a, dx, dy, owns): ([f32; 3], f32, f32, bool), x: f32, y: f32| {
+        let e = dx * (y - a[1]) - dy * (x - a[0]);
+        e > 0.0 || (e == 0.0 && owns)
+    };
     for y in y0..=y1 as usize {
         let py = y as f32 + 0.5;
         for x in x0..=x1 as usize {
             let px = x as f32 + 0.5;
+            if !(covers(e0, px, py) && covers(e1, px, py) && covers(e2, px, py)) {
+                continue;
+            }
             let w0 = edge(p[1], p[2], px, py) * inv_area;
             let w1 = edge(p[2], p[0], px, py) * inv_area;
             let w2 = 1.0 - w0 - w1;
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                continue;
-            }
             let iz = w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2];
             f((y - top) * w + x, [w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz, iz]);
         }
@@ -2298,4 +2314,38 @@ pub fn read_shot(path: &Path) -> Result<(Shot, PathBuf), String> {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let root = shot.root.as_ref().map_or(dir.clone(), |r| dir.join(r));
     Ok((shot, root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::raster_each;
+
+    /// A jittered grid of triangles, both windings, with corners on half pixels so
+    /// that many centres lie exactly on edges: each inside pixel is drawn once.
+    #[test]
+    fn a_mesh_of_triangles_covers_each_pixel_once() {
+        const N: usize = 12;
+        for seed in 0..50usize {
+            let at = |i: usize, j: usize| {
+                // The rim stays straight; corners inside move by up to 1.5 pixels.
+                let wob = |k: usize| if i == 0 || j == 0 || i == N || j == N { 0.0 } else { ((i * 7 + j * 13 + seed * k) % 7) as f32 * 0.5 - 1.5 };
+                [(i * 5) as f32 + 2.5 + wob(3), (j * 5) as f32 + 2.5 + wob(5), 1.0]
+            };
+            let side = N * 5 + 5;
+            let mut hits = vec![0u8; side * side];
+            for i in 0..N {
+                for j in 0..N {
+                    let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                    for tri in [[a, b, c], [a, d, c]] {
+                        raster_each(side, 0, side, tri, |p, _| hits[p] += 1);
+                    }
+                }
+            }
+            for y in 3..N * 5 + 2 {
+                for x in 3..N * 5 + 2 {
+                    assert_eq!(hits[y * side + x], 1, "seed {seed}, pixel ({x}, {y})");
+                }
+            }
+        }
+    }
 }
