@@ -13,7 +13,7 @@ use sculta_core::remesh::bisect_mesh;
 use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 /// Default PhysX / Jolt / UE5 `UCX_` fast-path vertex cap per convex hull.
@@ -182,7 +182,7 @@ fn make_capsule_collider(mesh: &PolyMesh) -> PolyMesh {
 }
 
 fn extract_horizon(faces: &[[usize; 3]], visible: &[bool]) -> Vec<(usize, usize)> {
-    let mut vis_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut vis_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (fi, &[a, b, c]) in faces.iter().enumerate() {
         if visible[fi] {
             vis_edges.insert((a, b));

@@ -16,7 +16,7 @@ use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LodOptions {
@@ -339,7 +339,7 @@ pub fn decimate_hullyeah_qem_guarded(
     let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut quadrics = vec![SymMat4::zero(); nv];
 
-    let mut edge_cnt: HashMap<(usize, usize), usize> = HashMap::with_capacity(nt * 2);
+    let mut edge_cnt: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut init_vol6 = 0.0_f64;
     for (ti, &t) in tris.iter().enumerate() {
         let a = verts[t[0]];

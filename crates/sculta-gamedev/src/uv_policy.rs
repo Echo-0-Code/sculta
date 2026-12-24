@@ -7,7 +7,7 @@
 //!    probability per manifold edge (88.4% accuracy) so charts split cleanly along geometric features.
 
 use sculta_core::math::Vec3;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 pub const MESH_FEATURES: usize = 16;
 pub const EDGE_FEATURES: usize = 12;
@@ -160,7 +160,7 @@ pub struct TriUvContext<'a> {
     pub tris: &'a [[usize; 3]],
     pub normals: &'a [Vec3],
     pub areas: &'a [f64],
-    pub edge_tris: &'a HashMap<(usize, usize), Vec<usize>>,
+    pub edge_tris: &'a BTreeMap<(usize, usize), Vec<usize>>,
     pub bb_min: Vec3,
     pub bb_size: Vec3,
 }
