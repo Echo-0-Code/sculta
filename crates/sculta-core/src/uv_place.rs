@@ -3,6 +3,7 @@
 //!
 //! UV coordinates follow Blender's editor: `(0, 0)` is the bottom left of the image.
 
+use crate::analytic::AnalyticSurface;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use std::f64::consts::PI;
@@ -16,14 +17,18 @@ pub enum Projection {
     Box,
     /// Wrapped around an axis, with the seam at the back.
     Cylinder,
+    /// Longitude and latitude about a centre (equirectangular), with the seam at the back.
+    Sphere,
 }
 
 #[derive(Debug, Clone)]
 pub struct Placement {
     pub projection: Projection,
-    /// Planar: the side looked from (default: where the chosen faces point). Cylinder: the axis
-    /// wrapped around (default Z).
+    /// Planar: the side looked from (default: where the chosen faces point). Cylinder and sphere:
+    /// the axis wrapped around (default Z).
     pub axis: Option<Vec3>,
+    /// Sphere: the centre directions are measured from (default: the part's centre).
+    pub origin: Option<Vec3>,
     /// `[u0, v0, u1, v1]`.
     pub rect: [f64; 4],
     /// Quarter turns counter-clockwise.
@@ -39,6 +44,7 @@ impl Default for Placement {
         Self {
             projection: Projection::Planar,
             axis: None,
+            origin: None,
             rect: [0.0, 0.0, 1.0, 1.0],
             turns: 0,
             flip_u: false,
@@ -68,6 +74,30 @@ fn plane(n: Vec3) -> (Vec3, Vec3) {
     };
     let right = up.cross(n).normalized();
     (right, n.cross(right))
+}
+
+/// The ball a part was made from, if most of its area still lies on one, so cuts do not move the
+/// mapping; otherwise the middle of its bounding box.
+fn ball_centre(mesh: &PolyMesh) -> Vec3 {
+    let mut balls: Vec<(Vec3, f64)> = Vec::new();
+    let mut total = 0.0;
+    for (f, face) in mesh.faces.iter().enumerate() {
+        let area = mesh.face_area(f);
+        total += area;
+        let surface = face.surface.and_then(|s| mesh.surfaces.get(s.id as usize));
+        let Some(&AnalyticSurface::Sphere { center, .. }) = surface else {
+            continue;
+        };
+        match balls.iter_mut().find(|b| (b.0 - center).len() < 1e-9) {
+            Some(ball) => ball.1 += area,
+            None => balls.push((center, area)),
+        }
+    }
+    if let Some(ball) = balls.iter().find(|b| b.1 > total * 0.5) {
+        return ball.0;
+    }
+    let bounds = mesh.aabb();
+    (bounds.min + bounds.max) * 0.5
 }
 
 /// Give the chosen faces UVs inside `place.rect`. Other faces keep theirs.
@@ -114,6 +144,8 @@ pub fn place_uvs(mesh: &mut PolyMesh, faces: &[usize], place: &Placement) -> Res
         (front, pole.cross(front))
     };
 
+    let ball = (place.projection == Projection::Sphere).then(|| place.origin.unwrap_or_else(|| ball_centre(mesh)));
+
     let mut groups: Vec<(usize, Vec<[f64; 2]>)> = Vec::with_capacity(faces.len());
     let mut radius = 0.0;
     for &f in faces {
@@ -143,6 +175,33 @@ pub fn place_uvs(mesh: &mut PolyMesh, faces: &[usize], place: &Placement) -> Res
                     })
                     .collect()
             }
+            Projection::Sphere => {
+                let centre = ball.unwrap_or(centre);
+                // Longitude in turns, or none for a point on the axis.
+                let turn = |p: Vec3| {
+                    let d = p - centre;
+                    let off_axis = (d - pole * d.dot(pole)).len() > 1e-7 * d.len();
+                    off_axis.then(|| d.dot(side).atan2(d.dot(front)) / (2.0 * PI))
+                };
+                let middle = points.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, &p| a + p) * (1.0 / points.len() as f64);
+                let base = turn(middle).unwrap_or(0.0);
+                // Keep a face that straddles the seam in one piece.
+                let turns: Vec<Option<f64>> =
+                    points.iter().map(|&p| turn(p).map(|a| a - (a - base).round())).collect();
+                // A corner on a pole takes the middle longitude of the others.
+                let known = turns.iter().flatten().count();
+                let mean = turns.iter().flatten().sum::<f64>() / known.max(1) as f64;
+                points
+                    .iter()
+                    .zip(turns)
+                    .map(|(&p, around)| {
+                        let d = p - centre;
+                        let up = d.dot(pole);
+                        let latitude = up.atan2((d - pole * up).len());
+                        [around.unwrap_or(mean) * 2.0 * PI, latitude]
+                    })
+                    .collect()
+            }
         };
         groups.push((f, coords));
     }
@@ -166,6 +225,11 @@ pub fn place_uvs(mesh: &mut PolyMesh, faces: &[usize], place: &Placement) -> Res
             hi[i] = hi[i].max(c[i]);
         }
     }
+    // A sphere keeps the whole globe as its range, so a cut or partial one maps like a full one.
+    let globe = place.projection == Projection::Sphere;
+    if globe {
+        (lo, hi) = ([-PI, -PI / 2.0], [PI, PI / 2.0]);
+    }
     let span = [(hi[0] - lo[0]).max(1e-12), (hi[1] - lo[1]).max(1e-12)];
     let odd = place.turns % 2 == 1;
     let turned = if odd { [span[1], span[0]] } else { span };
@@ -182,7 +246,11 @@ pub fn place_uvs(mesh: &mut PolyMesh, faces: &[usize], place: &Placement) -> Res
         mesh.faces[f].uvs = coords
             .iter()
             .map(|c| {
-                let mut s = ((c[0] - lo[0]) / span[0]).clamp(0.0, 1.0);
+                let mut s = (c[0] - lo[0]) / span[0];
+                // Faces across a sphere's seam run past the edge of the rect; clamping would smear.
+                if !globe {
+                    s = s.clamp(0.0, 1.0);
+                }
                 let mut t = ((c[1] - lo[1]) / span[1]).clamp(0.0, 1.0);
                 for _ in 0..place.turns % 4 {
                     (s, t) = (1.0 - t, s);

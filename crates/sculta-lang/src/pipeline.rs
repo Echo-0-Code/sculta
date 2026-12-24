@@ -1103,7 +1103,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "mode", "axis", "path", "corners", "angle", "factor", "subdivs", "amount", "scale", "octaves", "seed",
         ],
         "unwrap" | "uv" => &["angle", "margin", "seams", "islands"],
-        "uv_project" => &["rect", "faces", "project", "axis", "rotate", "flip", "fit"],
+        "uv_project" => &["rect", "faces", "project", "axis", "origin", "rotate", "flip", "fit"],
         "tangents" => &["mode", "origin", "at", "axis"],
         "decal_anchor" | "anchor" => &["name", "size", "at", "origin", "normal", "up", "mode"],
         "vcolor" | "bake_color" => &[
@@ -5365,8 +5365,17 @@ impl<'a> Parser<'a> {
                     None | Some("planar") => Projection::Planar,
                     Some("box") => Projection::Box,
                     Some("cylinder") => Projection::Cylinder,
-                    Some(other) => return Err(format!("{ctx}: project is planar, box or cylinder, not '{other}'")),
+                    Some("sphere") => Projection::Sphere,
+                    Some(other) => {
+                        return Err(format!("{ctx}: project is planar, box, cylinder or sphere, not '{other}'"))
+                    }
                 };
+                if let Some(v) = kw.get("origin") {
+                    if place.projection != Projection::Sphere {
+                        return Err(format!("{ctx}: origin= applies only to project=\"sphere\""));
+                    }
+                    place.origin = Some(v.as_vec3(&ctx)?);
+                }
                 if let Some(a) = text("axis")? {
                     place.axis = Some(match a.as_str() {
                         "x" | "+x" => Vec3::new(1.0, 0.0, 0.0),

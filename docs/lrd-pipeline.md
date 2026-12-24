@@ -124,12 +124,22 @@ wants edges under 6 cm). If the result self-intersects, raise `faces` or thicken
 ```
 crate = box(1,1,1) | uv_project(rect=(0,0,0.5,0.5), faces="front") | uv_project(rect=(0.5,0,1,0.5), faces="top")
 post  = cyl(0.1, 2) | uv_project(rect=(0,0.5,1,1), faces="sides", project="cylinder")
+planet = sphere(1, segs=96, rings=48) | uv_project(project="sphere")
 ```
 
 `uv_project` puts the chosen faces in a rectangle of the texture, with `(0, 0)` at the bottom left.
-`project` is `planar` (default), `box` or `cylinder`; `axis` (`x`, `-x`, `y`, `-y`, `z` or `-z`) picks the side looked from (or the axis
+`project` is `planar` (default), `box`, `cylinder` or `sphere`; `axis` (`x`, `-x`, `y`, `-y`, `z` or `-z`) picks the side looked from (or the axis
 wrapped around); `rotate` turns by degrees, which must be a multiple of 90, `flip` is `"u"`, `"v"` or `"uv"`, and `fit="keep"` keeps proportions.
 Faces are not moved by later calls on other faces.
+
+`project="sphere"` is for a 2:1 equirectangular image: longitude runs across the rectangle with the front
+(-Y) in the middle and the seam at the back, and latitude runs from the `axis` pole at the top of the image
+to the other at the bottom. The mapping is not fitted to the chosen faces, so a cut or partial ball keeps
+the same places. Directions are measured from `origin=`, else from the centre of the ball the part was made
+from (else the middle of its bounding box; give `origin=` for displaced or squashed balls that were cut).
+Faces across the seam stay in one piece and run past the rectangle by up to half a face, which wraps with the
+default `rect` but reaches into the neighbouring cell of an atlas. A face that covers a pole without a corner
+on it (the top of a box) cannot be unwrapped cleanly.
 
 For an automatic unwrap with your own seams, `unwrap(seams=[(x,y,z, nx,ny,nz), ...])` cuts along planes,
 and `unwrap(islands=["top", "sides"])` gives each selection its own chart. Add `angle=` to also cut hard
