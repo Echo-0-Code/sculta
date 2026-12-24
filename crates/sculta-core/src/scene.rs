@@ -1556,6 +1556,14 @@ impl Scene {
         ) {
             (OverlapCheck::Clear, _) => Ok((Some(overlap), Some(OverlapCheck::Clear))),
             (OverlapCheck::Overlap, witness) => {
+                // shell() with an open top leaves uneven triangles, and subsurf moves the two
+                // walls differently over them, so a thinner wall does not help there.
+                let shelled = mesh.faces.iter().any(|f| f.tags.iter().any(|t| t.ends_with("cavity")));
+                let remedy = if shelled {
+                    "; if subsurf() follows shell(), swap them: subsurf(2, crease=true) | shell(t)"
+                } else {
+                    ""
+                };
                 let loc = witness
                     .filter(|p| p.is_finite())
                     .map(|p| {
@@ -1568,7 +1576,7 @@ impl Scene {
                 Err(SceneError::InvariantViolation {
                     part: name.to_string(),
                     reason: format!(
-                        "self-intersecting surface on {kind_label} (faces of one shell pass through each other){loc}"
+                        "self-intersecting surface on {kind_label} (faces of one shell pass through each other){loc}{remedy}"
                     ),
                 })
             }
