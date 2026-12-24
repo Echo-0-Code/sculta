@@ -703,6 +703,7 @@ fn upgrade_1_to_6_fast_sdf_ao_uv_lods_quantize_hull32_pbr_bake_and_batch_tscn() 
 
     let mut q_opts = unq_opts.clone();
     q_opts.quantize = true;
+    q_opts.engine = GameEngine::ThreeJs;
     let q_asset = compile_game_scene(&scene, &q_opts).expect("compile quantized");
     assert!(
         q_asset.glb.len() < unq.glb.len(),
@@ -900,7 +901,8 @@ fn cad_native_fwn_palette_variants_trim_sheet_and_split_kit() {
         .as_array()
         .expect("extensionsUsed");
     assert!(exts_used.iter().any(|v| v == "KHR_materials_variants"));
-    assert!(exts_used.iter().any(|v| v == "KHR_mesh_quantization"));
+    // Godot cannot import quantized meshes, so its preset must not require the extension.
+    assert!(!exts_used.iter().any(|v| v == "KHR_mesh_quantization"));
     assert_eq!(
         pal_glb["extensions"]["KHR_materials_variants"]["variants"]
             .as_array()
@@ -1106,5 +1108,31 @@ fn godot_tscn_ranges_lods_and_keeps_one_set_of_colliders() {
     assert_eq!(
         relative_resource_path(Path::new("a/scenes/x.tscn"), Path::new("a/models/x.glb")),
         "../models/x.glb"
+    );
+}
+
+#[test]
+fn godot_quantize_stays_importable() {
+    let mut scene = Scene::new();
+    eval_script(&mut scene, Dialect::Pipe, "crate = box(1.0, 1.0, 1.0)").expect("eval crate");
+    let mut opts = CompileOptions::for_engine(GameEngine::Godot, "crate");
+    opts.quantize = true;
+    opts.lod_ratios = vec![0.5];
+    let asset = compile_game_scene(&scene, &opts).expect("compile godot quantized");
+    let json = parse_glb_json(&asset.glb);
+    assert!(json["extensionsRequired"].is_null());
+    assert!(!asset.report.quantized);
+    let prim = &json["meshes"][0]["primitives"][0];
+    for name in ["POSITION", "NORMAL", "TANGENT"] {
+        let acc = prim["attributes"][name].as_u64().expect("attribute") as usize;
+        assert_eq!(json["accessors"][acc]["componentType"].as_u64(), Some(5126), "{name}");
+    }
+
+    opts.engine = GameEngine::ThreeJs;
+    let asset = compile_game_scene(&scene, &opts).expect("compile threejs quantized");
+    assert!(asset.report.quantized);
+    assert_eq!(
+        parse_glb_json(&asset.glb)["extensionsRequired"][0].as_str(),
+        Some("KHR_mesh_quantization")
     );
 }
