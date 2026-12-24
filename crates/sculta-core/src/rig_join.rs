@@ -270,6 +270,8 @@ pub(crate) struct PartOrder {
     first: Vec<Option<u32>>,
     alone: Vec<([f32; 3], [f32; 3])>,
     targets: Vec<Target>,
+    /// Loaded weights: of the separate part, then of the unwrapped one.
+    pub(crate) loaded: Option<[(Vec<u16>, Vec<f32>); 2]>,
 }
 
 impl PartOrder {
@@ -295,7 +297,7 @@ impl PartOrder {
             }
         }
         let alone = alone.iter().flat_map(|p| p.positions.iter().copied().zip(p.normals.iter().copied())).collect();
-        Self { first, alone, targets }
+        Self { first, alone, targets, loaded: None }
     }
 }
 
@@ -407,9 +409,17 @@ fn reorder(
         if place.len() + order.first.len() != *end {
             return Err(format!("game-ready: part '{name}' was written with another vertex count than planned"));
         }
+        if let Some([_, (joints, w)]) = &order.loaded {
+            m.joints[place.len() * 4..end * 4].copy_from_slice(joints);
+            m.weights[place.len() * 4..end * 4].copy_from_slice(w);
+        }
         // Vertices of the separate part that no triangle uses still hold their number.
         let positions: Vec<[f32; 3]> = order.alone.iter().map(|v| v.0).collect();
-        if let Some((joints, w)) = weights(name, &positions)? {
+        let own = match &order.loaded {
+            Some([alone, _]) => Some(alone.clone()),
+            None => weights(name, &positions)?,
+        };
+        if let Some((joints, w)) = own {
             out.joints[base * 4..][..joints.len()].copy_from_slice(&joints);
             out.weights[base * 4..][..w.len()].copy_from_slice(&w);
         }

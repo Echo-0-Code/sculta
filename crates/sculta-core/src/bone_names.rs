@@ -143,11 +143,15 @@ impl Renaming {
         }
         for clip in out.anims.values_mut() {
             clip.tracks = self.keys(&clip.tracks);
+            clip.loaded = self.keys(&clip.loaded);
         }
         for brush in &mut out.weights {
             brush.bone = self.of(&brush.bone);
         }
         out.limits = self.keys(&out.limits);
+        for skin in out.loaded_skins.values_mut() {
+            std::sync::Arc::make_mut(skin).bones.iter_mut().for_each(|b| *b = self.of(b));
+        }
         for spring in &mut out.springs {
             for key in ["root", "end"] {
                 if let Some(bone) = spring.get(key).and_then(|v| v.as_str()).map(|b| self.of(b)) {
@@ -532,6 +536,7 @@ mod tests {
                 parent: if i == 0 { String::new() } else { names[i - 1].into() },
                 head: [0.0, 0.0, i as f64],
                 tail: [0.0, 0.0, i as f64 + 1.0],
+                rest: None,
             });
         }
         rig

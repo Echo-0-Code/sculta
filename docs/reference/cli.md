@@ -155,6 +155,31 @@ sculta eval --rigged --game-ready --atlas-size 1024 --roughness-map -o humanoid.
 
 `marker("RacketGrip", at=(x,y,z), rot=(rx,ry,rz), bone="RightHand")` in the script adds an attachment point: an empty node parented to the bone, with or without `--game-ready`. `at` and `rot` are given in model space for the rest pose. A bone that is not in the rig is an error.
 
+### Editing a rigged GLB
+
+`load_rig("hero.glb")` loads a character that already has a skeleton: its parts as `load_scene` would, plus the bones,
+rest pose, skin weights and animation clips. Written again with `--rigged` and nothing changed, bones, hierarchy, rest
+transforms and clip keys are the numbers of the file, and every vertex keeps its weights.
+
+```
+load_rig("hero.glb")
+bone("LeftUpTwist", "LeftUpLeg", (0.1, 0, 0.45), (0.1, 0, 0.35))
+weight("legs", "LeftUpTwist", (0.1, 0, 0.4), 0.08, strength=0.6)
+marker("Hat", at=(0, 0, 1.6), bone="Head")
+```
+
+- Most game characters are not closed solids, which `sculta` refuses by default: add `--no-strict`.
+- It comes before the first `bone(...)`, and after the unit is set.
+- `bone(...)` adds a bone, or moves the head and tail of a loaded one: its children stay where they are, and the clips
+  are adjusted for the new joint. A loaded bone keeps its parent.
+- `weight(...)` paints over the loaded weights, `bind(...)` replaces those of one part. Sculpting a part so that its
+  faces change gives each vertex the weights of the nearest point on the loaded surface.
+- `key("walk", t, "Head", ...)` on a loaded clip replaces the keys of that bone and leaves the other bones alone.
+- `load_rig("hero.glb", parts=false)` takes only the skeleton, weights and clips, for parts with the same names that
+  are in the scene already.
+- Limits: four bones per vertex (the strongest are kept), morph targets and the clips of nodes that are not bones are
+  left out with a warning. Bone scale keys are written back but not shown in previews. Vertex normals are computed again.
+
 ### Shapes (morph targets)
 
 ```

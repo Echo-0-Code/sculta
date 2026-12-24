@@ -210,6 +210,8 @@ It joins the bound parts and bakes their colours into one atlas of up to 2048 px
   `--bone-names godot`; the same flag names bones for Unity, Unreal, Blender and Mixamo ([details](reference/cli.md#bone-names)).
 - `shape("smile", "head", ...)` adds a morph target and `key("talk", 0.4, "smile", 1)` animates it
   ([details](reference/cli.md#shapes-morph-targets)).
+- `load_rig("hero.glb")` starts from a character that is rigged already
+  ([details](reference/cli.md#editing-a-rigged-glb)).
 - Spring bones cannot be stored in glTF. Declare them with
   `spring("Tail1", "Tail3", stiffness=1.2, drag=0.3)`, whose arguments are bone names (or `springs` in the JSON); they are written to
   `model.glb.springs.json`. Copy `tools/lrd/springs.gd` into the game and call `apply(instance, path)`. Each bone also gets a capsule in `model.glb.hitboxes.json`, plus a body capsule; copy `tools/lrd/hitboxes.gd` and call `apply(model, path)` to get the `Area3D`s.
