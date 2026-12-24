@@ -76,6 +76,14 @@ fn print_help() {
     );
 }
 
+fn warn_godot_quantize(engine: GameEngine, quantize: bool) {
+    if quantize && engine == GameEngine::Godot {
+        eprintln!(
+            "warning: Godot cannot import KHR_mesh_quantization; --quantize only packs UVs and vertex colours"
+        );
+    }
+}
+
 fn parse_ratios_csv(raw: &str) -> Result<Vec<f64>, String> {
     let mut out = Vec::new();
     for tok in raw.split(',') {
@@ -627,6 +635,7 @@ fn run_compile(args: &[String]) -> ExitCode {
     }
     opts.bake_maps_res = bake_maps_res;
     opts.quantize = quantize;
+    warn_godot_quantize(engine, quantize);
     opts.unlit = unlit;
     opts.weighted_normals = weighted_normals;
     opts.weighted_normal_power = weighted_normal_power;
@@ -1183,6 +1192,7 @@ fn run_batch(args: &[String]) -> ExitCode {
     inputs.sort();
     let mut tpl = CompileOptions::for_engine(engine, "asset");
     tpl.quantize = quantize;
+    warn_godot_quantize(engine, quantize);
     tpl.bake_maps_res = bake_maps_res;
 
     let report = match batch_compile_paths(
@@ -1425,6 +1435,7 @@ fn run_split(args: &[String]) -> ExitCode {
     tpl.trim_sheet = trim_sheet;
     tpl.weighted_normals = weighted_normals;
     tpl.quantize = quantize;
+    warn_godot_quantize(engine, quantize);
     tpl.lod_ratios = lods;
     if let Some(co) = collider_override {
         tpl.collider = co;

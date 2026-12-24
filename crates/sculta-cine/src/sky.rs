@@ -37,6 +37,24 @@ pub fn decode_image(bytes: &[u8], linear: bool) -> Result<Image, String> {
     Ok(Image { w, h, px })
 }
 
+/// An image that is not opaque throughout, as its colour premultiplied by alpha
+/// (so filtering never bleeds the colour of see-through texels) and its alpha in
+/// all three channels. `None` when every texel is opaque.
+pub(crate) fn decode_cutout(bytes: &[u8], linear: bool) -> Result<Option<(Image, Image)>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.into_rgba8();
+    if img.pixels().all(|p| p[3] == 255) {
+        return Ok(None);
+    }
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let lut = |v: u8| {
+        let c = v as f32 / 255.0;
+        if linear { c } else { srgb_to_linear(c) }
+    };
+    let alpha: Vec<V3> = img.pixels().map(|p| [p[3] as f32 / 255.0; 3]).collect();
+    let px = img.pixels().zip(&alpha).map(|(p, a)| [lut(p[0]) * a[0], lut(p[1]) * a[0], lut(p[2]) * a[0]]).collect();
+    Ok(Some((Image { w, h, px }, Image { w, h, px: alpha })))
+}
+
 pub fn read_png(path: &Path, linear: bool) -> Result<Image, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut dec = png::Decoder::new(std::io::BufReader::new(file));

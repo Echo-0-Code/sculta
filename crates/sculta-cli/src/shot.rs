@@ -8,7 +8,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut range = None;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut timings = false;
-    let (mut changed, mut draft, mut nearest) = (false, false, false);
+    let (mut changed, mut draft, mut nearest, mut ps1) = (false, false, false, false);
     let mut compare = None;
     let mut audio = None;
     let mut i = 0;
@@ -35,6 +35,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--changed" => changed = true,
             "--draft" => draft = true,
             "--nearest" => nearest = true,
+            "--ps1" => ps1 = true,
             "--compare" => {
                 compare = Some(value(i)?);
                 i += 1;
@@ -45,11 +46,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let shot_path = shot_path.ok_or(
-        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--timings] [--audio MIX.wav] [--compare REF_%04d.png]",
+        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--ps1] [--timings] [--audio MIX.wav] [--compare REF_%04d.png]",
     )?;
     let out = out.ok_or("--out PATTERN is required, e.g. -o frames/f_%04d.png")?;
     let t0 = Instant::now();
-    let (mut shot, root) = sculta_cine::read_shot(Path::new(&shot_path))?;
+    let (mut shot, root) = sculta_cine::read_shot_styled(Path::new(&shot_path), ps1)?;
     if draft {
         // Quick look checks: two sub-frames and coarse shadows.
         shot.samples = shot.samples.min(2);

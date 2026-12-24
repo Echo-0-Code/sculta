@@ -100,10 +100,10 @@ fn list_concatenation_works_for_numbers_and_meshes() {
     );
     assert_eq!(err("v = [1] - [2]"), "line 1: arithmetic: expected number");
 
-    let e_cap = err("a = [i for i in range(300)]\nb = [i for i in range(300)]\nc = a + b");
-    assert!(e_cap.contains("exceeds limit (512)"), "e_cap={e_cap}");
-    let e_cap2 = err("c = [i for i in range(512)] + [1]");
-    assert!(e_cap2.contains("exceeds limit (512)"), "e_cap2={e_cap2}");
+    let e_cap = err("a = [i for i in range(6000)]\nb = [i for i in range(6000)]\nc = a + b");
+    assert!(e_cap.contains("exceeds limit (10000)"), "e_cap={e_cap}");
+    let e_cap2 = err("c = [i for i in range(10000)] + [1]");
+    assert!(e_cap2.contains("exceeds limit (10000)"), "e_cap2={e_cap2}");
 }
 
 #[test]
@@ -149,9 +149,9 @@ fn list_comprehension_iterates_arbitrary_lists() {
         "e_num={e_num}"
     );
 
-    let big_lit = format!("[{}]", vec!["0"; 513].join(", "));
+    let big_lit = format!("[{}]", vec!["0"; 10_001].join(", "));
     let e_len = err(&format!("xs = [x for x in {big_lit}]"));
-    assert!(e_len.contains("exceeds limit (512)"), "e_len={e_len}");
+    assert!(e_len.contains("exceeds limit (10000)"), "e_len={e_len}");
 }
 
 #[test]

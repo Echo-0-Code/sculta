@@ -124,12 +124,22 @@ wants edges under 6 cm). If the result self-intersects, raise `faces` or thicken
 ```
 crate = box(1,1,1) | uv_project(rect=(0,0,0.5,0.5), faces="front") | uv_project(rect=(0.5,0,1,0.5), faces="top")
 post  = cyl(0.1, 2) | uv_project(rect=(0,0.5,1,1), faces="sides", project="cylinder")
+planet = sphere(1, segs=96, rings=48) | uv_project(project="sphere")
 ```
 
 `uv_project` puts the chosen faces in a rectangle of the texture, with `(0, 0)` at the bottom left.
-`project` is `planar` (default), `box` or `cylinder`; `axis` (`x`, `-x`, `y`, `-y`, `z` or `-z`) picks the side looked from (or the axis
+`project` is `planar` (default), `box`, `cylinder` or `sphere`; `axis` (`x`, `-x`, `y`, `-y`, `z` or `-z`) picks the side looked from (or the axis
 wrapped around); `rotate` turns by degrees, which must be a multiple of 90, `flip` is `"u"`, `"v"` or `"uv"`, and `fit="keep"` keeps proportions.
 Faces are not moved by later calls on other faces.
+
+`project="sphere"` is for a 2:1 equirectangular image: longitude runs across the rectangle with the front
+(-Y) in the middle and the seam at the back, and latitude runs from the `axis` pole at the top of the image
+to the other at the bottom. The mapping is not fitted to the chosen faces, so a cut or partial ball keeps
+the same places. Directions are measured from `origin=`, else from the centre of the ball the part was made
+from (else the middle of its bounding box; give `origin=` for displaced or squashed balls that were cut).
+Faces across the seam stay in one piece and run past the rectangle by up to half a face, which wraps with the
+default `rect` but reaches into the neighbouring cell of an atlas. A face that covers a pole without a corner
+on it (the top of a box) cannot be unwrapped cleanly.
 
 For an automatic unwrap with your own seams, `unwrap(seams=[(x,y,z, nx,ny,nz), ...])` cuts along planes,
 and `unwrap(islands=["top", "sides"])` gives each selection its own chart. Add `angle=` to also cut hard
@@ -207,6 +217,8 @@ It joins the bound parts and bakes their colours into one atlas of up to 2048 px
   torsos). A part with no `bind` is written as a static mesh and listed in a note.
 - Joints sit at each bone's `head` with no rest rotation, on the model's axes, so the engine moves exactly
   like the posed preview. Bone tails only steer weighting.
+- `bone(..., orient=true)` gives that one joint a rest turn with +Y from `head` to `tail`, so an engine can aim it
+  (Godot's `LookAtModifier3D` with `forward_axis` +Y). The motion does not change. Script rigs only.
 - For humanoids use the `SkeletonProfileHumanoid` bone names so Godot can retarget clips onto them, or export with
   `--bone-names godot`; the same flag names bones for Unity, Unreal, Blender and Mixamo ([details](reference/cli.md#bone-names)).
 - `shape("smile", "head", ...)` adds a morph target and `key("talk", 0.4, "smile", 1)` animates it
@@ -283,6 +295,18 @@ coordinates. `bend` says where the elbow or knee points; a limb already bent at 
 Pose the bones above the limb first. `chain=5` solves that many bones at once (tails,
 tentacles, spines), with `bend` setting which way the middle arches. A target out of range is an error. A clip meets the target at its
 keys and interpolates angles between them, so add keys where a foot must stay planted.
+
+`aim=` and `up=` also turn the bone after the solved one (a hand, a foot), so a grip gets a position
+and an orientation. Both are world directions: `aim` is where the bone points head to tail (the
+fingers), `up` where its upper side faces (on a T-posed or forward-held arm, the back of the hand). At rest that side is +Z made square to
+the bone, or -Y (the front) for a bone within 10 degrees of vertical. `up` need not be square to `aim`
+but cannot be parallel to it. `aim` alone turns the hand the shortest way from where the arm carries it;
+`up` alone only rolls it. The solved bone needs exactly one child bone, and a `limit` on that child wins.
+
+```
+bone("HandR", "ElbowR", (-0.26, 0, 0.82), (-0.26, 0, 0.73))   # hangs down: its "up" side is the front
+reach("grab", "ElbowR", (-0.2, -0.45, 1.20), bend=(-1, 0, -1), aim=(0, -1, 0), up=(-1, 0, 0))
+```
 
 A rotation turns the bone about its `head` on the model's own axes (Euler XYZ, the same as `rot()`), and a child follows
 its parent. A six-number tuple `(rx, ry, rz, ox, oy, oz)` also offsets the bone. Clip keys are interpolated linearly and

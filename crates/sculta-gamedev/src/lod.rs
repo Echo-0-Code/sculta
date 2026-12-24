@@ -16,7 +16,7 @@ use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LodOptions {
@@ -270,6 +270,25 @@ fn signed_tet6(a: Vec3, b: Vec3, c: Vec3) -> f64 {
     a.dot(b.cross(c))
 }
 
+/// Label every vertex with a representative of the connected piece it belongs to.
+fn connected_pieces(nv: usize, tris: &[[usize; 3]]) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..nv).collect();
+    for t in tris {
+        for &v in &t[1..] {
+            let (a, b) = (root(&mut parent, t[0]), root(&mut parent, v));
+            parent[b] = a;
+        }
+    }
+    (0..nv).map(|i| root(&mut parent, i)).collect()
+}
+
 /// Feature-preserving Garland-Heckbert QEM edge-collapse decimator guided by Hullyeah's
 /// compiled-in `int8` QEM Feature-Preservation MLP (`qem_policy.rs`).
 pub fn decimate_hullyeah_qem(mesh: &PolyMesh, target_tris: usize) -> Result<PolyMesh> {
@@ -320,7 +339,7 @@ pub fn decimate_hullyeah_qem_guarded(
     let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut quadrics = vec![SymMat4::zero(); nv];
 
-    let mut edge_cnt: HashMap<(usize, usize), usize> = HashMap::with_capacity(nt * 2);
+    let mut edge_cnt: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut init_vol6 = 0.0_f64;
     for (ti, &t) in tris.iter().enumerate() {
         let a = verts[t[0]];
@@ -347,6 +366,30 @@ pub fn decimate_hullyeah_qem_guarded(
     }
     let mut cur_vol6 = init_vol6;
     let init_vol6_abs = init_vol6.abs();
+
+    // The same guard per closed piece: a thin leg can vanish without moving the total by much.
+    let piece = connected_pieces(nv, &tris);
+    let mut piece_open = vec![false; nv];
+    for (&(u, _), &cnt) in &edge_cnt {
+        if cnt == 1 {
+            piece_open[piece[u]] = true;
+        }
+    }
+    let mut piece_init_vol6 = vec![0.0_f64; nv];
+    for &t in &tris {
+        piece_init_vol6[piece[t[0]]] += signed_tet6(verts[t[0]], verts[t[1]], verts[t[2]]);
+    }
+    let mut piece_cur_vol6 = piece_init_vol6.clone();
+    // Each piece stops at its own share, so parts that cannot shrink do not starve the others.
+    let mut piece_tris = vec![0_usize; nv];
+    for t in &tris {
+        piece_tris[piece[t[0]]] += 1;
+    }
+    let share = target_tris as f64 / nt as f64;
+    let piece_floor: Vec<usize> = piece_tris
+        .iter()
+        .map(|&n| (n as f64 * share).round() as usize)
+        .collect();
 
     // Detect material-seam vertices
     let mut is_mat_seam = vec![false; nv];
@@ -435,6 +478,9 @@ pub fn decimate_hullyeah_qem_guarded(
         if cand.ver_u != vert_ver[u] || cand.ver_v != vert_ver[v] {
             continue;
         }
+        if piece_tris[piece[u]] <= piece_floor[piece[u]] {
+            continue;
+        }
 
         // Exact link-condition manifold check
         let mut u_nbrs: HashSet<usize> = HashSet::new();
@@ -517,12 +563,16 @@ pub fn decimate_hullyeah_qem_guarded(
 
         // Volume-drift stop guard: reject collapses that collapse doorways/silhouettes on low-poly meshes
         let next_vol6 = cur_vol6 + (local_vol6_after - local_vol6_before);
+        let pc = piece[u];
+        let next_piece_vol6 = piece_cur_vol6[pc] + (local_vol6_after - local_vol6_before);
         if let Some(max_pct) = max_vol_err_pct {
-            if init_vol6_abs > 1e-12 {
-                let err_pct = ((next_vol6.abs() - init_vol6_abs).abs() / init_vol6_abs) * 100.0;
-                if err_pct > max_pct {
-                    continue;
-                }
+            let drifted = |next: f64, init: f64| {
+                init.abs() > 1e-12 && (next.abs() - init.abs()).abs() / init.abs() * 100.0 > max_pct
+            };
+            if drifted(next_vol6, init_vol6_abs)
+                || (!piece_open[pc] && drifted(next_piece_vol6, piece_init_vol6[pc]))
+            {
+                continue;
             }
         }
 
@@ -590,6 +640,7 @@ pub fn decimate_hullyeah_qem_guarded(
 
         // Commit collapse v -> u at cand.pos
         cur_vol6 = next_vol6;
+        piece_cur_vol6[pc] = next_piece_vol6;
         verts[u] = cand.pos;
         quadrics[u] = quadrics[u].add(&quadrics[v]);
         is_boundary_vert[u] = is_boundary_vert[u] || is_boundary_vert[v];
@@ -602,6 +653,7 @@ pub fn decimate_hullyeah_qem_guarded(
             if tri_alive[ti] {
                 tri_alive[ti] = false;
                 alive_tris -= 1;
+                piece_tris[pc] -= 1;
             }
         }
 
@@ -621,6 +673,7 @@ pub fn decimate_hullyeah_qem_guarded(
             {
                 tri_alive[ti] = false;
                 alive_tris -= 1;
+                piece_tris[pc] -= 1;
             } else {
                 vert_tris[u].push(ti);
             }

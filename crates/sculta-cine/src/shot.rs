@@ -76,6 +76,15 @@ pub struct Shot {
     /// Lines that characters say: each moves mouth and jaw parts over time.
     #[serde(default)]
     pub speech: Vec<Speech>,
+    /// `ps1` for the PS1 look; load such a shot with [`crate::ps1::parse`] or [`crate::read_shot`].
+    #[serde(default)]
+    pub style: Option<String>,
+    /// Settings of the PS1 look, used when `style` or `--ps1` turns it on.
+    #[serde(default)]
+    pub ps1: Option<crate::ps1::Ps1>,
+    /// The look as set up by [`crate::ps1::parse`].
+    #[serde(skip)]
+    pub retro: Option<crate::ps1::Retro>,
 }
 
 /// A spoken line and the parts it moves.
@@ -345,6 +354,9 @@ pub struct Textures {
     /// Multiply in the `ambientOcclusion` map too.
     #[serde(default)]
     pub ao: bool,
+    /// Glow with the `emissive` map (sRGB), times the material's emissive strength.
+    #[serde(default)]
+    pub emissive: bool,
 }
 
 fn tex_pattern() -> String {
@@ -445,6 +457,13 @@ pub struct MatOverride {
     pub metallic: Option<f32>,
     #[serde(default)]
     pub alpha: Option<f32>,
+    /// `"opaque"`, `"mask"` or `"blend"`: how the base colour image's alpha is
+    /// used, in place of the model's `alphaMode`.
+    #[serde(default)]
+    pub alpha_mode: Option<String>,
+    /// In `mask` mode, the image alpha below which there is a hole.
+    #[serde(default)]
+    pub alpha_cutoff: Option<f32>,
     /// Linear emissive colour.
     #[serde(default)]
     pub emissive: Option<V3>,
@@ -1061,6 +1080,9 @@ impl Shot {
         if !(1..=8192).contains(&self.width) || !(1..=8192).contains(&self.height) {
             return Err("width and height must each be in 1..=8192".into());
         }
+        if self.style.is_some() && self.retro.is_none() {
+            return Err("a shot with a style must be loaded with ps1::parse or read_shot".into());
+        }
         if self.frames[1] < self.frames[0] {
             return Err("frames must be [first, last] with last >= first".into());
         }
@@ -1078,6 +1100,12 @@ impl Shot {
             }
         }
         for (name, m) in &self.materials {
+            if m.alpha_mode.as_deref().is_some_and(|v| !matches!(v, "opaque" | "mask" | "blend")) {
+                return Err(format!("material {name}: alpha_mode must be opaque|mask|blend"));
+            }
+            if m.alpha_cutoff.is_some_and(|c| !(0.0..=1.0).contains(&c)) {
+                return Err(format!("material {name}: alpha_cutoff must be in 0..=1"));
+            }
             if let Some(pr) = &m.procedural {
                 if !matches!(pr.pattern.as_str(), "noise" | "bands" | "cells") || !matches!(pr.axis.as_str(), "x" | "y" | "z") {
                     return Err(format!("material {name}: procedural pattern must be noise|bands|cells and axis x|y|z"));

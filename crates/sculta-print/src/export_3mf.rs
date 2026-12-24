@@ -790,6 +790,28 @@ fn rgba_u8(c: [f32; 4]) -> [u8; 4] {
     ]
 }
 
+/// True when every edge of `faces` is matched by one running the other way.
+fn is_closed_shell(mesh: &PolyMesh, faces: &[usize]) -> bool {
+    let mut open: HashMap<(usize, usize), isize> = HashMap::new();
+    for &fi in faces {
+        let verts = &mesh.faces[fi].verts;
+        for (i, &a) in verts.iter().enumerate() {
+            let b = verts[(i + 1) % verts.len()];
+            *open.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+        }
+    }
+    open.values().all(|&n| n == 0)
+}
+
+/// Bambu/Orca `paint_color` and PrusaSlicer `mmu_segmentation` code for a whole triangle.
+fn paint_code(extruder_1based: usize) -> Option<String> {
+    match extruder_1based {
+        n @ 1..=2 => Some(format!("{:X}", n * 4)),
+        n @ 3..=16 => Some(format!("{:X}C", n - 3)),
+        _ => None,
+    }
+}
+
 struct SubMeshInfo {
     sub_obj_id: usize,
     name: String,
@@ -873,6 +895,7 @@ fn export_3mf_parts(
     // Step 2: Build 3D/3dmodel.model XML with <basematerials id="1">, <m:colorgroup id="2">,
     // per-mat_id compacted sub-meshes, and parent assembly <components>.
     let mut model_xml = String::with_capacity(4096);
+    let mut painted = false;
     model_xml.push_str(
         r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/05"><metadata name="Application">sculta-print</metadata><resources>"#,
     );
@@ -921,10 +944,33 @@ fn export_3mf_parts(
         let mut tri_offset = 0usize;
         let is_mod = options.modifier_parts.iter().any(|m| m == part_name);
 
+        // A 3MF object must be a closed solid. Keep one object per material only when each
+        // material's faces close up on their own; otherwise keep the part whole and give the
+        // other materials to individual triangles.
+        let split = groups.len() == 1 || groups.values().all(|g| is_closed_shell(mesh, g));
+        let mut face_slot = vec![0usize; mesh.faces.len()];
         for (&slot, face_indices) in groups {
+            for &fi in face_indices {
+                face_slot[fi] = slot;
+            }
+        }
+        let batches: Vec<(usize, Vec<usize>)> = if split {
+            groups.iter().map(|(&s, g)| (s, g.clone())).collect()
+        } else {
+            let area = |g: &[usize]| g.iter().map(|&fi| mesh.face_area(fi)).sum::<f64>();
+            let base = groups
+                .iter()
+                .max_by(|a, b| area(a.1).total_cmp(&area(b.1)))
+                .map_or(0, |(&s, _)| s);
+            vec![(base, (0..mesh.faces.len()).collect())]
+        };
+
+        for (slot, face_indices) in &batches {
+            let slot = *slot;
+            let extruder = (slot % max_slots) + 1;
             let mut remap = vec![usize::MAX; mesh.verts.len()];
             let mut sub_verts: Vec<Vec3> = Vec::new();
-            let mut sub_tris: Vec<[usize; 3]> = Vec::new();
+            let mut sub_tris: Vec<([usize; 3], usize)> = Vec::new();
 
             for &fi in face_indices {
                 for [a, b, c] in mesh.triangulate_face(fi) {
@@ -938,7 +984,7 @@ fn export_3mf_parts(
                     let ra = map_v(a);
                     let rb = map_v(b);
                     let rc = map_v(c);
-                    sub_tris.push([ra, rb, rc]);
+                    sub_tris.push(([ra, rb, rc], face_slot[fi]));
                 }
             }
             if sub_tris.is_empty() {
@@ -960,11 +1006,20 @@ fn export_3mf_parts(
                 );
             }
             model_xml.push_str("</vertices><triangles>");
-            for [a, b, c] in &sub_tris {
-                let _ = write!(
-                    model_xml,
-                    r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#
-                );
+            for &([a, b, c], tri_slot) in &sub_tris {
+                let _ = write!(model_xml, r#"<triangle v1="{a}" v2="{b}" v3="{c}""#);
+                if tri_slot != slot {
+                    let _ = write!(model_xml, r#" pid="1" p1="{tri_slot}""#);
+                    let tri_extruder = (tri_slot % max_slots) + 1;
+                    if let Some(code) = paint_code(tri_extruder).filter(|_| tri_extruder != extruder) {
+                        painted = true;
+                        let _ = write!(
+                            model_xml,
+                            r#" paint_color="{code}" slic3rpe:mmu_segmentation="{code}""#
+                        );
+                    }
+                }
+                model_xml.push_str("/>");
             }
             model_xml.push_str("</triangles></mesh></object>");
 
@@ -972,7 +1027,7 @@ fn export_3mf_parts(
             submeshes.push(SubMeshInfo {
                 sub_obj_id,
                 name: format!("{part_name}_slot{}", slot + 1),
-                extruder_1based: (slot % max_slots) + 1,
+                extruder_1based: extruder,
                 tri_start: tri_offset,
                 tri_end: tri_offset + tri_count - 1,
                 is_modifier: is_mod,
@@ -1017,6 +1072,13 @@ fn export_3mf_parts(
         let _ = write!(model_xml, r#"<item objectid="{}"/>"#, asm.asm_obj_id);
     }
     model_xml.push_str("</build></model>");
+    if painted {
+        model_xml = model_xml.replacen(
+            " xmlns:m=",
+            r#" xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06" xmlns:m="#,
+            1,
+        );
+    }
 
     // Step 3: OPC [Content_Types].xml & _rels/.rels
     let content_types = concat!(
@@ -1727,18 +1789,20 @@ pub(crate) mod tests {
         assert!(model.contains("base &amp; mat"));
         assert!(model.contains("top &lt;accent&gt;"));
         assert!(model.contains(r#"pindex="0""#));
-        assert!(model.contains(r#"pindex="1""#));
         assert!(model.contains("<components>"));
+        // The top face alone is not a solid: the box stays one object, its top triangles painted.
+        assert_eq!(model.matches("<mesh>").count(), 1);
+        let top = r#"pid="1" p1="1" paint_color="8" slic3rpe:mmu_segmentation="8"/>"#;
+        assert_eq!(model.matches(top).count(), 2, "{model}");
+        assert!(model.contains("xmlns:slic3rpe="));
 
         let ms = std::str::from_utf8(&entries["Metadata/model_settings.config"].data).unwrap();
         assert!(ms.contains(r#"key="extruder" value="1""#));
-        assert!(ms.contains(r#"key="extruder" value="2""#));
         assert!(ms.contains("subtype=\"normal_part\""));
 
         let prusa = std::str::from_utf8(&entries["Metadata/Slic3r_PE_model.config"].data).unwrap();
-        // Box has 6 quad faces = 12 tris: 5 faces (10 tris: 0..=9) + 1 top face (2 tris: 10..=11)
-        assert!(prusa.contains(r#"firstid="0" lastid="9""#), "{prusa}");
-        assert!(prusa.contains(r#"firstid="10" lastid="11""#), "{prusa}");
+        // Box has 6 quad faces = 12 tris, all in the one volume.
+        assert!(prusa.contains(r#"firstid="0" lastid="11""#), "{prusa}");
 
         let proj: serde_json::Value =
             serde_json::from_slice(&entries["Metadata/project_settings.config"].data).unwrap();
@@ -1749,6 +1813,58 @@ pub(crate) mod tests {
             serde_json::from_slice(&entries["Metadata/plate_1.json"].data).unwrap();
         assert_eq!(plate["plate_id"], 1);
         assert_eq!(plate["printer_id"], "bambu_p1s");
+    }
+
+    #[test]
+    fn test_3mf_objects_are_closed_solids() {
+        let printer = get_printer("bambu_p1s").unwrap();
+        let mat = get_material("PLA").unwrap();
+        let export = |script: &str| {
+            let loaded = crate::load_sculta_script(script, "part").unwrap();
+            let bytes = loaded
+                .export_3mf(printer, mat, &Export3mfOptions::default())
+                .unwrap();
+            let entries = parse_and_verify_zip(&bytes);
+            String::from_utf8(entries["3D/3dmodel.model"].data.clone()).unwrap()
+        };
+        let assert_closed = |model: &str| {
+            for mesh in model.split("<mesh>").skip(1) {
+                let mut edges: HashMap<(usize, usize), isize> = HashMap::new();
+                for tri in mesh.split("</mesh>").next().unwrap().split("<triangle ").skip(1) {
+                    let v: Vec<usize> = tri
+                        .split('"')
+                        .skip(1)
+                        .step_by(2)
+                        .take(3)
+                        .map(|s| s.parse().unwrap())
+                        .collect();
+                    for i in 0..3 {
+                        let (a, b) = (v[i], v[(i + 1) % 3]);
+                        *edges.entry((a.min(b), a.max(b))).or_default() +=
+                            if a < b { 1 } else { -1 };
+                    }
+                }
+                assert!(!edges.is_empty() && edges.values().all(|&n| n == 0), "{model}");
+            }
+        };
+
+        // Colours that meet on one solid: one closed object.
+        let drilled = export(
+            "p = cut(box(0.04, 0.03, 0.02, z0=0) | mat(\"a\", color=(1,0,0)), \
+             cyl(0.005, 0.05, at=(0,0,0.01)) | mat(\"b\", color=(0,0,1)))",
+        );
+        assert_closed(&drilled);
+        assert_eq!(drilled.matches("<mesh>").count(), 1);
+        assert!(drilled.contains(r#"paint_color="#));
+
+        // Separate bodies in one part are each closed already and stay separate objects.
+        let apart = export(
+            "p = union(box(0.02, 0.02, 0.02, z0=0) | mat(\"a\", color=(1,0,0)), \
+             box(0.02, 0.02, 0.02, at=(0.05,0,0), z0=0) | mat(\"b\", color=(0,0,1)))",
+        );
+        assert_closed(&apart);
+        assert_eq!(apart.matches("<mesh>").count(), 2);
+        assert!(!apart.contains("slic3rpe") && !apart.contains("p1="));
     }
 
     #[test]

@@ -175,13 +175,13 @@ name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr; [e for
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
 box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv=1) torus(R,r,segs=32,rings=) pipe(ro,ri,h)
 revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) loft([(z,[(x,y),...]),...],t=0) sheet([[(x,y,z),...],...],t=0.02,closed=false) gear(z,m=,h=,bore=)
-arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=,overlap=false) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
+arc_tube(center=,rx=,rz=,start=-90,end=90,r=) terrain(size,cells,noise=) tube([(x,y,z),...],r=,overlap=false) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
 Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint)"#;
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint) terrain(flatten,raise,ground_z)"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -218,6 +218,14 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
 /// Progressive on-demand domain specs (loaded only when requested).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
     match topic.trim().to_lowercase().as_str() {
+        "terrain" => Ok(
+            "Sculta-Pipe // Terrain (height field ground, Z-up):\n\
+             - `terrain(size=(x,y), cells=(64,64), noise=[(frequency,height),...], ridged=false, seed=0, skirt=1)` — centred grid; each layer adds up to +-height; UVs in metres; skirt>0 closes it (walls + base that deep below the lowest point), skirt=0 is an open sheet\n\
+             - `flatten(path=[(x,y),...], width, z, falloff=width)` — exactly z within width/2 of the path, easing back over falloff (the level part reaches one grid cell further)\n\
+             - `raise(at=(x,y), radius, height)` / `dig(at=(x,y), radius, depth)` — smooth mound or hollow\n\
+             - `ground_color(low=, high=, steep=, slope=(25,40))` — COLOR_0 by height, turning to `steep` between the slope angles (degrees); multiplies the material colour; apply after shaping\n\
+             - `ground_z(ground, x, y)` — surface height, to stand props on it: `inst(tree, at=[(x,y,ground_z(ground,x,y)) for (x,y) in spots])`"
+        ),
         "deform" => Ok(
             "Sculta-Pipe // Deform & Solidify:\n\
              - `solidify(t, offset=-1.0, open_top=false)` — true vertex-normal offset shell (safe on concave/curved shapes)\n\
@@ -237,7 +245,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Sculta-Pipe // Smooth Normals, Tangents & LSCM UVs:\n\
              - `smooth(angle=35, weighted=true)` / `flat()` — auto-smooth & area/angle-weighted normals in GLB\n\
              - Bare `smooth(50)` or bare `flat()` (no part) changes the default for every part that never calls `smooth()`/`flat()`\n\
-             - `uv_project(rect=(u0,v0,u1,v1), faces=\"top\", project=\"planar\"|\"box\"|\"cylinder\", axis=\"z\", rotate=90, flip=\"u\", fit=\"keep\")` — put chosen faces in a chosen part of the texture ((0,0) bottom left); chain one per face group. Check with `--view uv`.\n\
+             - `uv_project(rect=(u0,v0,u1,v1), faces=\"top\", project=\"planar\"|\"box\"|\"cylinder\"|\"sphere\", axis=\"z\", origin=(x,y,z), rotate=90, flip=\"u\", fit=\"keep\")` — put chosen faces in a chosen part of the texture ((0,0) bottom left); chain one per face group. Check with `--view uv`. `\"sphere\"` is equirectangular (use a 2:1 image): longitude across u, latitude down the image, front (-Y) at u=0.5, seam at the back, from the ball's centre or `origin=`; faces across the seam run past the rect.\n\
              - `unwrap(seams=[(x,y,z,nx,ny,nz)], islands=[\"top\"])` — cut charts only where you say\n\
              - `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2 (auto-emits MikkTSpace glTF `TANGENT`)\n\
              - `tangents(mode=\"mikk\"|\"radial\", origin=, axis=)` — emit glTF `TANGENT` (`VEC4`); `\"radial\"` infers revolution axis for spun-metal anisotropy\n\
@@ -274,9 +282,10 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `pose(\"name\", \"Bone\", (rx,ry,rz), ...)` — degrees, Euler XYZ like `rot()`, about the bone head on the model's own axes; a child follows its parent. A 6-tuple adds an (ox,oy,oz) offset.\n\
              - `key(\"clip\", t, \"Bone\", (rx,ry,rz), ...)` — one key per call; keys are linearly interpolated as written (no wrapping: 0 then 720 is two turns) and held outside the first/last key.\n\
              - `spin(\"clip\", \"Prop\", axis=y, rpm=600, duration=2.4, start=0, from=0)` — a steady spin as two keys; `turns=` instead of `rpm`, negative to reverse.\n\
-             - `reach(\"pose\", \"ElbowR\", (x,y,z), bend=(x,y,z))` / `reach_key(\"clip\", t, ...)` — IK: turns the bone and its parent (or `chain=N` bones) so its tail lands on the target (model coordinates); `bend` is where the elbow/knee points. Pose ancestors first; an unreachable target is an error. `twist=deg` turns the end bone about its own axis (palm, foot roll) without moving its tip.\n\
+             - `reach(\"pose\", \"ElbowR\", (x,y,z), bend=(x,y,z))` / `reach_key(\"clip\", t, ...)` — IK: turns the bone and its parent (or `chain=N` bones) so its tail lands on the target (model coordinates); `bend` is where the elbow/knee points. Pose ancestors first; an unreachable target is an error. `twist=deg` turns the end bone about its own axis (palm, foot roll) without moving its tip. `aim=(x,y,z)` and `up=(x,y,z)` point the one child bone (a hand on 'ElbowR') along `aim` with its upper side (+Z at rest, -Y if the bone is vertical) toward `up`, both world directions.\n\
              - `shape(\"smile\", \"head\", variant)` — a morph target: `variant` is the part with moved vertices (same count and order: move, scale, rot, deform without subdivs). Or brush it: `shape(\"smile\", \"head\", at=(x,y,z) or [points], radius=, move=(dx,dy,dz), hardness=0)`; repeated brushes add up. Parts sharing a shape name move together. Define shapes after the part is finished.\n\
              - `key(\"clip\", t, \"smile\", 0.8)` — a number instead of angles keys a shape's weight; bones and shapes mix in one call. Exported by `--rigged`; `--pose` previews show bones only.\n\
+             - `bone(..., orient=true)` — rigged export only: the joint rests with +Y from head to tail, for engine aim constraints (Godot `LookAtModifier3D.forward_axis`); the motion is unchanged. Not for loaded rigs.\n\
              - `limit(\"ElbowR\", min=(x,y,z), max=(x,y,z))` — Euler-degree bounds that `reach` clamps to (a limit wins over the target; check with `--pose`).\n\
              - `bind(part, bones, falloff=4, influences=2)` — higher falloff keeps vertices to one bone; up to 4 influences.\n\
              - `bind(part, \"all\", smooth=12)` — every bone defined so far, weights seeded on the nearest bone and smoothed over the surface (influences default 4). Best for one blended body; legs never borrow the other leg's bones.\n\

@@ -12,19 +12,20 @@ static func apply(model: Node, json_path: String, layer: int = 1, mask: int = 0)
 		return out
 	var skeleton := found[0] as Skeleton3D
 	for h in data.get("bones", []):
-		var idx := skeleton.find_bone(h.bone)
+		var idx := _bone(skeleton, h.bone)
 		if idx < 0:
 			continue
+		var bone := skeleton.get_bone_name(idx)
 		var att := BoneAttachment3D.new()
-		att.name = "HitboxBone_" + str(h.bone)
+		att.name = "HitboxBone_" + bone
 		skeleton.add_child(att)
-		att.bone_name = h.bone
+		att.bone_name = bone
 		var area := Area3D.new()
-		area.name = "Hitbox_" + str(h.bone)
+		area.name = "Hitbox_" + bone
 		area.collision_layer = layer
 		area.collision_mask = mask
 		area.monitoring = mask != 0
-		area.set_meta("bone", h.bone)
+		area.set_meta("bone", bone)
 		att.add_child(area)
 		var cs := CollisionShape3D.new()
 		var cap := CapsuleShape3D.new()
@@ -39,6 +40,11 @@ static func apply(model: Node, json_path: String, layer: int = 1, mask: int = 0)
 		area.add_child(cs)
 		out.append(area)
 	return out
+
+## Godot's glTF import writes ":" and "/" in bone names as "_" (mixamorig:Hips).
+static func _bone(skeleton: Skeleton3D, bone: String) -> int:
+	var idx := skeleton.find_bone(bone)
+	return idx if idx >= 0 else skeleton.find_bone(bone.replace(":", "_").replace("/", "_"))
 
 ## The upright body capsule: {"shape": CapsuleShape3D, "position": Vector3}.
 static func body_shape(json_path: String) -> Dictionary:

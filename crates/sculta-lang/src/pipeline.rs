@@ -10,6 +10,7 @@
 use crate::pipe_expr;
 use sculta_core::boolean::BoolOp;
 use sculta_core::math::{Aabb, Vec3};
+use sculta_core::rig::EndTurn;
 use sculta_core::selector::{EdgeSelector, FaceSelector};
 use sculta_core::{PolyMesh, Scene};
 use std::collections::HashMap;
@@ -100,6 +101,8 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             continue;
         }
         if c == '\n' {
+            // The Newline token belongs to the line it ends, not to the next statement.
+            let ended = line;
             line += 1;
             i += 1;
             if depth == 0 {
@@ -122,7 +125,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 if i < chars.len() && chars[i] == '|' {
                     continue;
                 }
-                out.push((Tok::Newline, line));
+                out.push((Tok::Newline, ended));
             }
             continue;
         }
@@ -396,6 +399,21 @@ impl Val {
             _ => false,
         }
     }
+    fn mesh_count(&self) -> usize {
+        match self {
+            Val::Mesh(_) => 1,
+            Val::List(items) => items.iter().map(Self::mesh_count).sum(),
+            _ => 0,
+        }
+    }
+    /// What copying this value costs: one per value, plus one per 32 bytes of text.
+    fn copy_cost(&self) -> usize {
+        match self {
+            Val::List(items) => 1 + items.iter().map(Self::copy_cost).sum::<usize>(),
+            Val::Str(s) | Val::BareAxis(s) => 1 + s.len() / 32,
+            _ => 1,
+        }
+    }
 }
 
 const MAX_PARSE_DEPTH: usize = 128;
@@ -428,8 +446,18 @@ fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
 }
 // Keep repeated string joins bounded across loops and macro calls in one evaluation.
 const MAX_JOIN_BYTES: usize = 16 * 1024 * 1024;
-const MAX_COMP_ITERS: usize = 512;
+fn mesh_limit(ctx: &str) -> String {
+    format!(
+        "{ctx}: list of meshes exceeds limit ({MAX_BATCH_POINTS}). \
+         For separate copies of one shape, use inst(shape, at=[...])"
+    )
+}
+
+// Floor for comprehension steps in one evaluation, over all `for` clauses together.
 const MAX_TOTAL_COMP_STEPS: usize = 8192;
+// Values copied by reading variables in one evaluation: `[pts for i in range(n)]` copies all
+// of `pts` every step, so long lists would otherwise cost time and memory in n squared.
+const MAX_COPIED_VALUES: usize = 20_000_000;
 const MAX_MACRO_DEPTH: usize = 16;
 
 /// Count-like arguments must be whole non-negative integers.
@@ -494,6 +522,72 @@ fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     } else {
         Err(format!("{ctx}: non-finite numeric result ({v})"))
     }
+}
+
+/// An (x, y) pair.
+fn point2(v: &Val, ctx: &str) -> Result<(f64, f64), String> {
+    match v {
+        Val::List(l) if l.len() == 2 => Ok((l[0].as_num(ctx)?, l[1].as_num(ctx)?)),
+        _ => Err(format!("{ctx}: expected a pair (a, b)")),
+    }
+}
+
+/// The terrain shaping and colouring ops: flatten, raise, dig and ground_color.
+fn ground_op(
+    op: &str,
+    mesh: &PolyMesh,
+    pos: &[Val],
+    kw: &HashMap<String, Val>,
+    uv_scale: f64,
+    ctx: &str,
+) -> Result<PolyMesh, String> {
+    let slots: &[&str] = match op {
+        "flatten" => &["path", "width", "z"],
+        "raise" => &["at", "radius", "height"],
+        "dig" => &["at", "radius", "depth"],
+        _ => &[],
+    };
+    check_positional_slots(pos.len(), slots, kw, ctx)?;
+    let arg = |key: &str| {
+        kw.get(key).or_else(|| slots.iter().position(|s| *s == key).and_then(|i| pos.get(i)))
+    };
+    let need = |key: &str| arg(key).ok_or_else(|| format!("{ctx}: missing argument '{key}'"));
+    let num = |key: &str| need(key)?.as_num(ctx);
+    let out = match op {
+        "flatten" => {
+            let path = match need("path")? {
+                Val::List(points) => points.iter().map(|p| point2(p, ctx)).collect::<Result<Vec<_>, _>>()?,
+                _ => return Err(format!("{ctx}: path is a list of (x, y) points")),
+            };
+            let width = num("width")?;
+            let falloff = kw.get("falloff").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(width);
+            sculta_core::terrain::flatten(mesh, &path, width, num("z")?, falloff, uv_scale)
+        }
+        "raise" | "dig" => {
+            let amount = match op {
+                "dig" => -num("depth")?,
+                _ => kw.get("h").map_or_else(|| num("height"), |v| v.as_num(ctx))?,
+            };
+            sculta_core::terrain::mound(mesh, point2(need("at")?, ctx)?, num("radius")?, amount, uv_scale)
+        }
+        _ => {
+            let colour = |key: &str, default: [f32; 4]| {
+                kw.get(key).map_or(Ok(default), |v| v.as_rgba(ctx))
+            };
+            let slope = match kw.get("slope") {
+                Some(v) => point2(v, ctx)?,
+                None => (25.0, 40.0),
+            };
+            sculta_core::terrain::color_ground(
+                mesh,
+                colour("low", [0.30, 0.45, 0.18, 1.0])?,
+                colour("high", [0.62, 0.66, 0.34, 1.0])?,
+                colour("steep", [0.45, 0.40, 0.34, 1.0])?,
+                slope,
+            )
+        }
+    };
+    out.map_err(|e| format!("{ctx}: {e}"))
 }
 
 /// The axis of radial and deform, given by keyword or position: z when absent, else the first
@@ -671,6 +765,8 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "sweep" => 2,
         "text3d" | "text" => 3,
         "gear" => 5,
+        "terrain" => 2,
+        "ground_z" => 3,
         "load_scene" | "load_solid" | "load_rig" | "retarget" => 2,
         "load" | "import" => 2,
         "pivot" | "group" => 2,
@@ -713,6 +809,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "vcolor" | "bake_color" => 1,
         "solidify" | "deform" | "bisect" => 3,
         "blend" | "offset" | "paint" => 1,
+        "flatten" | "raise" | "dig" => 3,
+        "ground_color" => 0,
         _ => return None,
     })
 }
@@ -785,6 +883,8 @@ const CALL_NAMES: &[&str] = &[
     "text3d",
     "text",
     "gear",
+    "terrain",
+    "ground_z",
     "load",
     "import",
     "load_scene",
@@ -904,6 +1004,10 @@ const PIPE_OP_NAMES: &[&str] = &[
     "blend",
     "offset",
     "paint",
+    "flatten",
+    "raise",
+    "dig",
+    "ground_color",
 ];
 
 /// Render commands can look like typos for unrelated functions such as `sin`.
@@ -1005,13 +1109,13 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "name",
         ],
         "units" | "unit" => &["name", "unit"],
-        "bone" => &["name", "parent", "head", "tail"],
+        "bone" => &["name", "parent", "head", "tail", "orient"],
         "bind" => &["part", "bones", "bone", "falloff", "influences", "smooth", "from"],
         "weight" => &["part", "bone", "center", "radius", "strength", "hardness"],
         "spring" => &["root", "end", "stiffness", "drag", "gravity", "end_length"],
         "pose" | "key" => &[],
-        "reach" => &["pose", "bone", "target", "bend", "chain", "twist"],
-        "reach_key" => &["clip", "time", "bone", "target", "bend", "chain", "twist"],
+        "reach" => &["pose", "bone", "target", "bend", "chain", "twist", "aim", "up"],
+        "reach_key" => &["clip", "time", "bone", "target", "bend", "chain", "twist", "aim", "up"],
         "spin" => &["clip", "bone", "axis", "rpm", "duration", "turns", "start", "from"],
         "limit" => &["bone", "min", "max"],
         "motion" => &["clip", "source", "from", "at", "speed", "start", "end", "mirror", "in_place", "bones"],
@@ -1034,6 +1138,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
+        "terrain" => &["size", "cells", "noise", "ridged", "seed", "skirt", "rot", "rotate", "at", "center", "z0"],
+        "ground_z" => &["ground", "x", "y"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
@@ -1100,7 +1206,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "mode", "axis", "path", "corners", "angle", "factor", "subdivs", "amount", "scale", "octaves", "seed",
         ],
         "unwrap" | "uv" => &["angle", "margin", "seams", "islands"],
-        "uv_project" => &["rect", "faces", "project", "axis", "rotate", "flip", "fit"],
+        "uv_project" => &["rect", "faces", "project", "axis", "origin", "rotate", "flip", "fit"],
         "tangents" => &["mode", "origin", "at", "axis"],
         "decal_anchor" | "anchor" => &["name", "size", "at", "origin", "normal", "up", "mode"],
         "vcolor" | "bake_color" => &[
@@ -1108,6 +1214,10 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "multiply",
         ],
         "remesh" => &["voxel_size", "size"],
+        "flatten" => &["path", "width", "z", "falloff"],
+        "raise" => &["at", "radius", "height", "h"],
+        "dig" => &["at", "radius", "depth"],
+        "ground_color" => &["low", "high", "steep", "slope"],
         "retopo" => &["faces", "iterations", "crease", "quads", "loops"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name", "pivot"],
@@ -1147,6 +1257,7 @@ struct Parser<'a> {
     depth: usize,
     stmts: usize,
     comp_steps: usize,
+    copy_values_left: usize,
     join_bytes_left: usize,
     macro_depth: usize,
     macro_calls: usize,
@@ -1197,6 +1308,10 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "bisect"
             | "offset"
             | "paint"
+            | "flatten"
+            | "raise"
+            | "dig"
+            | "ground_color"
     )
 }
 
@@ -1762,7 +1877,9 @@ impl<'a> Parser<'a> {
             }
             lhs = match (op, lhs, rhs) {
                 (Tok::Plus, Val::List(xs), Val::List(ys)) => {
-                    Val::List(pipe_expr::concat_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?)
+                    let meshes = xs.iter().chain(&ys).any(Val::contains_mesh);
+                    let max = if meshes { MAX_BATCH_POINTS } else { self.scene.max_list_items };
+                    Val::List(pipe_expr::concat_lists(xs, ys, max, &ctx)?)
                 }
                 (Tok::Plus, Val::List(_), _) | (Tok::Plus, _, Val::List(_)) => {
                     return Err(format!("{ctx}: '+' requires two numbers or two lists"));
@@ -1897,6 +2014,9 @@ impl<'a> Parser<'a> {
                             if self.bool_read_depth > 0 && self.scene.get_part(&id).is_ok() {
                                 self.consumed_reads.push(id.clone());
                             }
+                            self.copy_values_left = self.copy_values_left.checked_sub(v.copy_cost()).ok_or_else(|| {
+                                format!("line {line}: '{id}' was copied too often: variables are limited to {MAX_COPIED_VALUES} values read per evaluation")
+                            })?;
                             Ok(v.clone())
                         } else if let Ok(m) = self.scene.get_part(&id) {
                             if self.bool_read_depth > 0 {
@@ -2015,11 +2135,13 @@ impl<'a> Parser<'a> {
         {
             self.bump(); // "range"
             let (r_pos, r_kw) = self.parse_call_args()?;
-            pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, &ctx)?
+            pipe_expr::expand_range(r_pos, r_kw, self.scene.max_list_items, &ctx)?
         } else {
             let iter_val = self.parse_pipe()?;
-            pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, &ctx)?
+            pipe_expr::expect_comp_list(iter_val, self.scene.max_list_items, &ctx)?
         };
+        let max_results = self.scene.max_list_items;
+        let max_steps = max_results.saturating_mul(4).max(MAX_TOTAL_COMP_STEPS);
         let next_for = matches!(self.peek(), Tok::Ident(s) if s == "for").then_some(self.pos);
         let after_bracket = match next_for {
             Some(_) => self.comp_end(&ctx)?,
@@ -2029,18 +2151,28 @@ impl<'a> Parser<'a> {
             }
         };
 
+        // Moved out, not cloned: a long list under a loop variable's name is not copied per clause.
         let prev_vars: Vec<(String, Option<Val>)> = var_names
             .iter()
-            .map(|n| (n.clone(), self.vars.get(n).cloned()))
+            .map(|n| (n.clone(), self.vars.remove(n)))
             .collect();
         let item_count = items.len();
         let eval_res: Result<Vec<Val>, String> = (|| {
             let mut out = Vec::with_capacity(items.len());
+            let mut meshes = 0usize;
+            // Checked as results arrive, so a long comprehension of solids fails early.
+            let mut count_meshes = |values: &[Val]| {
+                meshes += values.iter().map(Val::mesh_count).sum::<usize>();
+                if meshes > MAX_BATCH_POINTS {
+                    return Err(mesh_limit(&ctx));
+                }
+                Ok(())
+            };
             for (idx, item) in items.into_iter().enumerate() {
                 self.comp_steps += 1;
-                if self.comp_steps > MAX_TOTAL_COMP_STEPS {
+                if self.comp_steps > max_steps {
                     return Err(format!(
-                        "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
+                        "{ctx}: total list comprehension iterations exceed limit ({max_steps})"
                     ));
                 }
                 if !unpack {
@@ -2053,12 +2185,18 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(inner) = next_for {
                     // A later clause sees this one's variables; its results join one flat list.
-                    let Val::List(values) = self.parse_comp_clause(body_start, body_end, inner, line)? else {
+                    // Each clause recurses, so it counts against the nesting limit like a bracket.
+                    let clause = self
+                        .enter()
+                        .and_then(|()| self.parse_comp_clause(body_start, body_end, inner, line));
+                    self.leave();
+                    let Val::List(values) = clause? else {
                         unreachable!("a clause returns a list");
                     };
+                    count_meshes(&values)?;
                     out.extend(values);
-                    if out.len() > MAX_COMP_ITERS {
-                        return Err(format!("{ctx}: more than {MAX_COMP_ITERS} results"));
+                    if out.len() > max_results {
+                        return Err(format!("{ctx}: more than {max_results} results"));
                     }
                     continue;
                 }
@@ -2071,12 +2209,18 @@ impl<'a> Parser<'a> {
                         self.peek().describe()
                     ));
                 }
+                // Every step of this clause makes as many, so the first one tells: no need
+                // to build hundreds of solids before refusing.
+                if idx == 0 && item_val.mesh_count().saturating_mul(item_count) > MAX_BATCH_POINTS {
+                    return Err(mesh_limit(&ctx));
+                }
+                count_meshes(std::slice::from_ref(&item_val))?;
                 out.push(item_val);
             }
             Ok(out)
         })();
 
-        for (name, prev) in prev_vars {
+        for (name, prev) in prev_vars.into_iter().rev() {
             match prev {
                 Some(v) => {
                     self.vars.insert(name, v);
@@ -2514,6 +2658,16 @@ impl<'a> Parser<'a> {
                         .collect(),
                 ));
             }
+            "ground_z" => {
+                check_positional_slots(pos.len(), &["ground", "x", "y"], &kw, &ctx)?;
+                let ground = match kw.get("ground").or_else(|| pos.first()) {
+                    Some(Val::Mesh(m)) => m,
+                    _ => return Err(format!("{ctx}: ground_z(ground, x, y) needs a terrain mesh")),
+                };
+                let z = sculta_core::terrain::height_at(ground, get_num(1, "x", None)?, get_num(2, "y", None)?)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Num(z));
+            }
             "clearance" => {
                 let (ma, a_name) = if let Some(v) = pos.first() {
                     (
@@ -2667,6 +2821,7 @@ impl<'a> Parser<'a> {
                     head: point(2, "head")?.to_array(),
                     tail: point(3, "tail")?.to_array(),
                     rest: None,
+                    orient: kw.get("orient").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false),
                 };
                 if bone.name.is_empty() {
                     return Err(format!("{ctx}: bone name is empty"));
@@ -2923,11 +3078,13 @@ impl<'a> Parser<'a> {
                 };
                 let chain = kw.get("chain").map(|v| whole_count(v.as_num(&ctx)?, &ctx)).transpose()?.unwrap_or(2);
                 let twist = kw.get("twist").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let direction = |key: &str| kw.get(key).map(|v| v.as_vec3(&ctx).map(|d| d.to_array())).transpose();
+                let turn = EndTurn { twist, aim: direction("aim")?, up: direction("up")? };
                 let solved = if is_key {
                     let time = arg(1, "time")?.as_num(&ctx)?;
-                    self.scene.rig.reach_key(&label, time, &bone, target, bend, chain, twist)
+                    self.scene.rig.reach_key(&label, time, &bone, target, bend, chain, turn)
                 } else {
-                    self.scene.rig.reach_pose(&label, &bone, target, bend, chain, twist)
+                    self.scene.rig.reach_pose(&label, &bone, target, bend, chain, turn)
                 };
                 solved.map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
@@ -3470,7 +3627,8 @@ impl<'a> Parser<'a> {
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "hull" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "uv_project" | "retopo" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
-            | "bake_color" | "remesh" | "bisect" | "pivot" | "blend" | "offset" | "paint" => {
+            | "bake_color" | "remesh" | "bisect" | "pivot" | "blend" | "offset" | "paint"
+            | "flatten" | "raise" | "dig" | "ground_color" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -3840,6 +3998,34 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 mesh
+            }
+            "terrain" => {
+                let size = kw.get("size").or_else(|| pos.first())
+                    .ok_or_else(|| format!("{ctx}: terrain(size=(x, y), cells=(nx, ny), noise=[(frequency, height), ...])"))?;
+                let size = point2(size, &ctx)?;
+                let cells = match kw.get("cells").or_else(|| pos.get(1)) {
+                    Some(v) => point2(v, &ctx)?,
+                    None => (64.0, 64.0),
+                };
+                let noise = match kw.get("noise") {
+                    Some(Val::List(layers)) => layers.iter().map(|l| point2(l, &ctx)).collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err(format!("{ctx}: noise is a list of (frequency, height) pairs")),
+                    None => Vec::new(),
+                };
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let spec = sculta_core::terrain::TerrainSpec {
+                    size,
+                    cells: (
+                        whole_count_named(cells.0, "cells x", &ctx)?,
+                        whole_count_named(cells.1, "cells y", &ctx)?,
+                    ),
+                    noise,
+                    ridged: kw.get("ridged").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false),
+                    seed: whole_count_named(seed, "seed", &ctx)? as u32,
+                    skirt: kw.get("skirt").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0),
+                    uv_scale: self.scene.unit.meters_per_unit(),
+                };
+                sculta_core::terrain::make_terrain(&spec, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
             "gear" => {
                 let teeth = whole_count_named(
@@ -5075,6 +5261,9 @@ impl<'a> Parser<'a> {
                 )
                 .map_err(|e| format!("{ctx}: {e}"))
             }
+            "flatten" | "raise" | "dig" | "ground_color" => {
+                ground_op(op_name, &mesh, &pos, &kw, self.scene.unit.meters_per_unit(), &ctx)
+            }
             "hull" => sculta_core::hull::convex_hull(&mesh, op_id)
                 .map_err(|e| format!("{ctx}: {e}")),
             "decimate" | "lod" => {
@@ -5354,8 +5543,17 @@ impl<'a> Parser<'a> {
                     None | Some("planar") => Projection::Planar,
                     Some("box") => Projection::Box,
                     Some("cylinder") => Projection::Cylinder,
-                    Some(other) => return Err(format!("{ctx}: project is planar, box or cylinder, not '{other}'")),
+                    Some("sphere") => Projection::Sphere,
+                    Some(other) => {
+                        return Err(format!("{ctx}: project is planar, box, cylinder or sphere, not '{other}'"))
+                    }
                 };
+                if let Some(v) = kw.get("origin") {
+                    if place.projection != Projection::Sphere {
+                        return Err(format!("{ctx}: origin= applies only to project=\"sphere\""));
+                    }
+                    place.origin = Some(v.as_vec3(&ctx)?);
+                }
                 if let Some(a) = text("axis")? {
                     place.axis = Some(match a.as_str() {
                         "x" | "+x" => Vec3::new(1.0, 0.0, 0.0),
@@ -5706,6 +5904,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         depth: 0,
         stmts: 0,
         comp_steps: 0,
+        copy_values_left: MAX_COPIED_VALUES,
         join_bytes_left: MAX_JOIN_BYTES,
         macro_depth: 0,
         macro_calls: 0,

@@ -54,7 +54,7 @@ To ease a whole track, write `{"ease": "smooth", "keys": [...]}`; that sets ever
 |---|---|
 | `models[].glb` | A `.glb` (for example from `sculta eval --scene --out`); each named node is a part, with its materials and UVs. Paths are relative to `root`, itself relative to the shot file. |
 | `models[].group` | The parts follow this group's transform. |
-| `models[].clip` | Play one of the `.glb`'s animations, e.g. `{"name": "Walk", "start": 10, "speed": 1, "loop": true}`. Skinned meshes follow their joints (`JOINTS_0`/`WEIGHTS_0`, up to four per vertex) and other meshes their animated nodes, posed again every frame. That covers `sculta eval --rigged` exports and Blender or Godot characters; for poses made at runtime (GDScript, IK), `tools/lrd/bake_clip.gd` records the played scene to a clip (see [the LRD pipeline](lrd-pipeline.md#filming-poses-made-at-runtime)). `name` is case-sensitive and defaults to the first animation (an unknown name fails, listing the file's animations); `start` is the frame the clip's time 0 falls on (default the shot's first frame); `speed` is clip seconds per film second (1); with `"loop": false` the last pose holds. One part per mesh node, with the material factors (base colour, metallic, roughness, emissive, `doubleSided`, `BLEND` alpha), the base colour and emissive images inside the file, and vertex colours (`COLOR_0`); a `textures` folder still applies by material name and wins over the images inside. Clip parts are never `cull`ed or `displace`d. Motion blur follows the pose too: each sub-frame poses the clip at its own time, so swinging limbs smear along their arc. Shading is shared between sub-frames by finding each spot again on its triangle in the frame's pose. Shadow maps use the frame's own pose. |
+| `models[].clip` | Play one of the `.glb`'s animations, e.g. `{"name": "Walk", "start": 10, "speed": 1, "loop": true}`. Skinned meshes follow their joints (`JOINTS_0`/`WEIGHTS_0`, up to four per vertex) and other meshes their animated nodes, posed again every frame. Morph targets (shape keys, such as `shape()` in a rigged export) move positions and normals by the clip's `weights` keys, or else by the node's or mesh's default weights, before the skin; a model whose default weights are not all zero is shaped by them without a `clip` too. That covers `sculta eval --rigged` exports and Blender or Godot characters; for poses made at runtime (GDScript, IK), `tools/lrd/bake_clip.gd` records the played scene to a clip (see [the LRD pipeline](lrd-pipeline.md#filming-poses-made-at-runtime)). `name` is case-sensitive and defaults to the first animation (an unknown name fails, listing the file's animations); `start` is the frame the clip's time 0 falls on (default the shot's first frame); `speed` is clip seconds per film second (1); with `"loop": false` the last pose holds. One part per mesh node, with the material factors (base colour, metallic, roughness, emissive, `doubleSided`, `BLEND` alpha), the base colour and emissive images inside the file, and vertex colours (`COLOR_0`); a `textures` folder still applies by material name and wins over the images inside. Clip parts are never `cull`ed or `displace`d. Motion blur follows the pose too: each sub-frame poses the clip at its own time, so swinging limbs smear along their arc. Shading is shared between sub-frames by finding each spot again on its triangle in the frame's pose. Shadow maps use the frame's own pose. |
 | vertex colours | A mesh's `COLOR_0` (for example from `vcolor()`) multiplies the base colour, textured or not, as glTF defines it. A procedural material's `colors` replace the result. Alpha in `COLOR_0` is ignored. |
 | `groups.NAME` | `loc`, `rot` (XYZ Euler degrees, Blender's default order) and an optional `parent` group. |
 | `groups.NAME.scale` | Uniform scale about the group's origin (its pivot), constant or keyed; `0` draws nothing. Grows a model in place: `{"scale": [[1, 0], [60, 1]]}`. Children inherit it. |
@@ -100,9 +100,11 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 | Field | Meaning |
 |---|---|
 | embedded images | Base colour and emissive images inside the `.glb` (PNG or JPEG, as Godot and Blender export them) are used as glTF defines: the base colour image times the material's colour, the emissive image times its emissive colour. Maps from `models[].textures` replace an embedded base colour where they exist; a shot `emissive` replaces the emissive image. |
-| `models[].textures` | PBR maps for the model's materials: `dir/pattern` with `{mat}` and `{channel}` (default `mesh_{mat}_{channel}.png`, TextureCraft's export names). `baseColor` (sRGB), `roughness`, `metallic` and `normal` (tangent space, +Y up) are read; `ambientOcclusion` too with `"ao": true`. Sampled through the faces' UVs (`unwrap()`), with mip maps picked by distance. |
+| `models[].textures` | PBR maps for the model's materials: `dir/pattern` with `{mat}` and `{channel}` (default `mesh_{mat}_{channel}.png`, TextureCraft's export names). `baseColor` (sRGB), `roughness`, `metallic` and `normal` (tangent space, +Y up) are read; `ambientOcclusion` too with `"ao": true`, and `emissive` with `"emissive": true` (see below). Sampled through the faces' UVs (`unwrap()`), with mip maps picked by distance. |
+| `models[].textures.emissive` | `true` reads `{channel}` = `emissive` (sRGB) as the glow of each material that has one, with or without a `baseColor` map. Off by default, so a `textures` folder that already holds such a file renders as before. The image, not the material's emissive colour, gives the colour (and replaces an image inside the `.glb`), times the material's emissive strength; `materials.NAME.emissive_strength` overrides that strength, and `materials.NAME.emissive` replaces the image. A `.glb` from `mat()` keeps a strength only if the material also has an `emissive` colour, so set it in the shot otherwise. A strength above 1 makes white texels bloom at the default `threshold`. `--changed` re-renders when the image changes. |
 | `texture_filter` | `"linear"` (the default) smooths textures; `"nearest"` shows every texel as a hard-edged square, for pixel art, like nearest filtering without mipmaps in Godot. It applies to every texture in the shot, embedded or from a folder. Mip maps are not used, so a texture seen from far away can shimmer: raise `samples`. `--nearest` sets it without editing the shot file. |
 | `materials.NAME` | Overrides `color`, `roughness`, `metallic` for every material of that name. `color` may be keyed (leaves from green to autumn). |
+| `materials.NAME.alpha_mode` | How the base colour image's alpha is used, embedded or from a `textures` folder; by default the `.glb` material's `alphaMode`, else `"opaque"` (alpha ignored). `"mask"` cuts holes where it is below `alpha_cutoff` (default the file's `alphaCutoff`, else 0.5), and shadows take the same shape. `"blend"` mixes by it, drawn with the translucent materials; its shadow covers where it is at least half opaque. |
 | `materials.NAME.procedural` | Two-tone fractal-noise `colors` and a noise `bump`, over the part's bounds scaled to 0..1 (`"space": "object"`, like Blender's Generated coordinates) or per metre (`"world"`). `displace` subdivides the part twice and pushes it out by noise up to that many metres, with smooth normals. `"pattern": "bands"` swaps the noise colours for stripes along `axis` (`x`/`y`/`z`), bent by `distortion`, matching Blender's Wave texture in Bands mode (same `scale` and Distortion in object space), e.g. a gas giant: `{"pattern": "bands", "scale": 1.6, "distortion": 9, "bump": 0, "colors": [[0.3,0.16,0.08],[0.75,0.55,0.36]]}`. |
 | `"pattern": "cells"` | Voronoi cells, `scale` across the part (or per metre in `world` space), for cracked mud or dry lakebeds. Each cell is its own mix of `colors`, shaded by the noise; the borders are `crack` coloured (linear, default a quarter of the first colour) over `crack_width` of a cell (0.05), and sink by `crack_depth` (0.6) in the bump. About four times the cost of `noise`; `crack_depth: 0` saves most of it. Example: `{"pattern": "cells", "space": "world", "scale": 1.2, "colors": [[0.22,0.15,0.09],[0.36,0.26,0.16]], "crack": [0.03,0.02,0.015]}`. |
 | `materials.NAME.wear` | Weathering over the colour, after textures and `procedural`, e.g. rust on painted steel: `{"color": [0.28,0.09,0.03], "streaks": 0.5, "grime": [0, 0.8], "roughness": 0.9}`. `streaks` (0..1, default 0) is how much of a steep face is covered by runs hanging from the top of the part, each reaching its own way down; `streak_scale` is runs per metre across (3). `grime` is `[full, none]` world heights: covered below the first, clean above the second, with a ragged edge. `roughness` is the worn roughness (default the material's), `strength` (0..1, default 1) how far `color` (linear) replaces the surface. Worn areas lose their metal look. Costs about as much as a `noise` pattern where it applies; opaque surfaces only. |
@@ -178,6 +180,35 @@ Lens and film effects, all off by default and each constant or keyed:
 
 `ao` and focus are screen-space: translucent materials cast no occlusion and are blurred with what is behind them.
 
+## PS1 style
+
+![The same frame of a textured crate without the style (left) and with it (right)](assets/shot-ps1.png)
+
+`"style": "ps1"` in the shot file, or `--ps1` on the command line, draws the shot the way the first PlayStation
+did: vertices jump between whole pixels, textures warp, and the picture is small, in dithered 15-bit colour.
+It is off by default. It also sets `samples` to 1, `shutter` to 0 and `texture_filter` to `nearest`, unless the
+shot file sets them; a file that says `"samples": 8` stays anti-aliased.
+
+Every part can be adjusted or turned off on its own:
+
+```json
+"style": "ps1",
+"ps1": {"resolution": [240, 427], "upscale": 4, "snap": 1.0, "affine": 1.0, "color_bits": 5, "dither": true}
+```
+
+| Key | Effect |
+|---|---|
+| `resolution` | Size to render at; the frames written are `resolution` times `upscale`, whatever `width` and `height` say. Left out, the frames stay `width` x `height`: the shot renders at that size divided by `upscale` (rounded up, the last row and column of blocks cropped). |
+| `upscale` | Whole-number enlargement with hard pixels, up to 64. By default it brings the short side near 240 (3 for 1280x720), or 1 when `resolution` is given. |
+| `snap` | Projected vertices round to a grid this many rendered (not enlarged) pixels apart; default 1, 0 is off. Corners shared between faces round the same way, so no cracks open. A vertex that sits on the edge of another face, without being one of its corners, can leave a gap, as it did on the console. |
+| `affine` | How textures are mapped: 0 is perspective-correct, 1 (default) is affine as on the PS1, between is a blend. Lighting, shadows, vertex colours, procedural materials and decals stay perspective-correct. |
+| `color_bits` | Bits per channel of the finished picture, after bloom, grain and tone mapping; default 5 (32 levels), 8 leaves colour alone. |
+| `dither` | The PS1's 4x4 ordered pattern (default `true`), applied before enlarging. |
+
+Affine mapping warps large faces far more than small ones. That is authentic, but subdivide floors and walls,
+as PS1 games did, if the swimming is too much. Pixel-sized settings (`post.chromatic`, `grain_size`) count
+rendered pixels. Lighting is still per pixel: per-vertex and per-face lighting are not there yet.
+
 ## Speech
 
 Characters talk when the shot lists their lines:
@@ -229,6 +260,7 @@ sculta shot intro.json -o new/f_%04d.png --frames 130,240 --timings --compare ol
 | `--changed` | Keeps a key per frame in `f_keys.txt` beside the frames: the camera over the shutter, the lights, the look, and every part in view or within shadow range, with its mesh, materials and textures. Frames whose key is unchanged and whose file exists are skipped, so a stopped render resumes where it stopped. |
 | `--draft` | `samples` 2 and `shadows.size` at most 1024, without editing the shot file. |
 | `--nearest` | `"texture_filter": "nearest"` without editing the shot file. |
+| `--ps1` | `"style": "ps1"` without editing the shot file (see [PS1 style](#ps1-style)). |
 | `--timings` | CPU time per stage (shadows, raster, ao, shade, stars, translucent, post, png), per frame and on average, with the share of samples shaded and the shadow-map memory. |
 | `--compare PATTERN` | After rendering, compare each frame with the same frame of `PATTERN`: PSNR, the worst pixel, and the share of pixels more than 4 levels off. |
 | `--threads N` | With fewer frames than threads, each frame is split into bands, so a single still uses every core. |

@@ -194,6 +194,11 @@ pub struct PbrMaps {
     /// Tangent-space normal map (OpenGL convention, +Y up).
     pub normal: Option<Mipped>,
     pub ao: Option<Mipped>,
+    /// Base colour alpha, kept only for `MASK` and `BLEND` materials; `base` is
+    /// then premultiplied by it.
+    pub alpha: Option<Mipped>,
+    /// An embedded image's file, to decode again should a material use its alpha.
+    pub(crate) source: Option<std::sync::Arc<[u8]>>,
     /// All of the above in one chain, when their sizes match.
     pub packed: Option<Packed>,
     /// The image files' contents, hashed.
@@ -206,7 +211,7 @@ pub struct PbrMaps {
 impl PbrMaps {
     /// Read `<dir>/<pattern>` with `{mat}` and `{channel}` substituted, for the
     /// channels `baseColor`, `roughness`, `metallic`, `normal` and `ambientOcclusion`.
-    pub fn load(dir: &Path, pattern: &str, mat: &str, with_ao: bool) -> Result<Option<PbrMaps>, String> {
+    pub fn load(dir: &Path, pattern: &str, mat: &str, with_ao: bool, keep_alpha: bool) -> Result<Option<PbrMaps>, String> {
         let path = |ch: &str| dir.join(pattern.replace("{mat}", mat).replace("{channel}", ch));
         let read = |ch: &str, linear: bool| -> Result<Option<Mipped>, String> {
             let p = path(ch);
@@ -215,12 +220,24 @@ impl PbrMaps {
             }
             Ok(Some(Mipped::new(read_png(&p, linear)?)))
         };
-        let base = read("baseColor", false)?;
+        let p = path("baseColor");
+        let cut = if keep_alpha && p.exists() {
+            let bytes = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+            crate::sky::decode_cutout(&bytes, false).map_err(|e| format!("{}: {e}", p.display()))?
+        } else {
+            None
+        };
+        let (base, alpha) = match cut {
+            Some((colour, alpha)) => (Some(Mipped::new(colour)), Some(Mipped::new(alpha))),
+            None => (read("baseColor", false)?, None),
+        };
         if base.is_none() {
             return Ok(None);
         }
         let mut maps = PbrMaps {
             base,
+            alpha,
+            source: None,
             roughness: read("roughness", true)?,
             metallic: read("metallic", true)?,
             normal: read("normal", true)?,
@@ -254,6 +271,15 @@ impl PbrMaps {
         maps.hash = h.finish();
         maps.packed = Packed::new(&maps);
         Ok(maps)
+    }
+
+    /// This embedded map again with its alpha, or `None` if it has none to keep.
+    pub(crate) fn cut_out(&self) -> Result<Option<PbrMaps>, String> {
+        let Some(bytes) = &self.source else { return Ok(None) };
+        let Some((colour, alpha)) = crate::sky::decode_cutout(bytes, false)? else { return Ok(None) };
+        let mut maps = PbrMaps { base: Some(Mipped::new(colour)), alpha: Some(Mipped::new(alpha)), hash: self.hash, tinted: true, ..Default::default() };
+        maps.packed = Packed::new(&maps);
+        Ok(Some(maps))
     }
 
     /// Every map at `uv` and mip level `lod`.

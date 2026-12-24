@@ -329,3 +329,273 @@ fn a_marker_with_a_bone_follows_it_and_keeps_its_place() {
         assert!(wrong.export_rigged_glb(&wrong.rig).err().unwrap().to_string().contains(why));
     }
 }
+
+/// Diagonal bones, one straight down, a chain, a marker and a clip that turns and moves them.
+/// `ORIENT` is replaced by the option under test.
+const DIAGONAL: &str = r#"
+units("m")
+bone("Hips", "", (0, 0, 0), (0, 0, 0.4) ORIENT)
+bone("Spine", "Hips", (0, 0, 0.4), (0, 1, 1.4) ORIENT)
+bone("Head", "Spine", (0, 1, 1.4), (0.5, 0.7, 1.9) ORIENT)
+bone("Ram", "Hips", (0.3, 0, 0.4), (0.3, 0, -0.6) ORIENT)
+hips = box(0.3, 0.3, 0.3, at=(0, 0, 0.2))
+ram = tube([(0.3, 0, 0.4), (0.3, 0, -0.6)], r=0.05)
+trunk = tube([(0, 0, 0.4), (0, 1, 1.4), (0.5, 0.7, 1.9)], r=0.05)
+bind("hips", "Hips")
+bind("ram", "Ram")
+bind("trunk", ["Spine", "Head"])
+marker("Pin", at=(0.2, 1, 1.5), rot=(10, 20, 30), bone="Spine")
+spring("Head", "Head")
+key("work", 0.0, "Spine", (0, 0, 0))
+key("work", 1.0, "Spine", (40, -25, 70, 0.1, 0.2, -0.3))
+key("work", 0.0, "Head", (0, 0, 0))
+key("work", 1.0, "Head", (0, 80, 15))
+key("work", 0.0, "Ram", (0, 0, 0))
+key("work", 1.0, "Ram", (-120, 10, 0, 0, 0, 0.5))
+"#;
+
+type Matrix = [[f64; 4]; 4];
+
+fn product(a: &Matrix, b: &Matrix) -> Matrix {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|i| a[r][i] * b[i][c]).sum()))
+}
+
+fn point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
+}
+
+/// The global matrix of every node at `time`, as a viewer would play `clip`.
+fn globals(json: &Value, bin: &[u8], clip: Option<&str>, time: f64) -> Vec<Matrix> {
+    let nodes = json["nodes"].as_array().unwrap();
+    let numbers = |v: &Value, default: &[f64]| -> Vec<f64> {
+        v.as_array().map_or(default.to_vec(), |a| a.iter().map(|x| x.as_f64().unwrap()).collect())
+    };
+    let mut locals: Vec<[Vec<f64>; 2]> = nodes
+        .iter()
+        .map(|n| [numbers(&n["translation"], &[0.0; 3]), numbers(&n["rotation"], &[0.0, 0.0, 0.0, 1.0])])
+        .collect();
+    let animation = clip.map(|c| json["animations"].as_array().unwrap().iter().find(|a| a["name"] == c).unwrap());
+    for channel in animation.iter().flat_map(|a| a["channels"].as_array().unwrap()) {
+        let sampler = &animation.unwrap()["samplers"][channel["sampler"].as_u64().unwrap() as usize];
+        let (slot, width) = if channel["target"]["path"] == "rotation" { (1, 4) } else { (0, 3) };
+        let times: Vec<f64> = floats(json, bin, &sampler["input"], 1).iter().map(|v| f64::from(v[0])).collect();
+        let values = floats(json, bin, &sampler["output"], width);
+        let next = times.iter().position(|t| *t > time).unwrap_or(times.len() - 1).max(1);
+        let f = ((time - times[next - 1]) / (times[next] - times[next - 1])).clamp(0.0, 1.0);
+        // Neighbouring keys are a few degrees apart, so a normalised blend is close to slerp.
+        let mut v: Vec<f64> = (0..width)
+            .map(|i| f64::from(values[next - 1][i]) * (1.0 - f) + f64::from(values[next][i]) * f)
+            .collect();
+        if width == 4 {
+            let len = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            v.iter_mut().for_each(|x| *x /= len);
+        }
+        locals[channel["target"]["node"].as_u64().unwrap() as usize][slot] = v;
+    }
+    let mut out: Vec<Matrix> = locals
+        .iter()
+        .map(|[t, q]| {
+            let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+            [
+                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y), t[0]],
+                [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x), t[1]],
+                [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y), t[2]],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        })
+        .collect();
+    let local = out.clone();
+    for (i, m) in out.iter_mut().enumerate() {
+        let mut at = i;
+        while let Some(p) = nodes.iter().position(|n| n["children"].as_array().is_some_and(|c| c.contains(&at.into()))) {
+            *m = product(&local[p], m);
+            at = p;
+        }
+    }
+    out
+}
+
+/// Every skinned vertex of the file at `time`.
+fn skinned(glb: &[u8], clip: Option<&str>, time: f64) -> Vec<[f64; 3]> {
+    let (json, bin) = chunks(glb);
+    let world = globals(&json, bin, clip, time);
+    let skin = &json["skins"][0];
+    let binds = floats(&json, bin, &skin["inverseBindMatrices"], 16);
+    let joints: Vec<Matrix> = skin["joints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&binds)
+        .map(|(j, b)| {
+            let bind = std::array::from_fn(|r| std::array::from_fn(|c| f64::from(b[c * 4 + r])));
+            product(&world[j.as_u64().unwrap() as usize], &bind)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for node in json["nodes"].as_array().unwrap().iter().filter(|n| !n["skin"].is_null()) {
+        for prim in json["meshes"][node["mesh"].as_u64().unwrap() as usize]["primitives"].as_array().unwrap() {
+            let attributes = &prim["attributes"];
+            let positions = floats(&json, bin, &attributes["POSITION"], 3);
+            let weights = floats(&json, bin, &attributes["WEIGHTS_0"], 4);
+            let acc = &json["accessors"][attributes["JOINTS_0"].as_u64().unwrap() as usize];
+            let view = &json["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
+            let at = view["byteOffset"].as_u64().unwrap() as usize;
+            for (i, p) in positions.iter().enumerate() {
+                let p: [f64; 3] = std::array::from_fn(|c| f64::from(p[c]));
+                let mut v = [0.0; 3];
+                for (slot, w) in weights[i].iter().enumerate() {
+                    let b = at + (i * 4 + slot) * 2;
+                    let moved = point(&joints[usize::from(u16::from_le_bytes([bin[b], bin[b + 1]]))], p);
+                    v = std::array::from_fn(|c| v[c] + f64::from(*w) * moved[c]);
+                }
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn assert_same_motion(plain: &[u8], turned: &[u8], clip: &str) {
+    for (name, time) in [(None, 0.0), (Some(clip), 0.0), (Some(clip), 0.17), (Some(clip), 0.5), (Some(clip), 0.83), (Some(clip), 1.0)] {
+        let (a, b) = (skinned(plain, name, time), skinned(turned, name, time));
+        assert!(!a.is_empty());
+        assert_eq!(a.len(), b.len());
+        for (p, q) in a.iter().zip(&b) {
+            assert!(p.iter().zip(q).all(|(x, y)| (x - y).abs() < 2e-6), "{name:?} at {time}: {p:?} {q:?}");
+        }
+    }
+}
+
+#[test]
+fn orient_turns_the_joints_without_changing_the_motion() {
+    let plain = scene(&DIAGONAL.replace("ORIENT", ""));
+    let turned = scene(&DIAGONAL.replace("ORIENT", ", orient=true"));
+    for game in [None, Some(GameReady { atlas_size: 64, roughness_map: false })] {
+        let a = plain.export_rigged_glb_with(&plain.rig, game.as_ref()).unwrap().bytes;
+        let b = turned.export_rigged_glb_with(&turned.rig, game.as_ref()).unwrap().bytes;
+        assert_same_motion(&a, &b, "work");
+        let ((ja, ba), (jb, bb)) = (chunks(&a), chunks(&b));
+        let index = |json: &Value, name: &str| json["nodes"].as_array().unwrap().iter().position(|n| n["name"] == name).unwrap();
+        // The marker keeps its place and turn through the clip.
+        for time in [0.0, 0.5, 1.0] {
+            let (ma, mb) = (globals(&ja, ba, Some("work"), time), globals(&jb, bb, Some("work"), time));
+            let (ma, mb) = (ma[index(&ja, "Pin")], mb[index(&jb, "Pin")]);
+            assert!(ma.iter().flatten().zip(mb.iter().flatten()).all(|(x, y)| (x - y).abs() < 2e-6), "{ma:?} {mb:?}");
+        }
+        // +Y of each joint points from head to tail.
+        let world = globals(&jb, bb, None, 0.0);
+        for bone in &turned.rig.bones {
+            let d: [f64; 3] = std::array::from_fn(|i| bone.tail[i] - bone.head[i]);
+            let len = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let want = [d[0] / len, d[2] / len, -d[1] / len];
+            let m = world[index(&jb, &bone.name)];
+            for (row, want) in m.iter().zip(want) {
+                assert!((row[1] - want).abs() < 1e-6, "{} {m:?}", bone.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn orient_names_the_spring_axis_and_leaves_hitboxes_on_the_model_axes() {
+    let written = |orient: &str, name: &str| {
+        let scene = scene(&DIAGONAL.replace("ORIENT", orient));
+        let path = std::env::temp_dir().join(format!("sculta_{name}_{}.glb", std::process::id()));
+        scene.export_rigged_glb_path(&scene.rig, &path).unwrap();
+        let read = |suffix: &str| std::fs::read_to_string(format!("{}{suffix}", path.display())).unwrap();
+        let out = (read(".springs.json"), read(".hitboxes.json"));
+        for suffix in ["", ".springs.json", ".hitboxes.json"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).unwrap();
+        }
+        out
+    };
+    let (plain, turned) = (written("", "plain"), written(", orient=true", "turned"));
+    assert_eq!(plain.1, turned.1);
+    let axis = |springs: &str| serde_json::from_str::<Value>(springs).unwrap()[0]["end_axis"].clone();
+    assert_eq!(axis(&turned.0), "+Y");
+}
+
+#[test]
+fn orient_converts_a_retargeted_clip() {
+    let source = scene(
+        r#"
+bone("Hips", "", (0, 0, 1), (0, 0, 1.2))
+bone("Spine", "Hips", (0, 0, 1.2), (0, 0, 1.6))
+bone("Head", "Spine", (0, 0, 1.6), (0, 0, 1.9))
+torso = box(0.2, 0.2, 0.6, at=(0, 0, 1.4))
+bind("torso", ["Hips", "Spine", "Head"])
+key("work", 0.0, "Spine", (0, 0, 0))
+key("work", 1.0, "Spine", (30, 20, 40))
+key("work", 0.0, "Head", (0, 0, 0))
+key("work", 1.0, "Head", (-20, 0, 60))
+"#,
+    );
+    let source = source.export_rigged_glb(&source.rig).unwrap().bytes;
+    let taken = |orient: &str| {
+        let mut scene = Scene::new();
+        scene.insert_asset("work.glb".to_string(), source.clone());
+        let script = DIAGONAL.replace("ORIENT", orient);
+        let script = script.split("key(").next().unwrap();
+        eval_script_typed(&mut scene, Dialect::Pipe, &format!("{script}retarget(\"work\", from=\"work.glb\")\n")).unwrap();
+        assert!(!scene.rig.anims["work"].loaded.is_empty(), "retarget writes joint-space channels");
+        scene.export_rigged_glb(&scene.rig).unwrap().bytes
+    };
+    assert_same_motion(&taken(""), &taken(", orient=true"), "work");
+}
+
+#[test]
+fn orient_is_refused_where_it_has_no_meaning() {
+    let flat = scene("a = box(1, 1, 1)\nbone(\"a\", \"\", (0,0,0), (0,0,0), orient=true)\nbind(\"a\", \"a\")");
+    assert!(flat.export_rigged_glb(&flat.rig).err().unwrap().to_string().contains("tail is at its head"));
+    let made = scene(&DIAGONAL.replace("ORIENT", ""));
+    let glb = made.export_rigged_glb(&made.rig).unwrap().bytes;
+    for line in ["bone(\"Hips\", \"\", (0,0,0), (0,0,1), orient=true)", "bone(\"New\", \"Hips\", (0,0,0), (0,1,1), orient=true)"] {
+        let mut scene = Scene::new();
+        scene.insert_asset("made.glb".to_string(), glb.clone());
+        let script = format!("units(\"m\")\nload_rig(\"made.glb\")\n{line}\n");
+        let refused = eval_script_typed(&mut scene, Dialect::Pipe, &script)
+            .map_err(|e| e.to_string())
+            .and_then(|_| scene.export_rigged_glb(&scene.rig).map(|_| ()).map_err(|e| e.to_string()));
+        assert!(refused.err().unwrap().contains("orient"));
+    }
+}
+
+/// A thin string pulled at its middle: `tube()` gives it an extra ring near each end for Booleans,
+/// which must not reach the skin, or its weights kink the straight runs (issue #130).
+#[test]
+fn a_skinned_tube_has_no_end_rings_to_kink_it() {
+    let path = "[(0, 0, 0.462), (0, 0, 0), (0, 0, -0.462)]";
+    let tip = "box(0.01, 0.01, 0.01, at=(0, 0, 0.458))";
+    let rig = r#"
+bone("Root", "", (0, 0, -0.07), (0, 0, 0.07))
+bone("T", "Root", (0, 0, 0.462), (0, 0, 0.30))
+bone("M", "Root", (0, 0, 0), (0, -0.03, 0))
+bind("s", ["T", "M"], falloff=3, influences=2)
+key("draw", 0, "M", (0, 0, 0))
+key("draw", 1, "M", (0, 0, 0, 0, -0.3, 0))
+"#;
+    // The ring stands 40 radii, 0.1, in from each end.
+    let ringed = |heights: Vec<f64>| heights.iter().any(|z| (z.abs() - 0.362).abs() < 1e-4);
+    for part in [
+        format!("tube({path}, r=0.0025)"),
+        format!("tube({path}, r=0.0025) | cut({tip})"),
+        format!("union([tube({path}, r=0.0025), box(0.01, 0.01, 0.01, at=(0.2, 0, 0))])"),
+    ] {
+        let scene = scene(&format!("s = {part}{rig}"));
+        assert!(ringed(scene.get_part("s").unwrap().verts.iter().map(|v| v.z).collect()), "{part}");
+        let (posed, _) = scene.rig.posed_mesh(&scene, &Default::default()).unwrap();
+        assert!(!ringed(posed.verts.iter().map(|v| v.z).collect()), "{part}");
+        assert!(sculta_core::invariants::MeshInvariants::compute(&posed).watertight, "{part}");
+        for game in [None, Some(&GameReady::default())] {
+            let glb = scene.export_rigged_glb_with(&scene.rig, game).unwrap().bytes;
+            let (json, bin) = chunks(&glb);
+            for mesh in json["meshes"].as_array().unwrap() {
+                for prim in mesh["primitives"].as_array().unwrap() {
+                    let at = floats(&json, bin, &prim["attributes"]["POSITION"], 3);
+                    // The file is Y-up.
+                    assert!(!ringed(at.iter().map(|p| f64::from(p[1])).collect()), "{part}");
+                }
+            }
+        }
+    }
+}

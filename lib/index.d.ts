@@ -63,6 +63,7 @@ export interface ScultaInvariants {
   tris: number;
   watertight: boolean;
   non_manifold_edges: number;
+  non_manifold_verts: number;
   boundary_edges: number;
   euler: number;
   genus: number;
@@ -221,6 +222,8 @@ export class ScultaSession {
     labels?: boolean;
   }): Uint8Array;
   /** Record that the current scene revision has been visually rendered (e.g. after writing a PNG). */
+  /** Whether the loaded WASM module supports deferred render-freshness tracking. */
+  canMarkRendered(): boolean;
   markRendered(): void;
   /** Render a 1200x900 dimensioned SVG blueprint of all named scene parts combined. */
   exportSceneSvg(): string;

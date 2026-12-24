@@ -133,8 +133,18 @@ pub fn run_stdio_server_with_roots(roots: &[PathBuf]) -> io::Result<()> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    // Split on bytes: `lines()` fails on a non-UTF-8 request and would end the session.
+    for line in stdin.lock().split(b'\n') {
+        let Ok(line) = String::from_utf8(line?) else {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "Parse error: request is not valid UTF-8" }
+            });
+            writeln!(out, "{err}")?;
+            out.flush()?;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

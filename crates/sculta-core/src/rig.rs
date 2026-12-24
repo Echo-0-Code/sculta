@@ -11,6 +11,7 @@
 use crate::instancing::Trs;
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
+use crate::primitives::END_RUN_TAG;
 use crate::scene::Scene;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -26,6 +27,10 @@ pub struct Bone {
     /// Rest transform of a bone loaded from a file. Script bones have none: no turn, no scale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest: Option<crate::rig_import::Rest>,
+    /// Give the joint of a script bone a rest turn in the rigged export, so that its +Y runs from
+    /// `head` to `tail`. The motion is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orient: bool,
 }
 
 /// A part follows one bone rigidly, or bends smoothly along several.
@@ -179,6 +184,24 @@ pub struct Rig {
     pub loaded_skins: BTreeMap<String, std::sync::Arc<crate::rig_import::LoadedSkin>>,
 }
 
+/// What `reach` does at the end of the limb besides placing its tip.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EndTurn {
+    /// Degrees about the solved end bone's own axis.
+    pub twist: f64,
+    /// World direction of the one bone after the solved chain (a hand's fingers).
+    pub aim: Option<[f64; 3]>,
+    /// World direction of that bone's upper side (the back of a T-posed hand). That side at rest is
+    /// +Z made square to the bone, or -Y (the front) for a bone within 10 degrees of vertical.
+    pub up: Option<[f64; 3]>,
+}
+
+impl From<f64> for EndTurn {
+    fn from(twist: f64) -> Self {
+        Self { twist, ..Self::default() }
+    }
+}
+
 /// A capsule fitted to the vertices one bone owns, in model units (Z up).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hitbox {
@@ -256,6 +279,23 @@ fn axis_angle(axis: Vec3, deg: f64) -> [[f64; 3]; 3] {
         [y * x * k + z * sin, cos + y * y * k, y * z * k - x * sin],
         [z * x * k - y * sin, z * y * k + x * sin, cos + z * z * k],
     ]
+}
+
+/// Columns: `along`, `up` made square to it, and their cross. `None` without a direction or a
+/// sideways part of `up`.
+fn basis(along: Vec3, up: Vec3) -> Option<[[f64; 3]; 3]> {
+    if along.len() < 1e-9 || up.len() < 1e-9 {
+        return None;
+    }
+    let x = along.normalized();
+    let up = up.normalized();
+    let y = up - x * up.dot(x);
+    if y.len() < 1e-6 {
+        return None;
+    }
+    let y = y.normalized();
+    let z = x.cross(y);
+    Some([[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]])
 }
 
 /// Inverse of `Vec3::euler_xyz_deg_matrix` (`Rz*Ry*Rx`).
@@ -376,8 +416,10 @@ fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
 }
 
 /// Part `name` of `scene` in model space, for a weight transfer's source.
-fn scene_part(scene: &Scene, name: &str) -> Option<PolyMesh> {
-    scene.placed_nodes().find(|n| n.name == name).map(|n| n.world_mesh().into_owned())
+fn scene_part(rig: &Rig, scene: &Scene, name: &str) -> Option<PolyMesh> {
+    let mut mesh = scene.placed_nodes().find(|n| n.name == name)?.world_mesh().into_owned();
+    rig.drop_end_rings(name, &mut mesh);
+    Some(mesh)
 }
 
 /// A mesh's triangles in a uniform grid, for finding the nearest point on its surface.
@@ -532,6 +574,12 @@ impl Rig {
             if all.into_iter().any(|v| !v.is_finite()) {
                 return Err(format!("rig: bone '{}' has a non-finite head or tail", b.name));
             }
+            if b.orient && Vec3::from_array(b.head) == Vec3::from_array(b.tail) {
+                return Err(format!("rig: bone '{}' has orient but its tail is at its head", b.name));
+            }
+        }
+        if self.has_rest() && self.bones.iter().any(|b| b.orient) {
+            return Err("rig: orient is for script rigs; a loaded skeleton keeps its own joint turns".into());
         }
         for b in &self.bones {
             if !b.parent.is_empty() && !seen.contains(b.parent.as_str()) {
@@ -688,6 +736,80 @@ impl Rig {
         out.truncate(4);
         normalise(&mut out);
         out
+    }
+
+    /// Take the extra rings `tube()` puts near its open ends out of a part that bends. They keep
+    /// Booleans robust, but a ring takes its weights from where it lies, which kinks a string
+    /// stretched between two bones. A rigid part keeps them, and so does one with shape keys,
+    /// whose offsets go by vertex.
+    pub(crate) fn drop_end_rings(&self, part: &str, mesh: &mut PolyMesh) {
+        let bends = self.bind.get(part).is_some_and(|b| b.bones().len() > 1)
+            || self.transfer.contains_key(part)
+            || self.weights.iter().any(|b| b.part == part);
+        if !bends || self.shapes.iter().any(|s| s.part == part) {
+            return;
+        }
+        // For each vertex: the faces on it, and whether it is on an end run and on the tube beyond.
+        let mut faces: Vec<Vec<usize>> = vec![Vec::new(); mesh.verts.len()];
+        let mut sides = vec![(false, false); mesh.verts.len()];
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let (end, tube) = (f.has_tag(END_RUN_TAG), f.has_tag("tube"));
+            for &v in &f.verts {
+                faces[v].push(fi);
+                sides[v].0 |= end;
+                sides[v].1 |= tube && !end;
+            }
+        }
+        let mut dropped = false;
+        for v in 0..mesh.verts.len() {
+            if sides[v] != (true, true) {
+                continue;
+            }
+            let at = mesh.verts[v];
+            // Edge neighbours of `v`, each with whether its edge is on an end run.
+            let mut next: Vec<(usize, bool)> = Vec::new();
+            for &fi in &faces[v] {
+                let f = &mesh.faces[fi];
+                let n = f.verts.len();
+                let Some(i) = f.verts.iter().position(|&x| x == v) else { continue };
+                let end = f.has_tag(END_RUN_TAG);
+                next.extend([f.verts[(i + 1) % n], f.verts[(i + n - 1) % n]].map(|u| (u, end)));
+            }
+            // The ring slides along its straight wall edge onto the end of the tube.
+            let toward = |u: usize| (mesh.verts[u] - at).normalized();
+            let Some(u) = next.iter().filter(|n| n.1).map(|n| n.0).find(|&u| {
+                next.iter().any(|&(w, end)| !end && (toward(u) + toward(w)).len() < 1e-4)
+            }) else {
+                continue;
+            };
+            // Every face it moves must stay in its own plane.
+            let step = mesh.verts[u] - at;
+            if faces[v].iter().any(|&fi| step.dot(mesh.face_normal(fi)).abs() > 1e-6 * step.len()) {
+                continue;
+            }
+            for fi in std::mem::take(&mut faces[v]) {
+                let f = &mut mesh.faces[fi];
+                let Some(i) = f.verts.iter().position(|&x| x == v) else { continue };
+                if f.verts.contains(&u) {
+                    // The face has both ends of the edge: it loses the corner.
+                    if f.uvs.len() == f.verts.len() {
+                        f.uvs.remove(i);
+                    }
+                    if f.colors.len() == f.verts.len() {
+                        f.colors.remove(i);
+                    }
+                    f.verts.remove(i);
+                } else {
+                    f.verts[i] = u;
+                    faces[u].push(fi);
+                }
+            }
+            dropped = true;
+        }
+        if dropped {
+            mesh.faces.retain(|f| f.verts.len() >= 3);
+            mesh.compact_unused_verts();
+        }
     }
 
     /// Skin weights of every vertex of `mesh` (part `part`, model space). With `smooth` passes the
@@ -867,7 +989,8 @@ impl Rig {
         let mut out: Option<PolyMesh> = None;
         for node in scene.placed_nodes() {
             let mut mesh = node.world_mesh().into_owned();
-            let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(scene, name))?;
+            self.drop_end_rings(node.name, &mut mesh);
+            let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(self, scene, name))?;
             let colors: Vec<[f32; 3]> = all
                 .into_iter()
                 .map(|weights| {
@@ -923,8 +1046,9 @@ impl Rig {
             if !self.bind.contains_key(node.name) {
                 continue;
             }
-            let mesh = node.world_mesh();
-            let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(scene, name))?;
+            let mut mesh = node.world_mesh().into_owned();
+            self.drop_end_rings(node.name, &mut mesh);
+            let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(self, scene, name))?;
             for (&v, w) in mesh.verts.iter().zip(all) {
                 if let Some(&(i, wt)) = w.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
                     if wt >= 0.5 {
@@ -1295,7 +1419,84 @@ impl Rig {
         Ok(out)
     }
 
-    /// `solve_reach` stored in the named pose.
+    /// [`Rig::solve_reach_twist`], then the local angles of the bone after `end` that point it
+    /// along `turn.aim` with `turn.up` on top, whatever the limb above it does.
+    fn solve_reach_end(
+        &self,
+        pose: &Pose,
+        end: &str,
+        target: [f64; 3],
+        bend: Option<[f64; 3]>,
+        chain: usize,
+        turn: EndTurn,
+    ) -> Result<Vec<(String, [f64; 3])>, String> {
+        let mut solved = self.solve_reach_twist(pose, end, target, bend, chain, turn.twist)?;
+        if turn.aim.is_none() && turn.up.is_none() {
+            return Ok(solved);
+        }
+        let children: Vec<&Bone> = self.bones.iter().filter(|b| b.parent == end).collect();
+        let hand = match children.as_slice() {
+            [hand] => *hand,
+            [] => return Err(format!("reach: aim=/up= turn the bone after '{end}', but it has no child bone")),
+            many => {
+                let names: Vec<&str> = many.iter().map(|b| b.name.as_str()).collect();
+                return Err(format!(
+                    "reach: aim=/up= turn the bone after '{end}', but it has {} child bones ({}); pose() the one you mean",
+                    names.len(),
+                    names.join(", ")
+                ));
+            }
+        };
+        let along = Vec3::from_array(hand.tail) - Vec3::from_array(hand.head);
+        if along.len() < 1e-9 {
+            return Err(format!("reach: '{}' has no length, so it cannot be aimed", hand.name));
+        }
+        let along = along.normalized();
+        // Within 10 degrees of vertical, +Z says nothing useful about the bone's sides.
+        let top = if along.z.abs() > 0.985 { Vec3::new(0.0, -1.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
+        let rest = basis(along, top).ok_or_else(|| format!("reach: '{}' has no sides to roll", hand.name))?;
+
+        let mut posed = pose.clone();
+        for (bone, a) in &solved {
+            posed.insert(bone.clone(), [a[0], a[1], a[2], 0.0, 0.0, 0.0]);
+        }
+        posed.remove(&hand.name);
+        // The hand unturned: what it inherits from the limb above.
+        let index = self.bones.iter().position(|b| b.name == hand.name).ok_or("reach: no such bone")?;
+        let inherited = self.world_transforms(&posed)?[index].r;
+
+        let aim = turn.aim.map(Vec3::from_array);
+        if aim.is_some_and(|v| v.len() < 1e-9) {
+            return Err("reach: aim= has no length; give a direction like (0,1,0)".into());
+        }
+        let world = match (aim, turn.up.map(Vec3::from_array)) {
+            (_, Some(up)) => {
+                if up.len() < 1e-9 {
+                    return Err("reach: up= has no length; give a direction like (0,0,1)".into());
+                }
+                let along = aim.unwrap_or_else(|| along.mul_mat3(&inherited));
+                let wanted = basis(along, up).ok_or_else(|| {
+                    let what = if aim.is_some() { "aim=".to_string() } else { format!("the direction of '{}'", hand.name) };
+                    format!("reach: up= is parallel to {what}; give a sideways direction")
+                })?;
+                mat_mul(&wanted, &transpose(&rest))
+            }
+            (Some(aim), None) => {
+                mat_mul(&shortest_arc(along.mul_mat3(&inherited), aim.normalized()), &inherited)
+            }
+            (None, None) => return Ok(solved),
+        };
+        let mut angles = euler_xyz_deg(&mat_mul(&transpose(&inherited), &world));
+        if let Some([lo, hi]) = self.limits.get(&hand.name) {
+            for i in 0..3 {
+                angles[i] = angles[i].clamp(lo[i], hi[i]);
+            }
+        }
+        solved.push((hand.name.clone(), angles));
+        Ok(solved)
+    }
+
+    /// `solve_reach` stored in the named pose. `turn` is the twist in degrees, or an [`EndTurn`].
     pub fn reach_pose(
         &mut self,
         name: &str,
@@ -1303,10 +1504,10 @@ impl Rig {
         target: [f64; 3],
         bend: Option<[f64; 3]>,
         chain: usize,
-        twist: f64,
+        turn: impl Into<EndTurn>,
     ) -> Result<(), String> {
         let current = if self.poses.contains_key(name) { self.pose_named(name, 0.0)? } else { Pose::new() };
-        let solved = self.solve_reach_twist(&current, end, target, bend, chain, twist)?;
+        let solved = self.solve_reach_end(&current, end, target, bend, chain, turn.into())?;
         let pose = self.poses.entry(name.to_string()).or_default();
         for (bone, angles) in solved {
             pose.insert(bone, angles.to_vec());
@@ -1316,7 +1517,7 @@ impl Rig {
 
     /// `solve_reach` stored as keys of a clip at `time`. The target is met at the key; between
     /// keys the angles are interpolated, so add keys where a hand or foot must stay put.
-    #[expect(clippy::too_many_arguments, reason = "mirrors the reach_key(clip, time, bone, target, bend=, chain=, twist=) script call")]
+    #[expect(clippy::too_many_arguments, reason = "mirrors the reach_key(clip, time, bone, target, bend=, chain=, twist=, aim=, up=) script call")]
     pub fn reach_key(
         &mut self,
         clip: &str,
@@ -1325,12 +1526,16 @@ impl Rig {
         target: [f64; 3],
         bend: Option<[f64; 3]>,
         chain: usize,
-        twist: f64,
+        turn: impl Into<EndTurn>,
     ) -> Result<(), String> {
+        let turn = turn.into();
         let current = self.anims.contains_key(clip).then(|| self.pose_named(clip, time)).transpose()?.unwrap_or_default();
-        let solved = self.solve_reach_twist(&current, end, target, bend, chain, twist)?;
+        let solved = self.solve_reach_end(&current, end, target, bend, chain, turn)?;
+        let aimed = turn.aim.is_some() || turn.up.is_some();
+        let hand = self.bones.iter().find(|b| aimed && b.parent == end).map(|b| b.name.clone());
         let tracks = &mut self.anims.entry(clip.to_string()).or_default().tracks;
         for (bone, mut angles) in solved {
+            let free = hand.as_ref() == Some(&bone) && !self.limits.contains_key(&bone);
             let keys = tracks.entry(bone).or_default();
             // Stay near the key before, so interpolation does not spin the long way round.
             let previous = keys
@@ -1338,8 +1543,19 @@ impl Rig {
                 .filter(|k| k.len() >= 4 && k[0] < time)
                 .max_by(|x, y| x[0].total_cmp(&y[0]));
             if let Some(previous) = previous {
-                for (angle, last) in angles.iter_mut().zip(&previous[1..4]) {
-                    *angle += ((last - *angle) / 360.0).round() * 360.0;
+                let near = |mut a: [f64; 3]| {
+                    for (angle, last) in a.iter_mut().zip(&previous[1..4]) {
+                        *angle += ((last - *angle) / 360.0).round() * 360.0;
+                    }
+                    a
+                };
+                let far = |a: [f64; 3]| a.iter().zip(&previous[1..4]).map(|(x, y)| (x - y).abs()).sum::<f64>();
+                // A hand turns any way at all, so also try the other Euler triple of the same
+                // rotation; a limit is written in the first, so leave a limited hand alone.
+                let other = near([angles[0] + 180.0, 180.0 - angles[1], angles[2] + 180.0]);
+                angles = near(angles);
+                if free && far(other) < far(angles) {
+                    angles = other;
                 }
             }
             keys.retain(|k| k.first() != Some(&time));
@@ -1404,6 +1620,7 @@ impl Rig {
         let mut seen = BTreeSet::new();
         for node in scene.placed_nodes() {
             let mut mesh = node.world_mesh().into_owned();
+            self.drop_end_rings(node.name, &mut mesh);
             // An instance binds through its own name, else the part it was spawned from.
             if let Some(bind) = self.bind.get(node.name) {
                 seen.insert(node.name.to_string());
@@ -1414,7 +1631,7 @@ impl Rig {
                         *v = a.apply(*v);
                     }
                 } else {
-                    let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(scene, name))?;
+                    let all = self.part_skin_weights(node.name, &mesh, &|name| scene_part(self, scene, name))?;
                     for (v, weights) in mesh.verts.iter_mut().zip(all) {
                         let mut p = Vec3::new(0.0, 0.0, 0.0);
                         for (i, weight) in weights {
@@ -1697,6 +1914,102 @@ mod tests {
     }
 
     #[test]
+    fn reach_aims_and_rolls_the_bone_after_the_limb() {
+        let mut rig = Rig::from_json(
+            r#"{"bones":[{"name":"Spine","head":[0,0,-0.1],"tail":[0,0,0]},
+                {"name":"Upper","parent":"Spine","head":[0,0,0],"tail":[0.3,0,0]},
+                {"name":"Lower","parent":"Upper","head":[0.3,0,0],"tail":[0.57,0,0]},
+                {"name":"Hand","parent":"Lower","head":[0.57,0,0],"tail":[0.66,0,0]}],
+              "poses":{"lean":{"Spine":[25,10,-40]}},
+              "anims":{"go":{"tracks":{"Spine":[[0,0,0,0],[1,0,30,60]]}}}}"#,
+        )
+        .unwrap();
+        let (target, bend) = ([0.2, 0.3, -0.1], Some([0.0, 0.0, -1.0]));
+        // The hand points +X at rest with +Z on top.
+        let hand = |rig: &Rig, name: &str, time: f64| {
+            let pose = rig.pose_named(name, time).unwrap();
+            let w = rig.world_transforms(&pose).unwrap()[3];
+            (Vec3::new(1.0, 0.0, 0.0).mul_mat3(&w.r), Vec3::new(0.0, 0.0, 1.0).mul_mat3(&w.r))
+        };
+        let directions = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, -2.0, 0.5]];
+        for (aim, up) in directions.iter().flat_map(|a| directions.iter().map(move |u| (*a, *u))) {
+            let (a, u) = (Vec3::from_array(aim).normalized(), Vec3::from_array(up).normalized());
+            let turn = EndTurn { twist: 35.0, aim: Some(aim), up: Some(up) };
+            let result = rig.reach_pose("lean", "Lower", target, bend, 2, turn);
+            if a.cross(u).len() < 1e-6 {
+                let e = result.unwrap_err();
+                assert!(e.contains("parallel"), "{aim:?} {up:?}: {e}");
+                continue;
+            }
+            result.unwrap();
+            let (fingers, back) = hand(&rig, "lean", 0.0);
+            assert!((fingers - a).len() < 1e-6, "aim {aim:?} up {up:?}: {fingers:?}");
+            let square = (u - a * u.dot(a)).normalized();
+            assert!((back - square).len() < 1e-6, "aim {aim:?} up {up:?}: {back:?}");
+            for (time, key) in [(0.0, "go"), (1.0, "go")] {
+                rig.reach_key(key, time, "Lower", target, bend, 2, turn).unwrap();
+                let (fingers, back) = hand(&rig, key, time);
+                assert!((fingers - a).len() < 1e-6 && (back - square).len() < 1e-6, "key {time}: {aim:?} {up:?}");
+            }
+        }
+        let aim_only = EndTurn { aim: Some([0.0, 1.0, 0.0]), ..EndTurn::default() };
+        rig.reach_pose("a", "Lower", target, bend, 2, aim_only).unwrap();
+        assert!((hand(&rig, "a", 0.0).0 - Vec3::new(0.0, 1.0, 0.0)).len() < 1e-6);
+        rig.reach_pose("plain", "Lower", target, bend, 2, 0.0).unwrap();
+        let carried = hand(&rig, "plain", 0.0).0;
+        let up_only = EndTurn { up: Some([0.0, 0.0, 1.0]), ..EndTurn::default() };
+        rig.reach_pose("u", "Lower", target, bend, 2, up_only).unwrap();
+        let (fingers, back) = hand(&rig, "u", 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        assert!((fingers - carried).len() < 1e-6);
+        assert!((back - (z - fingers * z.dot(fingers)).normalized()).len() < 1e-6);
+    }
+
+    #[test]
+    fn reach_key_keeps_an_aimed_hand_from_flipping_between_keys() {
+        let mut rig = Rig::from_json(
+            r#"{"bones":[{"name":"Upper","head":[0,0,0],"tail":[1,0,0]},
+                {"name":"Lower","parent":"Upper","head":[1,0,0],"tail":[2,0,0]},
+                {"name":"Hand","parent":"Lower","head":[2,0,0],"tail":[2.5,0,0]}]}"#,
+        )
+        .unwrap();
+        // A wrist pitching from 80 to 100 degrees crosses the pole of Euler XYZ.
+        for (time, deg) in [(0.0, 80.0_f64), (1.0, 100.0)] {
+            let (sin, cos) = deg.to_radians().sin_cos();
+            let turn = EndTurn { aim: Some([cos, 0.0, -sin]), up: Some([sin, 0.0, cos]), ..EndTurn::default() };
+            rig.reach_key("c", time, "Lower", [2.0, 0.0, 0.0], Some([0.0, 0.0, 1.0]), 2, turn).unwrap();
+        }
+        let bones = rig.posed_bones(&rig.pose_named("c", 0.5).unwrap()).unwrap();
+        assert!(close_to(bones[2].2, [2.0, 0.0, -0.5], 1e-6), "{:?}", bones[2].2);
+    }
+
+    #[test]
+    fn reach_aim_needs_one_child_and_usable_directions() {
+        let mut rig = Rig::from_json(
+            r#"{"bones":[{"name":"Upper","head":[0,0,0],"tail":[1,0,0]},
+                {"name":"Lower","parent":"Upper","head":[1,0,0],"tail":[2,0,0]},
+                {"name":"Hand","parent":"Lower","head":[2,0,0],"tail":[2,0,0]}]}"#,
+        )
+        .unwrap();
+        let fails = |rig: &mut Rig, turn: EndTurn| {
+            let e = rig.reach_pose("p", "Lower", [1.0, 1.0, 0.0], Some([0.0, 0.0, 1.0]), 2, turn).unwrap_err();
+            assert!(rig.poses.is_empty(), "a failed reach stores nothing");
+            e
+        };
+        let aim = |v| EndTurn { aim: Some(v), ..EndTurn::default() };
+        assert!(fails(&mut rig, aim([0.0, 1.0, 0.0])).contains("'Hand' has no length"));
+        rig.bones[2].tail = [2.5, 0.0, 0.0];
+        assert!(fails(&mut rig, aim([0.0; 3])).contains("aim= has no length"));
+        assert!(fails(&mut rig, EndTurn { up: Some([0.0; 3]), ..EndTurn::default() }).contains("up= has no length"));
+        let both = EndTurn { aim: Some([0.0, 1.0, 0.0]), up: Some([0.0, -3.0, 0.0]), ..EndTurn::default() };
+        assert!(fails(&mut rig, both).contains("parallel to aim="));
+        rig.bones.push(Bone { name: "Twist".into(), ..rig.bones[2].clone() });
+        assert!(fails(&mut rig, aim([0.0, 1.0, 0.0])).contains("2 child bones (Hand, Twist)"));
+        rig.bones.truncate(2);
+        assert!(fails(&mut rig, aim([0.0, 1.0, 0.0])).contains("no child bone"));
+    }
+
+    #[test]
     fn brushes_and_skin_settings_change_the_weights() {
         let mut rig = arm();
         rig.bind.insert("limb".into(), Bind::Many(vec!["Shoulder".into(), "Elbow".into()]));
@@ -1744,8 +2057,8 @@ mod tests {
         limb = crate::remesh::remesh_voxel(&limb, 0.05, 1).expect("remesh");
         limb.translate(Vec3::new(0.0, 0.0, 1.0));
         let mut rig = Rig::default();
-        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None });
-        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None });
+        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None, orient: false });
+        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None, orient: false });
         rig.bind.insert("limb".into(), Bind::Many(vec!["a".into(), "b".into()]));
         rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 4, smooth: 10 });
         let w = rig.mesh_skin_weights("limb", &limb);
@@ -1779,8 +2092,8 @@ mod tests {
         sleeve = crate::remesh::remesh_voxel(&sleeve, 0.05, 1).expect("remesh");
         sleeve.translate(Vec3::new(0.0, 0.0, 1.0));
         let mut rig = Rig::default();
-        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None });
-        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None });
+        rig.bones.push(Bone { name: "a".into(), parent: String::new(), head: [0.0, 0.0, 0.0], tail: [0.0, 0.0, 1.0], rest: None, orient: false });
+        rig.bones.push(Bone { name: "b".into(), parent: "a".into(), head: [0.0, 0.0, 1.0], tail: [0.0, 0.0, 2.0], rest: None, orient: false });
         rig.bind.insert("limb".into(), Bind::Many(vec!["a".into(), "b".into()]));
         rig.skin.insert("limb".into(), Skin { falloff: 4.0, influences: 4, smooth: 10 });
         rig.bind.insert("sleeve".into(), Bind::Many(vec!["a".into(), "b".into()]));

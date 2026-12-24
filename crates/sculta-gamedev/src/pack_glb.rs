@@ -287,6 +287,11 @@ pub fn merge_parts_non_boolean(parts: &[&PolyMesh]) -> PolyMesh {
     out
 }
 
+/// Godot's glTF importer rejects a file that requires `KHR_mesh_quantization`.
+fn uses_khr_quantization(opts: &CompileOptions) -> bool {
+    opts.quantize && opts.engine != GameEngine::Godot
+}
+
 fn compute_pivot_offset(mesh: &PolyMesh, mode: PivotMode) -> Vec3 {
     let bb = mesh.aabb();
     let c = bb.center();
@@ -659,8 +664,8 @@ impl GlbBuilder {
             && data
                 .iter()
                 .all(|uv| (0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]));
+        // Normalized `u16` UVs are core glTF 2.0, so they need no extension.
         if in_unit {
-            self.mark_extension("KHR_mesh_quantization", true);
             self.align4();
             let byte_offset = self.bin.len();
             for v in data {
@@ -1028,7 +1033,10 @@ struct VisualPackSettings<'a> {
     vcol_faces: Option<&'a [Vec<[f32; 4]>]>,
     generate_tangents: bool,
     optimize_vcache: bool,
+    /// Quantize UVs and colours (core glTF 2.0).
     quantize: bool,
+    /// Also quantize positions, normals and tangents (`KHR_mesh_quantization`).
+    khr_quantize: bool,
     weighted_normals: bool,
     weighted_normal_power: f64,
     mat_index_map: &'a [usize],
@@ -1072,7 +1080,7 @@ fn pack_visual_mesh(
     } else {
         mesh.compute_corner_normals()
     };
-    let quant_trs = if cfg.quantize {
+    let quant_trs = if cfg.khr_quantize {
         Some(mesh_gltf_quant_trs(mesh))
     } else {
         None
@@ -1230,7 +1238,7 @@ fn pack_visual_mesh(
             Some((orig, sc)) => builder.push_quantized_pos_accessor(&positions, orig, sc),
             None => builder.push_vec3_accessor(&positions, true, Some(34962)),
         };
-        let norm_acc = if cfg.quantize {
+        let norm_acc = if cfg.khr_quantize {
             builder.push_quantized_norm_accessor(&normals)
         } else {
             builder.push_vec3_accessor(&normals, false, Some(34962))
@@ -1247,7 +1255,7 @@ fn pack_visual_mesh(
             attrs.insert("TEXCOORD_1".into(), json!(uv1_acc));
         }
         if let Some(tans) = &tangents {
-            let tan_acc = if cfg.quantize {
+            let tan_acc = if cfg.khr_quantize {
                 builder.push_quantized_tangent_accessor(tans)
             } else {
                 builder.push_vec4_accessor(tans)
@@ -1611,6 +1619,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
             generate_tangents: opts.generate_tangents,
             optimize_vcache: opts.optimize_vcache,
             quantize: opts.quantize,
+            khr_quantize: uses_khr_quantization(opts),
             weighted_normals: opts.weighted_normals,
             weighted_normal_power: opts.weighted_normal_power,
             mat_index_map: &mat_index_map,
@@ -1658,6 +1667,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
                 generate_tangents: opts.generate_tangents,
                 optimize_vcache: opts.optimize_vcache,
                 quantize: opts.quantize,
+                khr_quantize: uses_khr_quantization(opts),
                 weighted_normals: opts.weighted_normals,
                 weighted_normal_power: opts.weighted_normal_power,
                 mat_index_map: &mat_index_map,
@@ -1741,7 +1751,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
         model_scale,
         lod0_extent: bbox_diagonal(&working),
         glb_bytes: glb.len(),
-        quantized: opts.quantize,
+        quantized: uses_khr_quantization(opts),
         weighted_normals: opts.weighted_normals,
         draw_calls_lod0: lod0_stats.draw_calls,
         material_count,

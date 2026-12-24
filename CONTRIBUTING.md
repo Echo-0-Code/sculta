@@ -18,14 +18,6 @@ npm run build:wasm && npm test   # WASM bundle + npm smoke tests
 
 Optional crates (excluded from `default-members`): `cargo build --release -p sculta-server`, `-p sculta-print`.
 
-Known failures on the 2026-12-21 verification run (details and evidence in `docs/lrd-fork.md` §5):
-
-- `cargo test -p sculta-core --test fuzz_invariants` aborts with `STATUS_STACK_BUFFER_OVERRUN` on Windows debug builds.
-- `cargo test -p sculta-lang --test lang_expressiveness` overflows the stack unless `RUST_MIN_STACK=67108864` is set.
-- `cargo test -p sculta-core --test decimate_borders` fails in `borders_hold_their_line`.
-
-If you touch those crates, say in your PR which of these failed before and after your change.
-
 ## Repo Layout
 
 - `crates/sculta-core` — mesh kernel, booleans, ops, UVs, spatial queries, preview renderer, import/export
@@ -47,7 +39,7 @@ If you touch those crates, say in your PR which of these failed before and after
 
 1. **Branch from `main`.** Name branches by type, as the existing branches do: `feat/<topic>`, `fix/<topic>`, `docs/<topic>`.
 2. **Test the crates you changed.** For example `cargo test -p sculta-core` or `cargo test -p sculta-lang`. Run `npm run build:wasm && npm test` if you change the WASM package or the npm surface.
-3. **Open a pull request into `Lost-Rabbit-Digital/sculta` `main`.** Use a PR body that states what changed and which tests you ran, including any of the known failures above.
+3. **Open a pull request into `Lost-Rabbit-Digital/sculta` `main`.** Use a PR body that states what changed and which tests you ran, including any test failures.
 4. **Keep licence and credit text.** Do not remove `LICENSE`, the `GPL-3.0-or-later` lines in `Cargo.toml` and the crate manifests, the licence section of `README.md`, or upstream author credit. Do not rewrite history to change authorship.
 
 Size of change:

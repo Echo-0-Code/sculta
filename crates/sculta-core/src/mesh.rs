@@ -20,6 +20,18 @@ pub struct Texture {
     pub data: Arc<[u8]>,
     /// glTF sampler `[magFilter, minFilter, wrapS, wrapT]`; `0` means the field is not set.
     pub sampler: [u16; 4],
+    /// How the material uses this image's alpha, when it is its `baseColorTexture`.
+    pub alpha: TextureAlpha,
+}
+
+/// glTF `alphaMode` of a material with a base colour image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TextureAlpha {
+    #[default]
+    Opaque,
+    Blend,
+    /// `MASK`, holding `alphaCutoff` as `f32::to_bits`.
+    Mask(u32),
 }
 
 /// An immutable semantic face tag. Clones share one allocation, so copying a mesh does not copy
@@ -1859,6 +1871,7 @@ impl PolyMesh {
         for (s, c) in by_ptr {
             *by_name.entry(s).or_insert(0) += c;
         }
+        by_name.remove(crate::primitives::END_RUN_TAG);
         by_name.into_iter().map(|(t, c)| (t.to_string(), c)).collect()
     }
 }

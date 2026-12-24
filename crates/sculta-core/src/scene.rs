@@ -204,6 +204,10 @@ pub struct Observation {
     pub text: String,
 }
 
+/// Wrapper so the list sits behind a thin pointer.
+#[derive(Debug, Clone)]
+struct FsImportRoots(Vec<std::path::PathBuf>);
+
 #[derive(Debug, Clone)]
 pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
@@ -231,12 +235,16 @@ pub struct Scene {
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
     /// Additional allowed root directories for filesystem imports (e.g. repeatable MCP `--root`).
-    /// Boxed to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
-    fs_import_roots: Option<Box<[std::path::PathBuf]>>,
+    /// One pointer wide to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
+    fs_import_roots: Option<Box<FsImportRoots>>,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
     /// Total macro calls one script may make; 0 means no limit.
     pub max_macro_calls: usize,
+    /// Longest plain number or point list a script may build (`range()`, comprehensions, `+`,
+    /// `inst(at=[...])`). Lists of meshes and boolean placements stay capped at 512.
+    /// Lower it to 512 for untrusted scripts.
+    pub max_list_items: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
@@ -288,6 +296,7 @@ impl Scene {
             max_faces_per_part: 200_000,
             max_statements: 4_096,
             max_macro_calls: 2_048,
+            max_list_items: 10_000,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
@@ -346,13 +355,13 @@ impl Scene {
         self.fs_import_roots = if roots.is_empty() {
             None
         } else {
-            Some(roots.into_boxed_slice())
+            Some(Box::new(FsImportRoots(roots)))
         };
     }
 
     /// Additional allowed root directories for filesystem imports.
     pub fn fs_import_roots(&self) -> &[std::path::PathBuf] {
-        self.fs_import_roots.as_deref().unwrap_or(&[])
+        self.fs_import_roots.as_ref().map_or(&[], |roots| roots.0.as_slice())
     }
 
     /// Compact verification/export freshness summary for agents and supervising Watchers.
@@ -1115,6 +1124,7 @@ impl Scene {
         out.fs_import_roots = self.fs_import_roots.clone();
         out.max_statements = self.max_statements;
         out.max_macro_calls = self.max_macro_calls;
+        out.max_list_items = self.max_list_items;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
         out.eval_warnings = self.eval_warnings.clone();
@@ -1550,6 +1560,14 @@ impl Scene {
         ) {
             (OverlapCheck::Clear, _) => Ok((Some(overlap), Some(OverlapCheck::Clear))),
             (OverlapCheck::Overlap, witness) => {
+                // shell() with an open top leaves uneven triangles, and subsurf moves the two
+                // walls differently over them, so a thinner wall does not help there.
+                let shelled = mesh.faces.iter().any(|f| f.tags.iter().any(|t| t.ends_with("cavity")));
+                let remedy = if shelled {
+                    "; if subsurf() follows shell(), swap them: subsurf(2, crease=true) | shell(t)"
+                } else {
+                    ""
+                };
                 let loc = witness
                     .filter(|p| p.is_finite())
                     .map(|p| {
@@ -1562,7 +1580,7 @@ impl Scene {
                 Err(SceneError::InvariantViolation {
                     part: name.to_string(),
                     reason: format!(
-                        "self-intersecting surface on {kind_label} (faces of one shell pass through each other){loc}"
+                        "self-intersecting surface on {kind_label} (faces of one shell pass through each other){loc}{remedy}"
                     ),
                 })
             }

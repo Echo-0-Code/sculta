@@ -25,7 +25,7 @@ use crate::{GameError, Result};
 use sculta_core::math::Vec3;
 use sculta_core::PolyMesh;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -264,7 +264,7 @@ struct FlattenedTris {
     tri_mat: Vec<u16>,
     normals: Vec<Vec3>,
     areas: Vec<f64>,
-    edge_tris: HashMap<(usize, usize), Vec<usize>>,
+    edge_tris: BTreeMap<(usize, usize), Vec<usize>>,
 }
 
 fn flatten_polymesh_tris(mesh: &PolyMesh) -> FlattenedTris {
@@ -296,7 +296,7 @@ fn flatten_polymesh_tris(mesh: &PolyMesh) -> FlattenedTris {
         }
     }
 
-    let mut edge_tris: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(tris.len() * 2);
+    let mut edge_tris: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for (ti, &t) in tris.iter().enumerate() {
         for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let key = if u < v { (u, v) } else { (v, u) };

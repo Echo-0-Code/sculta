@@ -554,8 +554,11 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     struct PanicHookGuard(Option<PanicHook>);
     impl Drop for PanicHookGuard {
         fn drop(&mut self) {
-            if let Some(prev) = self.0.take() {
-                std::panic::set_hook(prev);
+            // Calling `set_hook` while unwinding triggers a double-panic SIGABRT (#761).
+            if !std::thread::panicking() {
+                if let Some(prev) = self.0.take() {
+                    std::panic::set_hook(prev);
+                }
             }
         }
     }
@@ -579,8 +582,10 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     let mut current = 0u64;
     let mut slowest = (0.0f64, 0u64);
     let mut started = Instant::now();
+    // Unoptimized builds are many times slower: seed 253 alone takes about 30 s there.
+    let (hang_s, max_chain_s) = if cfg!(debug_assertions) { (120, 120.0) } else { (20, 10.0) };
     while finished < chains {
-        let limit: u64 = std::env::var("SCULTA_FUZZ_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let limit: u64 = std::env::var("SCULTA_FUZZ_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(hang_s);
         match rx.recv_timeout(Duration::from_secs(limit)) {
             Ok((seed, None)) => {
                 current = seed;
@@ -608,7 +613,6 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
         eprintln!("FUZZ FAILURE: {f}");
     }
     assert!(failures.is_empty(), "{} of {chains} chains failed:\n{}", failures.len(), failures.join("\n"));
-    let max_chain_s = if cfg!(debug_assertions) { 25.0 } else { 10.0 };
     assert!(slowest.0 < max_chain_s, "chain seed {} took {:.1}s (limit {max_chain_s:.0}s)", slowest.1, slowest.0);
 }
 

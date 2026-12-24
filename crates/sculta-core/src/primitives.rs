@@ -612,6 +612,10 @@ pub fn make_revolve_with_warning(
 /// How far from each open end of a long tube an extra ring goes, in tube radii.
 const END_RING_RADII: f64 = 40.0;
 
+/// Tag of the wall faces between an open end and its extra ring, by which a skinned part finds the
+/// ring again (`Rig::drop_end_rings`).
+pub(crate) const END_RUN_TAG: &str = "__tube_end";
+
 /// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames and miter
 /// joints (see `add_sweep_rings`).
 pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, op_id: u32) -> Result<PolyMesh, String> {
@@ -664,6 +668,7 @@ pub fn make_tube_overlapping(
     // Boolean against another tube meeting it there (stays at a masthead) is then often only
     // solvable with a shifted tool. One extra ring END_RING_RADII radii from each open end keeps
     // the faces at the junction short; the rest of the run stays one face long.
+    let (mut head_ring, mut tail_ring) = (false, false);
     if !closed {
         let near = END_RING_RADII * radius;
         let last = cleaned.len() - 1;
@@ -673,10 +678,12 @@ pub fn make_tube_overlapping(
         if tail_long {
             let ring = tail_to + (tail_from - tail_to).normalized() * near;
             cleaned.insert(last, ring);
+            tail_ring = true;
         }
         if head_long {
             let ring = cleaned[0] + (cleaned[1] - cleaned[0]).normalized() * near;
             cleaned.insert(1, ring);
+            head_ring = true;
         }
     }
     let points: &[Vec3] = &cleaned;
@@ -704,6 +711,11 @@ pub fn make_tube_overlapping(
                 op_id,
                 Some("tube"),
             );
+        }
+        if (head_ring && i == 0) || (tail_ring && i + 1 == seg_count) {
+            for face in &mut m.faces[f_start..] {
+                face.add_tag(END_RUN_TAG);
+            }
         }
         let axis = (points[ni] - points[i]).normalized();
         seg_face_ranges.push((f_start, m.faces.len(), points[i], axis));

@@ -14,7 +14,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 pub fn tools_list_json() -> Value {
@@ -556,13 +556,20 @@ pub fn run_mcp_stdio_with_roots(roots: &[PathBuf]) -> crate::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
 
-    loop {
-        let mut line = String::new();
-        let n = stdin.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        if let Some(resp) = handle_jsonrpc_request_with_roots(&line, roots) {
+    // Split on bytes: `read_line` fails on a non-UTF-8 request and would end the session.
+    for line in stdin.lock().split(b'\n') {
+        let resp = match String::from_utf8(line?) {
+            Ok(line) => handle_jsonrpc_request_with_roots(&line, roots),
+            Err(_) => Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": "parse error: request is not valid UTF-8" }
+                })
+                .to_string(),
+            ),
+        };
+        if let Some(resp) = resp {
             let mut out = io::BufWriter::new(stdout.lock());
             writeln!(out, "{resp}")?;
             out.flush()?;

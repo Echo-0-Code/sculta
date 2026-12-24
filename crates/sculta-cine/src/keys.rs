@@ -93,6 +93,9 @@ fn global(r: &Renderer) -> u64 {
     if !s.decals.is_empty() {
         h.text(&format!("{:?}", s.decals));
     }
+    if let Some(retro) = &s.retro {
+        h.text(&format!("{retro:?}"));
+    }
     h.finish()
 }
 
@@ -185,6 +188,9 @@ pub(crate) fn mat_hash(m: &crate::Mat) -> u64 {
     h.text(&format!("{} {:?} {} {} {} {:?} {} {:?} {:?}", m.name, m.base, m.alpha, m.metallic, m.roughness, m.emissive, m.double_sided, m.procedural, m.fade));
     if let Some(w) = &m.wear {
         h.text(&format!("{w:?}"));
+    }
+    if m.alpha_mode != crate::AlphaMode::Opaque {
+        h.text(&format!("{:?}", m.alpha_mode));
     }
     h.u64(m.maps.as_ref().map_or(0, |t| t.hash)).u64(m.emissive_map.as_ref().map_or(0, |e| e.1));
     h.finish()

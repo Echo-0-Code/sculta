@@ -2,7 +2,7 @@
 //! Designed for fast, deterministic headless server item processing & CAD round-tripping.
 
 use crate::math::{Aabb, Vec3};
-use crate::mesh::{Material, PolyMesh, Texture};
+use crate::mesh::{Material, PolyMesh, Texture, TextureAlpha};
 use serde_json::Value;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
@@ -482,11 +482,11 @@ fn is_helper_node(name: &str) -> bool {
 }
 
 /// Rows of a 2D affine UV transform: `u' = r[0]*u + r[1]*v + r[2]` for each row `r`.
-type UvTransform = [[f64; 3]; 2];
+pub type UvTransform = [[f64; 3]; 2];
 
 /// `KHR_texture_transform` on a glTF `textureInfo` as `offset * rotation * scale` in the file's
 /// UV space (V down); the identity without the extension.
-fn texture_transform(info: Option<&Value>) -> UvTransform {
+pub fn texture_transform(info: Option<&Value>) -> UvTransform {
     let ext = info.map_or(&Value::Null, |i| &i["extensions"]["KHR_texture_transform"]);
     let pair = |key: &str, default: f64| [0usize, 1].map(|i| ext[key][i].as_f64().unwrap_or(default));
     let (offset, scale) = (pair("offset", 0.0), pair("scale", 1.0));
@@ -638,7 +638,7 @@ fn read_texture(
         })
         .unwrap_or([0; 4]);
     let name = img.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-    Some(Texture { name, mime, data, sampler })
+    Some(Texture { name, mime, data, sampler, alpha: TextureAlpha::Opaque })
 }
 
 pub(crate) type GroupFrames = std::collections::BTreeMap<String, crate::instancing::Trs>;
@@ -1202,7 +1202,15 @@ pub(crate) fn read_glb_geometry(
                     warnings.material(mval);
                     let base_info = pbr.and_then(|p| p.get("baseColorTexture"));
                     let emissive_info = mval.get("emissiveTexture");
-                    let base_color_tex = read_texture(base_info, &gltf, buffer_views, bin, &mut images);
+                    let mut base_color_tex = read_texture(base_info, &gltf, buffer_views, bin, &mut images);
+                    if let Some(tex) = &mut base_color_tex {
+                        tex.alpha = match mval.get("alphaMode").and_then(Value::as_str) {
+                            Some("BLEND") => TextureAlpha::Blend,
+                            // glTF 2.0: `alphaCutoff` defaults to 0.5.
+                            Some("MASK") => TextureAlpha::Mask((mval.get("alphaCutoff").and_then(Value::as_f64).unwrap_or(0.5) as f32).to_bits()),
+                            _ => TextureAlpha::Opaque,
+                        };
+                    }
                     // Faces hold one UV set, so it takes the transform of the first image kept;
                     // an emissive image that needs a different one is dropped.
                     let base_xf = base_color_tex.as_ref().map(|_| texture_transform(base_info));

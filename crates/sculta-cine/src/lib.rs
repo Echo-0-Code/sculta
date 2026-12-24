@@ -13,6 +13,7 @@ pub mod keys;
 pub mod math;
 pub mod particles;
 pub mod post;
+pub mod ps1;
 mod reuse;
 pub mod shot;
 pub mod skin;
@@ -38,19 +39,41 @@ pub struct Mat {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: V3,
-    /// An emissive image (from the glTF) multiplied into `emissive`, with its bytes' hash.
+    /// The glTF's emissive strength, already part of `emissive`; scales an emissive map from a `textures` folder.
+    pub emissive_strength: f32,
+    /// An emissive image (from the glTF or a `textures` folder) multiplied into `emissive`, with its bytes' hash.
     pub emissive_map: Option<std::sync::Arc<(tex::Mipped, u64)>>,
     pub double_sided: bool,
     pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
     pub procedural: Option<shot::Procedural>,
     pub fade: Option<shot::Fade>,
     pub wear: Option<shot::Wear>,
+    pub alpha_mode: AlphaMode,
+}
+
+/// How a material uses its base colour image's alpha (glTF `alphaMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    /// Holes where the image's alpha is below this; solid elsewhere.
+    Mask(f32),
+    /// Blended by the image's alpha.
+    Blend,
 }
 
 impl Mat {
+    /// The base colour image's alpha, where the material uses it.
+    pub(crate) fn alpha_map(&self) -> Option<&tex::Mipped> {
+        match self.alpha_mode {
+            AlphaMode::Opaque => None,
+            _ => self.maps.as_ref()?.alpha.as_ref(),
+        }
+    }
+
     /// Drawn in the sorted, blended pass rather than the opaque one.
     pub fn is_translucent(&self) -> bool {
-        self.alpha < 0.995 || self.fade.is_some()
+        self.alpha < 0.995 || self.fade.is_some() || (self.alpha_mode == AlphaMode::Blend && self.alpha_map().is_some())
     }
 }
 
@@ -134,7 +157,10 @@ impl Embeds {
         let d = self.slot(data);
         if d.1.is_none() {
             match tex::PbrMaps::embedded(data) {
-                Ok(m) => d.1 = Some(std::sync::Arc::new(m)),
+                Ok(mut m) => {
+                    m.source = Some(std::sync::Arc::clone(data));
+                    d.1 = Some(std::sync::Arc::new(m));
+                }
                 Err(e) => eprintln!("WARN: {owner}: embedded image `{label}` skipped: {e}"),
             }
         }
@@ -182,12 +208,14 @@ impl Scene {
                 metallic: m.metallic,
                 roughness: m.roughness,
                 emissive: m.emissive.map(|c| srgb_to_linear(c) * em),
+                emissive_strength: em,
                 emissive_map,
                 double_sided: m.double_sided,
                 maps,
                 procedural: None,
                 fade: None,
                 wear: None,
+                alpha_mode: AlphaMode::Opaque,
             });
         }
         if mesh.materials.is_empty() {
@@ -198,12 +226,14 @@ impl Scene {
                 metallic: 0.0,
                 roughness: 0.6,
                 emissive: [0.0; 3],
+                emissive_strength: 1.0,
                 emissive_map: None,
                 double_sided: false,
                 maps: None,
                 procedural: None,
                 fade: None,
                 wear: None,
+                alpha_mode: AlphaMode::Opaque,
             });
         }
         let nmat = mesh.materials.len().max(1) as u32;
@@ -324,6 +354,49 @@ fn seg_dist(p: V3, a: V3, b: V3) -> f32 {
     math::len(sub(p, add(a, scale(ab, t))))
 }
 
+/// Each material's alpha mode: the model's glTF `alphaMode` and `alphaCutoff`,
+/// unless the shot's `materials` say otherwise.
+fn set_alpha_modes(mats: &mut [Mat], shot: &Shot, path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let gltf = skin::materials(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    for mat in mats {
+        // The two loaders' names for a material without one.
+        let own = gltf.iter().find(|g| g["name"].as_str().map_or(matches!(&*mat.name, "default" | "imported_mat"), |n| n == mat.name));
+        let o = shot.materials.get(&mat.name);
+        let mode = o.and_then(|o| o.alpha_mode.as_deref()).map(str::to_ascii_uppercase);
+        mat.alpha_mode = match mode.as_deref().or_else(|| own.and_then(|g| g["alphaMode"].as_str())) {
+            Some("MASK") => {
+                let cutoff = o.and_then(|o| o.alpha_cutoff).unwrap_or_else(|| own.and_then(|g| g["alphaCutoff"].as_f64()).map_or(0.5, |c| c as f32));
+                // The image's alpha is multiplied by the factor's before the cut.
+                let factor = own.and_then(|g| g["pbrMetallicRoughness"]["baseColorFactor"][3].as_f64()).map_or(1.0, |a| a as f32);
+                AlphaMode::Mask(cutoff / factor.max(1e-6))
+            }
+            Some("BLEND") => AlphaMode::Blend,
+            _ => AlphaMode::Opaque,
+        };
+    }
+    Ok(())
+}
+
+/// Give the `MASK` and `BLEND` materials their embedded images' alpha.
+fn keep_embedded_alpha(mats: &mut [Mat]) -> Result<(), String> {
+    let mut done = std::collections::HashMap::new();
+    for mat in mats.iter_mut().filter(|m| m.alpha_mode != AlphaMode::Opaque) {
+        let Some(maps) = mat.maps.clone() else { continue };
+        let Some(source) = &maps.source else { continue };
+        let kept = match done.entry(std::sync::Arc::as_ptr(source)) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(maps.cut_out().map_err(|e| format!("material {}: {e}", mat.name))?.map(std::sync::Arc::new))
+            }
+        };
+        if let Some(kept) = kept {
+            mat.maps = Some(std::sync::Arc::clone(kept));
+        }
+    }
+    Ok(())
+}
+
 /// Load every model the shot names (relative to `root`) and apply its cull rules.
 pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     let mut scene = Scene::new();
@@ -335,19 +408,22 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     if let Some(img) = shot.world.as_ref().and_then(|w| w.image.as_ref()) {
         scene.sky_hash = keys::file_hash(&root.join(img));
     }
-    // Texture sets to read, by directory, pattern, material and AO flag, and the materials that use each.
-    type TexKey = (PathBuf, String, String, bool);
+    // Texture sets to read, by directory, pattern, material, AO and alpha flags, and the materials that use each.
+    type TexKey = (PathBuf, String, String, bool, bool);
     let mut wanted: Vec<(TexKey, Vec<usize>)> = Vec::new();
+    // Emissive images to read, by path, and the materials that glow with each.
+    let mut glows: Vec<(PathBuf, Vec<usize>)> = Vec::new();
     for m in &shot.models {
         let path = root.join(&m.glb);
         let first_mat = scene.mats.len();
         // A model with a clip, or with a mouth that talks, is posed again every frame.
+        // So is one that default morph weights shape, which the plain importer does not read.
         let talking = speech::prefixes(shot, m.group.as_deref());
         let bytes = if m.clip.is_some() || !talking.is_empty() { Some(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?) } else { None };
         let talks = |b: &[u8]| skin::has_node(b, &talking).map_err(|e| format!("{}: {e}", path.display()));
         let posed = match bytes {
-            Some(b) if m.clip.is_some() || talks(&b)? => Some(b),
-            _ => None,
+            Some(b) if m.clip.is_some() || talks(&b)? || skin::has_default_weights(&b) => Some(b),
+            _ => std::fs::read(&path).ok().filter(|b| skin::has_default_weights(b)),
         };
         if let Some(bytes) = posed {
             let start = m.clip.as_ref().and_then(|c| c.start).unwrap_or(shot.frames[0] as f32);
@@ -360,16 +436,26 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
                 scene.add_mesh(&name, m.group.clone(), &mesh);
             }
         }
+        set_alpha_modes(&mut scene.mats[first_mat..], shot, &path)?;
         if let Some(t) = &m.textures {
             let dir = root.join(&t.dir);
             for (mi, mat) in scene.mats.iter().enumerate().skip(first_mat) {
                 if t.skip.contains(&mat.name) {
                     continue;
                 }
-                let key = (dir.clone(), t.pattern.clone(), mat.name.clone(), t.ao);
+                let key = (dir.clone(), t.pattern.clone(), mat.name.clone(), t.ao, mat.alpha_mode != AlphaMode::Opaque);
                 match wanted.iter_mut().find(|w| w.0 == key) {
                     Some(w) => w.1.push(mi),
                     None => wanted.push((key, vec![mi])),
+                }
+                if !t.emissive {
+                    continue;
+                }
+                let path = dir.join(t.pattern.replace("{mat}", &mat.name).replace("{channel}", "emissive"));
+                match glows.iter_mut().find(|g| g.0 == path) {
+                    Some(g) => g.1.push(mi),
+                    None if path.exists() => glows.push((path, vec![mi])),
+                    None => {}
                 }
             }
         }
@@ -379,7 +465,7 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         skin::pose(&mut scene, shot.fps, shot.frames[0] as f32);
     }
     // Decoding and mip-mapping the images is most of the load: spread it over the cores.
-    let loaded = par_map(&wanted, |((dir, pattern, mat, ao), _)| tex::PbrMaps::load(dir, pattern, mat, *ao));
+    let loaded = par_map(&wanted, |((dir, pattern, mat, ao, alpha), _)| tex::PbrMaps::load(dir, pattern, mat, *ao, *alpha));
     for ((_, users), maps) in wanted.iter().zip(loaded) {
         let maps = maps?.map(std::sync::Arc::new);
         // Folder maps win over images inside the glTF; without any, those stay.
@@ -389,7 +475,26 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
         }
     }
-    for mat in &mut scene.mats {
+    // The image gives the colour and the glTF's strength scales it, with or without a base colour map.
+    let loaded = par_map(&glows, |(path, _)| {
+        sky::read_png(path, false).map(|img| std::sync::Arc::new((tex::Mipped::new(img), keys::file_hash(path))))
+    });
+    let mut from_folder = std::collections::HashSet::new();
+    for ((_, users), map) in glows.iter().zip(loaded) {
+        let map = map?;
+        for &mi in users {
+            let mat = &mut scene.mats[mi];
+            mat.emissive = [mat.emissive_strength; 3];
+            mat.emissive_map = Some(std::sync::Arc::clone(&map));
+            from_folder.insert(mi);
+        }
+    }
+    keep_embedded_alpha(&mut scene.mats)?;
+    for (mi, mat) in scene.mats.iter_mut().enumerate() {
+        // Without an image to cut, a mask keeps or drops the whole material.
+        if let AlphaMode::Mask(cutoff) = mat.alpha_mode {
+            mat.alpha = if mat.alpha_map().is_none() && cutoff > 1.0 { 0.0 } else { 1.0 };
+        }
         if let Some(o) = shot.materials.get(&mat.name) {
             if let Some(c) = &o.color {
                 mat.base = c.at(shot.frames[0] as f32).map(srgb_to_linear);
@@ -409,6 +514,8 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             if let Some(e) = o.emissive {
                 mat.emissive = scale(e, o.emissive_strength.unwrap_or(1.0));
                 mat.emissive_map = None;
+            } else if let Some(s) = o.emissive_strength.filter(|_| from_folder.contains(&mi)) {
+                mat.emissive = [s; 3];
             }
         }
     }
@@ -578,6 +685,8 @@ struct Target {
     /// Global triangle index + 1; 0 is background.
     id: Vec<u32>,
     bary: Vec<[f32; 2]>,
+    /// With the PS1 look: the barycentrics that textures are read with.
+    uv_bary: Vec<[f32; 2]>,
     /// Scratch: view-space corners of the part being drawn, and the same projected to `[x, y, 1/z]`.
     vs: Vec<V3>,
     ps: Vec<V3>,
@@ -606,6 +715,7 @@ impl Target {
         self.inv_z.resize(n, 0.0);
         self.id.resize(n, 0);
         self.bary.resize(n, [0.0; 2]);
+        self.uv_bary.resize(n, [0.0; 2]);
         self.hdr.resize(n, [0.0; 3]);
         self.accum.clear();
         self.accum.resize(n, [0.0; 3]);
@@ -1011,6 +1121,7 @@ impl<'a> Renderer<'a> {
             tan,
             xf: &mid.xf,
             alpha: &look.alpha,
+            nearest: self.nearest(),
             receivers: &receivers,
         };
         let lights = light::frame_lights(shot, &casters, f as f32, threads)?;
@@ -1069,7 +1180,11 @@ impl<'a> Renderer<'a> {
             // Depth is the last sub-frame's, within a pixel of the average.
             atmos::depth_of_field(&mut t.hdr, &t.inv_z, w, h, frame.mid.view.focal, focus.at(f as f32), aperture.at(f as f32), &mut t.dof, threads);
         }
+        t.rgb.resize(3 * w * h, 0);
         self.resolve(t, f, frame.look.exposure, threads);
+        if let Some(retro) = &self.shot.retro {
+            retro.finish(&mut t.rgb, w, h);
+        }
         t.time.lap(Stage::Post, &mut clock);
         Ok(())
     }
@@ -1122,9 +1237,11 @@ impl<'a> Renderer<'a> {
         let (cx, cy) = (view.cx, view.cy + t.top as f32);
         let proj = |p: V3| {
             let iz = 1.0 / p[2];
-            [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
+            ps1::snap(self.shot, cx, cy, [cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz])
         };
-        let banded = t.h < self.shot.height;
+        // Snapping moves triangles off their spheres, so then no part or cluster is skipped.
+        let snaps = self.shot.retro.as_ref().is_some_and(|r| r.snap > 0.0);
+        let banded = t.h < self.shot.height && !snaps;
         for pi in 0..self.scene.parts.len() {
             let part = s.part(self.scene, pi);
             if !s.seen[pi] || (banded && !reaches_rows(view, &s.xf[pi], part, t.h)) {
@@ -1151,6 +1268,9 @@ impl<'a> Renderer<'a> {
                 if vs.len() < n {
                     vs.resize(n, [0.0; 3]);
                     ps.resize(n, [0.0; 3]);
+                }
+                // On its own: a part drawn whole grows `vs` and `ps` but not this.
+                if t.stamp.len() < n {
                     t.stamp.resize(n, 0);
                 }
                 t.pass = t.pass.wrapping_add(1);
@@ -1215,15 +1335,26 @@ impl<'a> Renderer<'a> {
         }
         let ds = mat.double_sided;
         let id = base + ti as u32 + 1;
+        let mask = match (mat.alpha_mode, mat.alpha_map()) {
+            (AlphaMode::Mask(cutoff), Some(map)) => Some((map, cutoff)),
+            _ => None,
+        };
+        // Whether the triangle is solid at these weights of its corners.
+        let keep = |w: V3| {
+            mask.is_none_or(|(map, cutoff)| {
+                let uv = mix_uv([part.uv[3 * ti], part.uv[3 * ti + 1], part.uv[3 * ti + 2]], w);
+                self.texel(map, uv, 0.0)[0] >= cutoff
+            })
+        };
         if nearest >= view.near {
-            raster(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds);
+            self.fill(t, [ps[a], ps[b], ps[c]], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], id, ds, keep);
             return;
         }
         // Frame rows, as in raster_parts.
         let cy = view.cy + t.top as f32;
         let proj = |p: V3| {
             let iz = 1.0 / p[2];
-            [view.cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz]
+            ps1::snap(self.shot, view.cx, cy, [view.cx + p[0] * view.focal * iz, cy - p[1] * view.focal * iz, iz])
         };
         let cv = [
             Cv { p: vs[a], b: [1.0, 0.0, 0.0] },
@@ -1245,7 +1376,16 @@ impl<'a> Renderer<'a> {
         }
         let p0 = proj(poly[0].p);
         for k in 1..poly.len().saturating_sub(1) {
-            raster(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds);
+            self.fill(t, [p0, proj(poly[k].p), proj(poly[k + 1].p)], [poly[0].b, poly[k].b, poly[k + 1].b], id, ds, keep);
+        }
+    }
+
+    /// One screen triangle into the visibility buffer, as the shot's style draws it.
+    #[inline]
+    fn fill(&self, t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: bool, keep: impl Fn(V3) -> bool) {
+        match &self.shot.retro {
+            Some(r) => ps1::raster(t, p, b, id, double_sided, r.affine, keep),
+            None => raster(t, p, b, id, double_sided, keep),
         }
     }
 
@@ -1275,7 +1415,7 @@ impl<'a> Renderer<'a> {
             let cy = view.cy + t.top as f32;
             let proj = |c: V3| {
                 let iz = 1.0 / c[2];
-                [view.cx + c[0] * view.focal * iz, cy - c[1] * view.focal * iz, iz]
+                ps1::snap(self.shot, view.cx, cy, [view.cx + c[0] * view.focal * iz, cy - c[1] * view.focal * iz, iz])
             };
             let sp = [proj(tri[0]), proj(tri[1]), proj(tri[2])];
             let wn = [norm(x.dir(part.nrm[k])), norm(x.dir(part.nrm[k + 1])), norm(x.dir(part.nrm[k + 2]))];
@@ -1286,7 +1426,8 @@ impl<'a> Renderer<'a> {
             let (w, inv_z) = (t.w, &t.inv_z);
             let hdr = &mut t.hdr;
             let sky_ambient = look.ambient;
-            raster_each(w, t.top, t.h, sp, |i, b| {
+            let affine = self.shot.retro.as_ref().map_or(0.0, |r| r.affine);
+            let mut blend = |i: usize, b: [f32; 4]| {
                 if b[3] <= inv_z[i] {
                     return;
                 }
@@ -1301,14 +1442,40 @@ impl<'a> Renderer<'a> {
                 if dot(n, v) < 0.0 {
                     n = scale(n, -1.0);
                 }
-                let base = match vcol {
-                    Some(c) => math::mul(base, mix(c)),
-                    None => base,
-                };
+                // Towards the screen-space weights for affine mapping.
+                let tb = [0, 1, 2].map(|k| b[k] + affine * (b[k] * b[3] / sp[k][2] - b[k]));
+                let mut base = base;
+                let mut a = a;
+                // Of the blended surfaces, only those using their image's alpha are textured.
+                if let (Some(map), Some(maps)) = (m.alpha_map(), &m.maps) {
+                    let uv = mix_uv(uvs, tb);
+                    let texels = part.uv_density[ti] * maps.width() as f32 * math::len(sub(p, view.eye)) / view.focal / dot(n, v).max(0.25);
+                    let lod = texels.max(1e-6).log2();
+                    if let AlphaMode::Mask(cutoff) = m.alpha_mode {
+                        if self.texel(map, uv, 0.0)[0] < cutoff {
+                            return;
+                        }
+                    }
+                    let cover = self.texel(map, uv, lod)[0];
+                    if let AlphaMode::Blend = m.alpha_mode {
+                        a *= cover;
+                        if a <= 1e-4 {
+                            return;
+                        }
+                    }
+                    let got = if self.nearest() { maps.nearest(uv) } else { maps.sample(uv, lod) };
+                    if let Some(c) = got.base {
+                        let c = scale(c, 1.0 / cover.max(1e-5));
+                        base = if maps.tinted { math::mul(c, base) } else { c };
+                    }
+                }
+                if let Some(c) = vcol {
+                    base = math::mul(base, mix(c));
+                }
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
                 let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
                 let glow = match &m.emissive_map {
-                    Some(em) => math::mul(m.emissive, self.texel(&em.0, mix_uv(uvs, [b[0], b[1], b[2]]), 0.0)),
+                    Some(em) => math::mul(m.emissive, self.texel(&em.0, mix_uv(uvs, tb), 0.0)),
                     None => m.emissive,
                 };
                 let mut col = add(add(amb, direct), glow);
@@ -1317,7 +1484,12 @@ impl<'a> Renderer<'a> {
                     col = fog.apply(col, view.eye, norm(d), math::len(d));
                 }
                 hdr[i] = add(scale(hdr[i], 1.0 - a), scale(col, a));
-            });
+            };
+            if self.shot.retro.is_some() {
+                ps1::each(w, t.top, t.h, sp, true, true, |i, q, _, iz| blend(i, [q[0], q[1], q[2], iz]));
+            } else {
+                raster_each(w, t.top, t.h, sp, blend);
+            }
         }
         t.translucent = list;
     }
@@ -1381,7 +1553,7 @@ impl<'a> Renderer<'a> {
     /// Ambient and direct light at a point of triangle `ti` of part `pi`, emission left out,
     /// and whether the surface is seen side-on there (where Fresnel swings fastest).
     #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
+    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], [t1, t2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
         let (look, inv_f) = (&frame.look, 1.0 / view.focal);
         let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let b0 = 1.0 - b1 - b2;
@@ -1400,15 +1572,19 @@ impl<'a> Renderer<'a> {
         if let Some(maps) = &m.maps {
             let uv0 = part.uv[k];
             let (u1, u2) = (part.uv[k + 1], part.uv[k + 2]);
+            let t0 = 1.0 - t1 - t2;
             let uv = [
-                uv0[0] * b0 + u1[0] * b1 + u2[0] * b2,
-                uv0[1] * b0 + u1[1] * b1 + u2[1] * b2,
+                uv0[0] * t0 + u1[0] * t1 + u2[0] * t2,
+                uv0[1] * t0 + u1[1] * t1 + u2[1] * t2,
             ];
             let dist = math::len(sub(p, view.eye));
             let texels = part.uv_density[ti] * maps.width() as f32 * dist * inv_f / dot(n, v).max(0.25);
             let lod = texels.max(1e-6).log2();
             let got = if self.nearest() { maps.nearest(uv) } else { maps.sample(uv, lod) };
-            if let Some(b) = got.base {
+            if let Some(mut b) = got.base {
+                if let Some(a) = &maps.alpha {
+                    b = scale(b, 1.0 / self.texel(a, uv, lod)[0].max(1e-5));
+                }
                 surf.base = if maps.tinted { math::mul(b, surf.base) } else { b };
             }
             surf.roughness = got.roughness.unwrap_or(surf.roughness);
@@ -1534,11 +1710,12 @@ impl<'a> Renderer<'a> {
                         && dot(self.face_n[o as usize - 1], self.face_n[id as usize - 1]) > 0.95
                 })
             });
+            let textured_at = if self.shot.retro.is_some() { t.uv_bary[i] } else { t.bary[i] };
             let (ambient, direct) = match found {
                 Some(reuse::Found::Colour(a, d)) => (a, d),
                 other => {
                     t.time.shaded += 1;
-                    let (a, d, side_on) = self.surface(view, s, frame, pi, ti, t.bary[i], ray());
+                    let (a, d, side_on) = self.surface(view, s, frame, pi, ti, t.bary[i], textured_at, ray());
                     if let Some(reuse::Found::Shade(at)) = other {
                         cache.put(at, a, d, frame.subs.len(), side_on);
                     }
@@ -1552,7 +1729,7 @@ impl<'a> Renderer<'a> {
                 }
                 None => add(ambient, direct),
             };
-            let col = add(lit, self.emission(view, s, pi, ti, t.bary[i]));
+            let col = add(lit, self.emission(view, s, pi, ti, textured_at));
             t.hdr[i] = match &look.fog {
                 Some(fog) => {
                     // Distance along the ray to the surface.
@@ -1666,7 +1843,7 @@ pub(crate) fn centres(a: f32, b: f32, c: f32, n: usize) -> Option<(usize, usize)
 
 /// Rasterise one screen triangle (`[x, y, 1/z]`, `y` in frame rows) into the
 /// visibility buffer of `t`'s rows.
-fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: bool) {
+fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: bool, keep: impl Fn(V3) -> bool) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     // Outward counter-clockwise faces turn clockwise once y points down.
     if area.abs() < 1e-12 || (area > 0.0 && !double_sided) {
@@ -1693,11 +1870,14 @@ fn raster(t: &mut Target, p: [[f32; 3]; 3], b: [V3; 3], id: u32, double_sided: b
             if iz <= t.inv_z[i] {
                 continue;
             }
-            t.inv_z[i] = iz;
-            t.id[i] = id;
             // Perspective-correct weights of the screen corners, then of the source triangle.
             let (q0, q1, q2) = (w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz);
             let sb = add(add(scale(b[0], q0), scale(b[1], q1)), scale(b[2], q2));
+            if !keep(sb) {
+                continue;
+            }
+            t.inv_z[i] = iz;
+            t.id[i] = id;
             t.bary[i] = [sb[1], sb[2]];
         }
     }
@@ -1961,13 +2141,17 @@ fn wear_cover(w: &shot::Wear, part: &Part, lp: V3, p: V3, n: V3) -> f32 {
 
 /// Call `f(pixel, [b0, b1, b2, 1/z])` for each pixel centre inside a screen triangle
 /// (`[x, y, 1/z]`, `y` in frame rows) on rows `top..top + h`, with perspective-correct
-/// barycentrics; `pixel` counts from row `top`. Both windings draw.
+/// barycentrics; `pixel` counts from row `top`. Both windings draw. A centre exactly
+/// on an edge shared by two triangles goes to one of them only (the top-left rule),
+/// so a blended surface has no doubled seams.
 fn raster_each(w: usize, top: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnMut(usize, [f32; 4])) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
     if area.abs() < 1e-12 {
         return;
     }
     let inv_area = 1.0 / area;
+    // Wound so that the inside is on the positive side of every edge.
+    let q = if area > 0.0 { p } else { [p[0], p[2], p[1]] };
     let x0 = p.iter().map(|v| v[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
     let x1 = (p.iter().map(|v| v[0]).fold(f32::MIN, f32::max).ceil() as isize).min(w as isize - 1);
     let y0 = (p.iter().map(|v| v[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize).max(top);
@@ -1976,16 +2160,28 @@ fn raster_each(w: usize, top: usize, h: usize, p: [[f32; 3]; 3], mut f: impl FnM
         return;
     }
     let edge = |a: [f32; 3], c: [f32; 3], x: f32, y: f32| (c[0] - a[0]) * (y - a[1]) - (c[1] - a[1]) * (x - a[0]);
+    // Each edge as a start and a direction, taken from the same end by both triangles
+    // sharing it, so their two answers are exact opposites. A left or top edge (`owns`)
+    // keeps the centres lying on it.
+    let [e0, e1, e2] = [(q[0], q[1]), (q[1], q[2]), (q[2], q[0])].map(|(a, c)| {
+        let owns = c[1] < a[1] || (c[1] == a[1] && c[0] > a[0]);
+        let (from, to, side) = if (c[1], c[0]) < (a[1], a[0]) { (c, a, -1.0) } else { (a, c, 1.0) };
+        (from, side * (to[0] - from[0]), side * (to[1] - from[1]), owns)
+    });
+    let covers = |(a, dx, dy, owns): ([f32; 3], f32, f32, bool), x: f32, y: f32| {
+        let e = dx * (y - a[1]) - dy * (x - a[0]);
+        e > 0.0 || (e == 0.0 && owns)
+    };
     for y in y0..=y1 as usize {
         let py = y as f32 + 0.5;
         for x in x0..=x1 as usize {
             let px = x as f32 + 0.5;
+            if !(covers(e0, px, py) && covers(e1, px, py) && covers(e2, px, py)) {
+                continue;
+            }
             let w0 = edge(p[1], p[2], px, py) * inv_area;
             let w1 = edge(p[2], p[0], px, py) * inv_area;
             let w2 = 1.0 - w0 - w1;
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                continue;
-            }
             let iz = w0 * p[0][2] + w1 * p[1][2] + w2 * p[2][2];
             f((y - top) * w + x, [w0 * p[0][2] / iz, w1 * p[1][2] / iz, w2 * p[2][2] / iz, iz]);
         }
@@ -2089,7 +2285,8 @@ pub fn render_frames(
                 return Ok(sum);
             }
             let mut clock = Instant::now();
-            let png = encode_png(t.w, t.h, &t.rgb)?;
+            let [w, h] = shot.retro.as_ref().map_or([t.w, t.h], |r| r.out);
+            let png = encode_png(w, h, &t.rgb)?;
             let path = frame_path(pattern, f);
             // Never leave half a frame behind if the render is stopped.
             let part = path.with_extension("part");
@@ -2172,10 +2369,49 @@ pub fn compare_png(a: &Path, b: &Path) -> Result<Diff, String> {
 
 /// Parse a shot file; returns it with the directory its paths are relative to.
 pub fn read_shot(path: &Path) -> Result<(Shot, PathBuf), String> {
+    read_shot_styled(path, false)
+}
+
+/// As [`read_shot`]; `ps1` turns the PS1 look on whether or not the file asks for it.
+pub fn read_shot_styled(path: &Path, ps1: bool) -> Result<(Shot, PathBuf), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let shot: Shot = serde_json::from_str(&text).map_err(|e| format!("shot {}: {e}", path.display()))?;
+    let shot = ps1::parse(&text, ps1).map_err(|e| format!("shot {}: {e}", path.display()))?;
     shot.validate()?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let root = shot.root.as_ref().map_or(dir.clone(), |r| dir.join(r));
     Ok((shot, root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::raster_each;
+
+    /// A jittered grid of triangles, both windings, with corners on half pixels so
+    /// that many centres lie exactly on edges: each inside pixel is drawn once.
+    #[test]
+    fn a_mesh_of_triangles_covers_each_pixel_once() {
+        const N: usize = 12;
+        for seed in 0..50usize {
+            let at = |i: usize, j: usize| {
+                // The rim stays straight; corners inside move by up to 1.5 pixels.
+                let wob = |k: usize| if i == 0 || j == 0 || i == N || j == N { 0.0 } else { ((i * 7 + j * 13 + seed * k) % 7) as f32 * 0.5 - 1.5 };
+                [(i * 5) as f32 + 2.5 + wob(3), (j * 5) as f32 + 2.5 + wob(5), 1.0]
+            };
+            let side = N * 5 + 5;
+            let mut hits = vec![0u8; side * side];
+            for i in 0..N {
+                for j in 0..N {
+                    let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                    for tri in [[a, b, c], [a, d, c]] {
+                        raster_each(side, 0, side, tri, |p, _| hits[p] += 1);
+                    }
+                }
+            }
+            for y in 3..N * 5 + 2 {
+                for x in 3..N * 5 + 2 {
+                    assert_eq!(hits[y * side + x], 1, "seed {seed}, pixel ({x}, {y})");
+                }
+            }
+        }
+    }
 }

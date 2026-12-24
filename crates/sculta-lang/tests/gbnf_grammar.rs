@@ -496,6 +496,8 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
         "p = box(1,1,1) | mat(\"a\\b\nc\")",
         "pairs = [(7,2)] + [(4,3)]\na = [i // j for (i,j,) in pairs]",
         "p = icosphere(1) | mat(\"tile_\" + 1)",
+        "p = box(2,2,2) \\\n  | move(5,0,0)",
+        "p = box(2,2, \\\r\n 2)",
     ] {
         eval_script(&mut Scene::new(), Dialect::Pipe, script)
             .unwrap_or_else(|err| panic!("{script:?}: {err}"));
@@ -517,4 +519,29 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
             .expect("match invalid script")
             .is_some());
     }
+}
+
+/// The corpus above only covers the ops some script happens to use. This compares the whole
+/// `pipe-op` rule with the list the parser prints for an unknown op.
+#[test]
+fn grammar_and_parser_list_the_same_pipe_ops() {
+    use sculta_core::Scene;
+    use sculta_lang::{eval_script, Dialect};
+
+    let script = "p = box(1,1,1) | no_such_op()";
+    let error = eval_script(&mut Scene::new(), Dialect::Pipe, script).expect_err("unknown op");
+    let (_, list) = error.split_once("accepted: ").expect("accepted op list");
+    let parser: BTreeSet<&str> = list.trim().split(", ").collect();
+
+    let (_, rule) = SPEC_PIPE_GBNF
+        .split_once("pipe-op    ::=")
+        .expect("pipe-op rule");
+    let (rule, _) = rule.split_once("ident ").expect("rule after pipe-op");
+    // Every other piece between quotes is a literal of the rule.
+    let grammar: BTreeSet<&str> = rule.split('"').skip(1).step_by(2).collect();
+
+    assert_eq!(
+        grammar, parser,
+        "pipe ops in grammar/sculta_pipe.gbnf (left) and in the parser (right) differ"
+    );
 }
