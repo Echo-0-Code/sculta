@@ -1134,8 +1134,6 @@ fn tessellate_planar_face(
         return;
     }
 
-    let mut stitched_2d = outer_2d;
-    let mut stitched_v = outer_vids;
     let mut holes: Vec<HoleLoop2D> = Vec::new();
     for (li, (pts, _)) in loops.iter().enumerate() {
         if li == outer_idx {
@@ -1150,14 +1148,221 @@ fn tessellate_planar_face(
         let hv: Vec<usize> = h3.iter().map(|&p| mesh.add_vert(p)).collect();
         holes.push((h2, hv));
     }
+    let (stitched_2d, stitched_v) = stitch_holes_into_polygon(outer_2d, outer_vids, holes);
+
+    for tri in ear_clip_simple(&stitched_2d, &stitched_v) {
+        let fi = mesh.add_face(SmallVec::from_slice(&tri), op_id, Some("step_plane"));
+        mesh.faces[fi].surface = Some(sr);
+        mesh.faces[fi].mat_id = mat_id;
+    }
+}
+
+/// Returns true if the ray from `v` toward `q` lies strictly on the material side (left side)
+/// of the polygon corner `vp -> v -> vn` (valid for both CCW outer rings and CW hole rings).
+fn in_left_material_cone(
+    vp: (f64, f64),
+    v: (f64, f64),
+    vn: (f64, f64),
+    q: (f64, f64),
+) -> bool {
+    let eps = 1e-11;
+    let turn = cross2d(vp, v, vn);
+    let c_in = cross2d(vp, v, q);
+    let c_out = cross2d(v, vn, q);
+    if turn >= -eps {
+        c_in > eps && c_out > eps
+    } else {
+        c_in > eps || c_out > eps
+    }
+}
+
+fn point_on_open_segment_2d(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-22 {
+        return false;
+    }
+    let cross = (p.0 - a.0) * dy - (p.1 - a.1) * dx;
+    if cross * cross > 1e-18 * len2 {
+        return false;
+    }
+    let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2;
+    t > 1e-9 && t < 1.0 - 1e-9
+}
+
+fn segments_block_bridge_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() <= 1e-9 && (p.1 - q.1).abs() <= 1e-9;
+    // Incident edges sharing an endpoint with the bridge are checked via the local cone,
+    // except if the other endpoint lies strictly on the open bridge segment.
+    if near(a, c) || near(b, c) {
+        return point_on_open_segment_2d(a, b, d);
+    }
+    if near(a, d) || near(b, d) {
+        return point_on_open_segment_2d(a, b, c);
+    }
+    let eps = 1e-11;
+    let c1 = cross2d(a, b, c);
+    let c2 = cross2d(a, b, d);
+    let c3 = cross2d(c, d, a);
+    let c4 = cross2d(c, d, b);
+    if ((c1 > eps && c2 < -eps) || (c1 < -eps && c2 > eps))
+        && ((c3 > eps && c4 < -eps) || (c3 < -eps && c4 > eps))
+    {
+        return true;
+    }
+    point_on_open_segment_2d(a, b, c)
+        || point_on_open_segment_2d(a, b, d)
+        || point_on_open_segment_2d(c, d, a)
+        || point_on_open_segment_2d(c, d, b)
+}
+
+fn bridge_is_mutually_visible(
+    stitched: &[(f64, f64)],
+    o_idx: usize,
+    hole: &[(f64, f64)],
+    h_idx: usize,
+    remaining_holes: &[HoleLoop2D],
+) -> bool {
+    let a = hole[h_idx];
+    let b = stitched[o_idx];
+    if (b.0 - a.0).hypot(b.1 - a.1) <= 1e-10 {
+        return false;
+    }
+    let hn = hole.len();
+    let hp_prev = hole[(h_idx + hn - 1) % hn];
+    let hp_next = hole[(h_idx + 1) % hn];
+    if !in_left_material_cone(hp_prev, a, hp_next, b) {
+        return false;
+    }
+    let sn = stitched.len();
+    let sp_prev = stitched[(o_idx + sn - 1) % sn];
+    let sp_next = stitched[(o_idx + 1) % sn];
+    if !in_left_material_cone(sp_prev, b, sp_next, a) {
+        return false;
+    }
+    for i in 0..sn {
+        let j = (i + 1) % sn;
+        if segments_block_bridge_2d(a, b, stitched[i], stitched[j]) {
+            return false;
+        }
+    }
+    for i in 0..hn {
+        let j = (i + 1) % hn;
+        if segments_block_bridge_2d(a, b, hole[i], hole[j]) {
+            return false;
+        }
+    }
+    for (rh, _) in remaining_holes {
+        let rn = rh.len();
+        for i in 0..rn {
+            let j = (i + 1) % rn;
+            if segments_block_bridge_2d(a, b, rh[i], rh[j]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Eberly visibility candidate for connecting the rightmost vertex `hp` of a hole to the CCW
+/// outer polygon `stitched` via a horizontal `+X` ray without crossing any boundary edge (#874).
+fn eberly_bridge_candidate(stitched: &[(f64, f64)], hp: (f64, f64)) -> Option<usize> {
+    let n = stitched.len();
+    let mut best_ix = f64::INFINITY;
+    let mut hit_edge: Option<(usize, usize)> = None;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let p0 = stitched[i];
+        let p1 = stitched[j];
+        // For a CCW boundary, an edge crossing y = hp.1 with interior to the left has p0.1 <= hp.1 <= p1.1.
+        if (p0.1 <= hp.1 && p1.1 >= hp.1) || (p1.1 <= hp.1 && p0.1 >= hp.1) {
+            let dy = p1.1 - p0.1;
+            let ix = if dy.abs() <= 1e-12 {
+                if (p0.1 - hp.1).abs() > 1e-12 {
+                    continue;
+                }
+                p0.0.min(p1.0)
+            } else {
+                p0.0 + (hp.1 - p0.1) * (p1.0 - p0.0) / dy
+            };
+            if ix >= hp.0 - 1e-10 && ix < best_ix {
+                best_ix = ix;
+                hit_edge = Some((i, j));
+            }
+        }
+    }
+    let (ei, ej) = hit_edge?;
+    let p0 = stitched[ei];
+    let p1 = stitched[ej];
+    let hit_pt = (best_ix, hp.1);
+    if (p0.0 - hit_pt.0).hypot(p0.1 - hit_pt.1) <= 1e-9 {
+        return Some(ei);
+    }
+    if (p1.0 - hit_pt.0).hypot(p1.1 - hit_pt.1) <= 1e-9 {
+        return Some(ej);
+    }
+    let p_idx = if p0.0 >= p1.0 { ei } else { ej };
+    let p_pt = stitched[p_idx];
+
+    // Check whether any reflex vertex of `stitched` lies inside triangle (hp, hit_pt, p_pt).
+    let tri_sign = cross2d(hp, hit_pt, p_pt);
+    let mut best_reflex: Option<(usize, f64, f64)> = None;
+    for k in 0..n {
+        if k == p_idx {
+            continue;
+        }
+        let prev = stitched[(k + n - 1) % n];
+        let curr = stitched[k];
+        let next = stitched[(k + 1) % n];
+        if cross2d(prev, curr, next) >= 1e-11 {
+            continue; // convex vertex
+        }
+        let in_tri = if tri_sign >= 0.0 {
+            cross2d(hp, hit_pt, curr) >= -1e-10
+                && cross2d(hit_pt, p_pt, curr) >= -1e-10
+                && cross2d(p_pt, hp, curr) >= -1e-10
+        } else {
+            cross2d(hp, hit_pt, curr) <= 1e-10
+                && cross2d(hit_pt, p_pt, curr) <= 1e-10
+                && cross2d(p_pt, hp, curr) <= 1e-10
+        };
+        if in_tri {
+            let dx = curr.0 - hp.0;
+            let dy = curr.1 - hp.1;
+            let dist = dx.hypot(dy);
+            if dist <= 1e-10 {
+                continue;
+            }
+            let ang = dy.abs().atan2(dx);
+            let better = best_reflex.is_none_or(|(_, ba, bd)| {
+                ang < ba - 1e-10 || ((ang - ba).abs() <= 1e-10 && dist < bd)
+            });
+            if better {
+                best_reflex = Some((k, ang, dist));
+            }
+        }
+    }
+    Some(best_reflex.map_or(p_idx, |(k, _, _)| k))
+}
+
+/// Stitch CW hole loops into a CCW outer polygon using visibility-verified bridges so bridges
+/// never intersect the hole or any other boundary loop (#874).
+fn stitch_holes_into_polygon(
+    mut stitched_2d: Vec<(f64, f64)>,
+    mut stitched_v: Vec<usize>,
+    mut holes: Vec<HoleLoop2D>,
+) -> (Vec<(f64, f64)>, Vec<usize>) {
     holes.sort_by(|a, b| {
         let ma = a.0.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let mb = b.0.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         mb.total_cmp(&ma)
     });
 
-    for (h2, hv) in holes {
-        let Some((h_start, _)) = h2
+    for h_idx in 0..holes.len() {
+        let (ref h2, ref hv) = holes[h_idx];
+        let remaining = &holes[h_idx + 1..];
+        let Some((mut h_start, _)) = h2
             .iter()
             .enumerate()
             .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
@@ -1165,16 +1370,62 @@ fn tessellate_planar_face(
             continue;
         };
         let hp = h2[h_start];
-        let best_oi = stitched_2d
-            .iter()
-            .enumerate()
-            .min_by(|a, b| {
-                let da = (a.1 .0 - hp.0).hypot(a.1 .1 - hp.1);
-                let db = (b.1 .0 - hp.0).hypot(b.1 .1 - hp.1);
-                da.total_cmp(&db)
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+
+        let mut chosen_oi = eberly_bridge_candidate(&stitched_2d, hp)
+            .filter(|&oi| bridge_is_mutually_visible(&stitched_2d, oi, h2, h_start, remaining));
+
+        if chosen_oi.is_none() {
+            let mut order: Vec<usize> = (0..stitched_2d.len()).collect();
+            order.sort_by(|&a, &b| {
+                let pa = stitched_2d[a];
+                let pb = stitched_2d[b];
+                let a_right = pa.0 >= hp.0 - 1e-9;
+                let b_right = pb.0 >= hp.0 - 1e-9;
+                b_right
+                    .cmp(&a_right)
+                    .then_with(|| {
+                        let da = (pa.0 - hp.0).hypot(pa.1 - hp.1);
+                        let db = (pb.0 - hp.0).hypot(pb.1 - hp.1);
+                        da.total_cmp(&db)
+                    })
+            });
+            chosen_oi = order
+                .into_iter()
+                .find(|&oi| bridge_is_mutually_visible(&stitched_2d, oi, h2, h_start, remaining));
+        }
+
+        if chosen_oi.is_none() {
+            let mut best: Option<(usize, usize, f64)> = None;
+            for hi in 0..h2.len() {
+                for oi in 0..stitched_2d.len() {
+                    let d = (stitched_2d[oi].0 - h2[hi].0).hypot(stitched_2d[oi].1 - h2[hi].1);
+                    if best.is_some_and(|(_, _, bd)| d >= bd) {
+                        continue;
+                    }
+                    if bridge_is_mutually_visible(&stitched_2d, oi, h2, hi, remaining) {
+                        best = Some((hi, oi, d));
+                    }
+                }
+            }
+            if let Some((hi, oi, _)) = best {
+                h_start = hi;
+                chosen_oi = Some(oi);
+            }
+        }
+
+        let best_oi = chosen_oi.unwrap_or_else(|| {
+            stitched_2d
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    let da = (a.1 .0 - hp.0).hypot(a.1 .1 - hp.1);
+                    let db = (b.1 .0 - hp.0).hypot(b.1 .1 - hp.1);
+                    da.total_cmp(&db)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+
         let mut next_2d = Vec::with_capacity(stitched_2d.len() + h2.len() + 2);
         let mut next_v = Vec::with_capacity(stitched_v.len() + hv.len() + 2);
         next_2d.extend_from_slice(&stitched_2d[..=best_oi]);
@@ -1192,11 +1443,7 @@ fn tessellate_planar_face(
         stitched_v = next_v;
     }
 
-    for tri in ear_clip_simple(&stitched_2d, &stitched_v) {
-        let fi = mesh.add_face(SmallVec::from_slice(&tri), op_id, Some("step_plane"));
-        mesh.faces[fi].surface = Some(sr);
-        mesh.faces[fi].mat_id = mat_id;
-    }
+    (stitched_2d, stitched_v)
 }
 
 // Measure around the axis, keeping the original samples so adjacent faces
