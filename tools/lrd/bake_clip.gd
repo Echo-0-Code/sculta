@@ -168,7 +168,8 @@ func _write() -> void:
 			sk.set_bone_pose_rotation(b, first[1] as Quaternion)
 			sk.set_bone_pose_scale(b, first[2] as Vector3)
 		elif node is Node3D:
-			(node as Node3D).transform = Transform3D(Basis(first[1] as Quaternion).scaled(first[2] as Vector3), first[0] as Vector3)
+			# Scale before rotation, as Node3D composes it: `scaled` would scale the rotated axes and shear.
+			(node as Node3D).transform = Transform3D(Basis(first[1] as Quaternion) * Basis.from_scale(first[2] as Vector3), first[0] as Vector3)
 	var player: AnimationPlayer = AnimationPlayer.new()
 	player.name = "BakedClip"
 	var lib: AnimationLibrary = AnimationLibrary.new()
