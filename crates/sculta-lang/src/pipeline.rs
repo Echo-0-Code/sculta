@@ -669,7 +669,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "sweep" => 2,
         "text3d" | "text" => 3,
         "gear" => 5,
-        "load_scene" | "load_solid" | "load_rig" => 2,
+        "load_scene" | "load_solid" | "load_rig" | "retarget" => 2,
         "load" | "import" => 2,
         "pivot" | "group" => 2,
         "smooth" => 3,
@@ -788,6 +788,7 @@ const CALL_NAMES: &[&str] = &[
     "load_scene",
     "load_solid",
     "load_rig",
+    "retarget",
     "bezier",
     "nurbs",
     "bspline",
@@ -1031,6 +1032,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
         "load_rig" => &["path", "parts"],
+        "retarget" => &["clip", "from", "name", "map", "feet", "hands"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
         "pivot" => &["mode", "at"],
         "smooth" => &["angle", "weighted"],
@@ -3899,6 +3901,46 @@ impl<'a> Parser<'a> {
                     for part in moved {
                         self.vars.remove(&part);
                     }
+                }
+                return Ok(Val::Bool(true));
+            }
+            // retarget("Walk", from="mocap.glb") takes a clip of another skeleton over to this one.
+            "retarget" => {
+                let text = |i: usize, key: &str| {
+                    let v = pos.get(i).or_else(|| kw.get(key));
+                    v.ok_or(format!("{ctx}: retarget(clip, from=\"file.glb\") is missing '{key}'"))?.as_str(&ctx)
+                };
+                let (clip, path) = (text(0, "clip")?, text(1, "from")?);
+                let pairs = |key: &str| -> Result<Vec<(String, String)>, String> {
+                    let wrong = || format!("{ctx}: {key} is a list of pairs of names, such as [(\"Hips\", \"pelvis\")]");
+                    let Some(value) = kw.get(key) else { return Ok(Vec::new()) };
+                    let Val::List(items) = value else { return Err(wrong()) };
+                    let pair = |v: &[Val]| match v {
+                        [Val::Str(a), Val::Str(b)] => Ok((a.clone(), b.clone())),
+                        _ => Err(wrong()),
+                    };
+                    if let [Val::Str(_), Val::Str(_)] = items.as_slice() {
+                        return Ok(vec![pair(items)?]);
+                    }
+                    items.iter().map(|v| if let Val::List(v) = v { pair(v) } else { Err(wrong()) }).collect()
+                };
+                let options = sculta_core::retarget::RetargetOptions {
+                    name: kw.get("name").map(|v| v.as_str(&ctx).map(str::to_string)).transpose()?,
+                    map: pairs("map")?,
+                    free_feet: !kw.get("feet").map_or(Ok(true), |v| v.as_bool(&ctx))?,
+                    hands: pairs("hands")?,
+                };
+                let done = self.scene.retarget(clip, path, &options).map_err(|err| self.map_scene_err(&ctx, err))?;
+                let slide = done.slide_mm.map_or(String::new(), |mm| format!(", feet on the ground slide at most {mm:.1} mm"));
+                self.scene.push_note(format!(
+                    "{ctx}: clip '{}' on {} bones, hip movement x{:.3}{slide}",
+                    done.clip, done.bones, done.scale
+                ));
+                if !done.unused.is_empty() {
+                    self.scene.push_warning(format!("{ctx}: no bone here takes the keys of {}", done.unused.join(", ")));
+                }
+                for (hand, mm) in done.short {
+                    self.scene.push_warning(format!("{ctx}: '{hand}' cannot reach its marker, by up to {mm:.0} mm"));
                 }
                 return Ok(Val::Bool(true));
             }

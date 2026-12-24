@@ -1,5 +1,5 @@
 //! `load_rig`: a skinned file loaded and written again keeps its skeleton, weights and clips.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::needless_range_loop, reason = "tests")]
 
 use sculta_core::Scene;
 use sculta_lang::{eval_script_typed, Dialect};

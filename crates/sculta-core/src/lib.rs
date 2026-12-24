@@ -37,6 +37,7 @@ pub mod render;
 pub mod rig;
 pub mod rig_export;
 mod rig_join;
+pub mod retarget;
 pub mod rig_import;
 pub mod rig_morph;
 pub mod bone_names;

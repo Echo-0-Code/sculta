@@ -59,8 +59,10 @@ fn floats(json: &Value, bin: &[u8], accessor: &Value, per: usize) -> Vec<Vec<f32
     all.chunks(per).map(<[f32]>::to_vec).collect()
 }
 
+type Written = (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>, image::RgbImage);
+
 /// The one mesh's positions, UVs, indices and atlas.
-fn export(scene: &Scene, atlas_size: u32) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>, image::RgbImage) {
+fn export(scene: &Scene, atlas_size: u32) -> Written {
     let glb = scene.export_rigged_glb_with(&scene.rig, Some(&GameReady { atlas_size, roughness_map: false })).unwrap().bytes;
     let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let (json, bin): (Value, _) = (serde_json::from_slice(&glb[20..20 + len]).unwrap(), &glb[28 + len..]);
@@ -80,7 +82,7 @@ fn export(scene: &Scene, atlas_size: u32) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<
 }
 
 /// Atlas colour at `x`, `z` on the model.
-fn color_at(out: &(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>, image::RgbImage), x: f32, z: f32) -> [u8; 3] {
+fn color_at(out: &Written, x: f32, z: f32) -> [u8; 3] {
     let (positions, uvs, indices, atlas) = out;
     for t in indices.chunks_exact(3) {
         // glTF y is model z.

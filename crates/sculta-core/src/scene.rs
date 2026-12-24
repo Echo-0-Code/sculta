@@ -529,7 +529,7 @@ impl Scene {
         self.read_scene_parts(path_or_key, yup, None, &mut GlbImportWarnings::default(), None)
     }
 
-    fn glb_source(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    pub(crate) fn glb_source(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         if let Some(bytes) = self.assets.get(path) {
             return Ok(std::borrow::Cow::Borrowed(bytes));
         }

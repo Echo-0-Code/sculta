@@ -202,6 +202,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "remesh" => Some("remesh(voxel_size=0.0)"),
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
         "load_scene" => Some("load_scene(\"path.glb\", yup=, frames=)"),
+        "retarget" => Some("retarget(\"Walk\", from=\"mocap.glb\", name=, map=[(\"Hips\", \"pelvis\")], feet=true, hands=[(\"RightHand\", \"Grip\")])"),
         "load_rig" => Some("load_rig(\"path.glb\", parts=true)"),
         "load_solid" => Some("load_solid(\"path.glb\", yup=)"),
         "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=)"),

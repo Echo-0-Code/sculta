@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub(crate) type Mat4 = [[f64; 4]; 4];
 
-const IDENTITY: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+pub(crate) const IDENTITY: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
 /// How a loaded bone rests, in glTF terms (Y up, metres).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

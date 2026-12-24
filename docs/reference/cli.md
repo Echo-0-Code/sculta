@@ -181,6 +181,30 @@ marker("Hat", at=(0, 0, 1.6), bone="Head")
 - Limits: four bones per vertex (the strongest are kept), morph targets and the clips of nodes that are not bones are
   left out with a warning. Bone scale keys are written back but not shown in previews. Vertex normals are computed again.
 
+### Retargeting a clip
+
+`retarget("Walk", from="mocap.glb")` takes a clip of another skinned `.glb` over to this rig, scripted or loaded
+(`crates/sculta-core/src/retarget.rs`).
+
+```
+load_rig("hero.glb")
+retarget("Walk", from="mocap.glb", name="walk")
+retarget("Drink", from="mocap.glb", map=[("Spine", "spine_02")], hands=[("RightHand", "CupGrip")])
+```
+
+- Bones are matched by the part they play in a humanoid (the names `--bone-names` knows: Godot, Unity, Unreal, Blender,
+  Rigify, Mixamo), then by equal names. `map` pairs a bone here with one in the file and wins over both. Source bones
+  that nothing takes are listed in a warning.
+- Limbs are first laid along the source's limbs, so an A-pose can take a clip made for a T-pose. Hip movement is scaled
+  by leg length.
+- Each foot follows the scaled path of the source's foot, rolling over heel and toes, and the hips sink where a leg would
+  not reach. `feet=false` turns this off. The note after the run says how far a foot on the ground slides, in millimetres,
+  against the scaled source: a foot that slides in the source, or on the spot in an in-place walk, still does.
+- `hands=[("RightHand", "Grip")]` keeps the head of the hand bone on a marker, which may hang from a bone or stand free.
+- Onto a skeleton with the same bones and rest pose the keys are copied as they are. Otherwise the clip is written at
+  30 fps plus the source's key times, with turns for every bone and moves for the hips; other bones' stretch and scale
+  keys are left out.
+
 ### Shapes (morph targets)
 
 ```
