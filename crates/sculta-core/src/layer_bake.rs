@@ -18,8 +18,11 @@ use texturecraft_texel::DilationMap;
 
 const CHANNELS: [Channel; 5] =
     [Channel::BaseColor, Channel::AmbientOcclusion, Channel::Roughness, Channel::Metallic, Channel::Normal];
-/// Texels the charts are extended by.
+/// Texels between the charts of two parts.
 const PADDING: u32 = 16;
+/// Smooth, and never past the border: charts may touch it, and a repeating image would mix the
+/// opposite side into them.
+const ATLAS_SAMPLER: [u16; 4] = [9729, 9987, 33071, 33071];
 
 /// Parts that wear one layered material, and share its images.
 struct Group {
@@ -158,7 +161,7 @@ fn wear(m: &mut Material, stack: &Arc<LayerStack>, images: &Images) {
         name: format!("{}_{map}", m.name),
         mime: "image/png",
         data: Arc::clone(data),
-        sampler: [0; 4],
+        sampler: ATLAS_SAMPLER,
         alpha: TextureAlpha::Opaque,
     };
     let orm = texture("orm", &images.orm);
@@ -282,7 +285,8 @@ fn compose(stack: &LayerStack, mesh: &Mesh) -> Result<Images, String> {
     };
     composite_tiles(&inputs, &mut out, &all_tiles(size, size));
 
-    let spread = DilationMap::new(&gbuf.coverage_mask(), size, size, Some(PADDING));
+    // Empty texels take the nearest colour, so that none of them shows in small mip levels.
+    let spread = DilationMap::new(&gbuf.coverage_mask(), size, size, None);
     let png = |texel: &dyn Fn(u32, u32) -> [f32; 3]| -> Result<Arc<[u8]>, String> {
         let mut rgb: Vec<u8> = Vec::with_capacity((size * size * 3) as usize);
         for i in 0..size * size {

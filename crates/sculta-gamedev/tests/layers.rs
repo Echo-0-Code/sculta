@@ -63,6 +63,9 @@ fn it_is_one_material_and_one_atlas_the_same_each_time() {
     assert_eq!(doc["materials"].as_array().unwrap().len(), 1);
     let names: Vec<_> = doc["images"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["default_basecolor", "default_orm"]);
+    // Charts reach the border, where a repeating image would show the other side.
+    let samplers = doc["samplers"].as_array().unwrap();
+    assert!(samplers.len() == 1 && samplers[0]["wrapS"] == 33071 && samplers[0]["wrapT"] == 33071, "{samplers:?}");
     assert!(first != glb(&CRATE.replace("dirt_cavities\"", "dirt_cavities\", seed=3")));
 
     // Two processes, because one remembers what it made. `compile` keeps the images as well.
