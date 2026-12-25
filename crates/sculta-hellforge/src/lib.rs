@@ -7,11 +7,16 @@
 //! See `docs/hellforge.md`.
 
 mod atlas;
+mod bake;
 mod copies;
 mod export;
 mod glb;
 mod math;
+mod noise;
 mod skeleton;
+mod tree;
+mod wear;
 
+pub use bake::{TextureReport, Textures, ZoneReport};
 pub use export::{export, AtlasReport, Export, MeshReport, Moved, Options, Report};
 pub use skeleton::{Axes, Joint, Skeleton};
