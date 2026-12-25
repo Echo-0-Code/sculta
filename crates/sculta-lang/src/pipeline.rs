@@ -1261,6 +1261,9 @@ struct Parser<'a> {
     join_bytes_left: usize,
     macro_depth: usize,
     macro_calls: usize,
+    /// Macro parameters and comprehension variables bound in `vars` right now, each with the
+    /// value it covers.
+    locals: Vec<(String, Option<Val>)>,
     scene: &'a mut Scene,
     vars: HashMap<String, Val>,
     macros: HashMap<String, MacroDef>,
@@ -2156,10 +2159,11 @@ impl<'a> Parser<'a> {
         };
 
         // Moved out, not cloned: a long list under a loop variable's name is not copied per clause.
-        let prev_vars: Vec<(String, Option<Val>)> = var_names
-            .iter()
-            .map(|n| (n.clone(), self.vars.remove(n)))
-            .collect();
+        let locals_mark = self.locals.len();
+        for n in &var_names {
+            let prev = self.vars.remove(n);
+            self.locals.push((n.clone(), prev));
+        }
         let item_count = items.len();
         let eval_res: Result<Vec<Val>, String> = (|| {
             let mut out = Vec::with_capacity(items.len());
@@ -2224,16 +2228,7 @@ impl<'a> Parser<'a> {
             Ok(out)
         })();
 
-        for (name, prev) in prev_vars.into_iter().rev() {
-            match prev {
-                Some(v) => {
-                    self.vars.insert(name, v);
-                }
-                None => {
-                    self.vars.remove(&name);
-                }
-            }
-        }
+        self.unbind_locals(locals_mark);
         self.pos = after_bracket;
         Ok(Val::List(eval_res?))
     }
@@ -2283,6 +2278,21 @@ impl<'a> Parser<'a> {
         Ok((names, saw_comma))
     }
 
+    /// Exchange a local's value in `vars` with the one it covers.
+    fn swap_local(vars: &mut HashMap<String, Val>, (name, covered): &mut (String, Option<Val>)) {
+        let current = vars.remove(name);
+        if let Some(v) = std::mem::replace(covered, current) {
+            vars.insert(name.clone(), v);
+        }
+    }
+
+    /// Drop every local bound since `mark` and bring back the values they covered.
+    fn unbind_locals(&mut self, mark: usize) {
+        for mut local in self.locals.drain(mark..).rev() {
+            Self::swap_local(&mut self.vars, &mut local);
+        }
+    }
+
     fn eval_macro_call(
         &mut self,
         name: &str,
@@ -2324,7 +2334,11 @@ impl<'a> Parser<'a> {
 
         let saved_pos = self.pos;
         self.macro_depth += 1;
-        let mut shadowed: Vec<(String, Option<Val>)> = Vec::with_capacity(mdef.params.len());
+        // The body sees the script's variables, not its caller's parameters or loop variables.
+        let mut callers = std::mem::take(&mut self.locals);
+        for local in callers.iter_mut().rev() {
+            Self::swap_local(&mut self.vars, local);
+        }
 
         let result: Result<Val, String> = (|| {
             for (i, param) in mdef.params.iter().enumerate() {
@@ -2348,7 +2362,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: missing required argument '{}'", param.name));
                 };
                 let old = self.vars.insert(param.name.clone(), val);
-                shadowed.push((param.name.clone(), old));
+                self.locals.push((param.name.clone(), old));
             }
             self.pos = mdef.body_start;
             let val = self.parse_pipe()?;
@@ -2362,16 +2376,11 @@ impl<'a> Parser<'a> {
             Ok(val)
         })();
 
-        for (pname, old) in shadowed.into_iter().rev() {
-            match old {
-                Some(v) => {
-                    self.vars.insert(pname, v);
-                }
-                None => {
-                    self.vars.remove(&pname);
-                }
-            }
+        self.unbind_locals(0);
+        for local in &mut callers {
+            Self::swap_local(&mut self.vars, local);
         }
+        self.locals = callers;
         self.pos = saved_pos;
         self.macro_depth = self.macro_depth.saturating_sub(1);
         result
@@ -5912,6 +5921,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         join_bytes_left: MAX_JOIN_BYTES,
         macro_depth: 0,
         macro_calls: 0,
+        locals: Vec::new(),
         scene,
         vars,
         macros: HashMap::new(),
