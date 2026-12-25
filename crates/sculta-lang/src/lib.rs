@@ -9,10 +9,10 @@ mod bare_expr;
 pub mod compact;
 mod pipe_expr;
 pub mod pipeline;
+mod repair;
 
 use sculta_core::{Observation, Scene, SceneError};
 use std::fmt;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 /// Typed error returned by `eval_script_typed`, eliminating string-sniffing at CLI/server boundaries.
@@ -111,6 +111,9 @@ pub fn eval_script_with_unit(
 }
 
 /// Typed variant of [`eval_script_with_unit`] using `Scene::with_transaction`.
+///
+/// When a Sculta-Pipe script fails, the error gains a verified `; fix: <corrected line>`
+/// (see `repair`). Scripts that evaluate today are unaffected: repair runs only on failure.
 pub fn eval_script_with_unit_typed(
     scene: &mut Scene,
     dialect: Dialect,
@@ -119,6 +122,48 @@ pub fn eval_script_with_unit_typed(
 ) -> Result<Observation, LangError> {
     // Ignore a single UTF-8 BOM at the start of either dialect.
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    match eval_script_core(scene, dialect, src, unit, None) {
+        Err(LangError::Message(msg)) if dialect == Dialect::Pipe => {
+            // The failed transaction already rolled `scene` back to its pre-eval state.
+            // Fixes are tried on a copy that cannot read files, so a hint never shows
+            // anything about a file that the failing script had not reached.
+            let mut base = scene.clone();
+            base.allow_fs_import = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            let until = Some(Instant::now() + REPAIR_TIME_BUDGET);
+            #[cfg(target_arch = "wasm32")]
+            let until = None;
+            Err(LangError::Message(repair::annotate(src, msg, |patched| {
+                let mut scratch = base.clone();
+                let tried = eval_script_core(&mut scratch, dialect, patched, unit, until);
+                tried.map(|_| ()).map_err(|e| {
+                    let e = e.to_string();
+                    // Only the copy is kept from reading files: that is not the script's error.
+                    match repair::error_line(&e) {
+                        Some(n) if scene.allow_fs_import && e.contains("filesystem import disabled") => {
+                            format!("line {n}: {}", repair::STOPPED)
+                        }
+                        _ => e,
+                    }
+                })
+            })))
+        }
+        other => other,
+    }
+}
+
+/// Wall-clock cap on verifying fixes for one failed eval, checked before every statement.
+#[cfg(not(target_arch = "wasm32"))]
+const REPAIR_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// `until`: when to give up, for trying out a fix.
+fn eval_script_core(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    unit: Option<sculta_core::Unit>,
+    until: Option<Instant>,
+) -> Result<Observation, LangError> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let prev = scene.invariants_map();
@@ -131,7 +176,7 @@ pub fn eval_script_with_unit_typed(
         sc.take_notes();
         sc.take_warnings();
         let (_, events) = sculta_core::boolean::with_tool_nudge_report(|| match dialect {
-            Dialect::Pipe => pipeline::eval_pipe_inner(sc, src),
+            Dialect::Pipe => pipeline::eval_pipe_inner(sc, src, until),
             Dialect::Compact => compact::eval_compact_inner(sc, src).map_err(|e| {
                 if is_invariant_violation_err(&e) {
                     LangError::InvariantViolation {
