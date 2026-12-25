@@ -27,6 +27,10 @@ pub mod hull;
 pub mod import;
 pub mod instancing;
 pub mod invariants;
+#[cfg(feature = "layers")]
+mod layer_bake;
+mod layer_presets;
+pub mod layers;
 pub mod math;
 pub mod map_files;
 pub mod mesh;
@@ -47,6 +51,8 @@ pub mod bone_names;
 pub mod scene;
 pub mod sdf;
 pub mod selector;
+#[cfg(feature = "layers")]
+pub mod shape_mesh;
 pub(crate) mod simd;
 pub mod spatial;
 pub mod step_brep;

@@ -52,7 +52,7 @@ function buildToolsSchema(specPipe) {
         properties: {
           topic: {
             type: "string",
-            enum: ["deform", "curves", "uv", "textures", "normals", "remesh", "scene"],
+            enum: ["deform", "curves", "uv", "textures", "layers", "normals", "remesh", "scene"],
             description: "Spec topic.",
           },
           part: { type: "string" },

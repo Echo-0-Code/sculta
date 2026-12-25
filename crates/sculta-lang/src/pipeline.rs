@@ -811,8 +811,36 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "blend" | "offset" | "paint" => 1,
         "flatten" | "raise" | "dig" => 3,
         "ground_color" => 0,
+        "layer" | "mask" => 1,
         _ => return None,
     })
+}
+
+fn mask_op(mesh: &mut PolyMesh, pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<(), String> {
+    use sculta_core::layers::{LayerMask, MASKS};
+    let known = || format!("known masks: {}", MASKS.join(", "));
+    let name = kw.get("name").or(pos.first()).ok_or_else(|| format!("{ctx}: which? {}", known()))?.as_str(ctx)?;
+    if !MASKS.contains(&name) {
+        return Err(format!("{ctx}: there is no mask '{name}'; {}", known()));
+    }
+    let above_0 = |key: &str| -> Result<f32, String> {
+        let Some(v) = kw.get(key) else { return Ok(1.0) };
+        let v = v.as_num(ctx)?;
+        if v > 0.0 && v <= 100.0 { Ok(v as f32) } else { Err(format!("{ctx}: {key}={v} must be above 0, 100 at most")) }
+    };
+    let seed = kw.get("seed").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+    if seed.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&seed) {
+        return Err(format!("{ctx}: seed={seed} must be a whole number, 0 or more"));
+    }
+    let mask = LayerMask {
+        name: name.to_string(),
+        invert: kw.get("invert").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(false),
+        amount: above_0("amount")?,
+        scale: above_0("scale")?,
+        seed: seed as u32,
+    };
+    let only = kw.get("mat").map(|v| v.as_str(ctx)).transpose()?;
+    mesh.mask_layer(&mask, only).map_err(|e| format!("{ctx}: {e}"))
 }
 
 fn check_positional_count(
@@ -1008,6 +1036,8 @@ const PIPE_OP_NAMES: &[&str] = &[
     "raise",
     "dig",
     "ground_color",
+    "layer",
+    "mask",
 ];
 
 /// Render commands can look like typos for unrelated functions such as `sin`.
@@ -1230,6 +1260,11 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "raise" => &["at", "radius", "height", "h"],
         "dig" => &["at", "radius", "depth"],
         "ground_color" => &["low", "high", "steep", "slope"],
+        "layer" => &[
+            "name", "color", "metallic", "m", "roughness", "r", "opacity", "texture", "tile", "texture_size", "seed", "style",
+            "atlas", "mat",
+        ],
+        "mask" => &["name", "invert", "amount", "scale", "seed", "mat"],
         "retopo" => &["faces", "iterations", "crease", "quads", "loops"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name", "pivot"],
@@ -1327,6 +1362,8 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "raise"
             | "dig"
             | "ground_color"
+            | "layer"
+            | "mask"
     )
 }
 
@@ -1382,6 +1419,50 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(())
+    }
+
+    fn layer_op(&mut self, mesh: &mut PolyMesh, pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<(), String> {
+        use sculta_core::layers::{Layer, MATERIALS};
+        let name = kw.get("name").or(pos.first()).ok_or_else(|| format!("{ctx}: give the layer a name"))?.as_str(ctx)?;
+        let mut layer = match Layer::preset(name) {
+            Some(known) => known,
+            None if kw.contains_key("color") || kw.contains_key("texture") => {
+                Layer { name: name.to_string(), color: [1.0; 3], metallic: 0.0, roughness: 0.5, opacity: 1.0, maps: None, mask: None }
+            }
+            None => {
+                let names: Vec<&str> = MATERIALS.iter().map(|m| m.0).collect();
+                return Err(format!("{ctx}: '{name}' needs color= or texture=; known without them: {}", names.join(", ")));
+            }
+        };
+        let share = |keys: &[&str], usual: f32| -> Result<f32, String> {
+            let Some(v) = keys.iter().find_map(|k| kw.get(*k)) else { return Ok(usual) };
+            let v = v.as_num(ctx)?;
+            if (0.0..=1.0).contains(&v) { Ok(v as f32) } else { Err(format!("{ctx}: {}={v} must be 0 to 1", keys[0])) }
+        };
+        layer.metallic = share(&["metallic", "m"], layer.metallic)?;
+        layer.roughness = share(&["roughness", "r"], layer.roughness)?;
+        layer.opacity = share(&["opacity"], 1.0)?;
+        if let Some(v) = kw.get("color") {
+            let rgba = v.as_rgba(ctx)?;
+            layer.color = [rgba[0], rgba[1], rgba[2]].map(|c| c.clamp(0.0, 1.0));
+        }
+        // Without texture= this only checks that nothing that needs it was given.
+        let mut look = sculta_core::Material {
+            color: [layer.color[0], layer.color[1], layer.color[2], 1.0],
+            metallic: layer.metallic,
+            roughness: layer.roughness,
+            ..Default::default()
+        };
+        self.texture_mat(&mut look, &[], kw, ctx)?;
+        if kw.contains_key("texture") {
+            layer = Layer { opacity: layer.opacity, ..Layer::of(&look, name) };
+        }
+        let atlas = kw.get("atlas").map(|v| v.as_num(ctx)).transpose()?;
+        if let Some(n) = atlas.filter(|n| ![128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0].contains(n)) {
+            return Err(format!("{ctx}: atlas={n} must be 128, 256, 512, 1024, 2048 or 4096"));
+        }
+        let only = kw.get("mat").map(|v| v.as_str(ctx)).transpose()?;
+        mesh.add_layer(&layer, atlas.map(|n| n as u32), only).map_err(|e| format!("{ctx}: {e}"))
     }
 
     fn enter(&mut self) -> Result<(), String> {
@@ -1474,6 +1555,12 @@ impl<'a> Parser<'a> {
             ));
         }
         self.warn_name_only_mats();
+        // Images of layered materials take seconds, which trying out a fix does not have.
+        if until.is_none() {
+            for note in self.scene.finish_layers()? {
+                self.scene.push_warning(note);
+            }
+        }
         Ok(())
     }
 
@@ -3709,7 +3796,7 @@ impl<'a> Parser<'a> {
             | "color" | "decimate" | "lod" | "hull" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "uv_project" | "retopo" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
             | "bake_color" | "remesh" | "bisect" | "pivot" | "blend" | "offset" | "paint"
-            | "flatten" | "raise" | "dig" | "ground_color" => {
+            | "flatten" | "raise" | "dig" | "ground_color" | "layer" | "mask" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -5445,6 +5532,14 @@ impl<'a> Parser<'a> {
                     op_id,
                 )
                 .map_err(|e| format!("{ctx}: {e}"))
+            }
+            "layer" => {
+                self.layer_op(&mut mesh, &pos, &kw, &ctx)?;
+                Ok(mesh)
+            }
+            "mask" => {
+                mask_op(&mut mesh, &pos, &kw, &ctx)?;
+                Ok(mesh)
             }
             "flatten" | "raise" | "dig" | "ground_color" => {
                 ground_op(op_name, &mesh, &pos, &kw, self.scene.unit.meters_per_unit(), &ctx)

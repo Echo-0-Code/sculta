@@ -52,6 +52,41 @@ sculta eval --scene --out wall.glb wall.sculta
 
 They are simplified on purpose, to sit well beside stylised models, and cook at 512 pixels. For a realistic close-up, a photo texture is better ([side by side](assets/texture-surfaces-vs-photos.jpg); photos from [Poly Haven](https://polyhaven.com), CC0). Their recipes are in [`crates/sculta-texture/surfaces`](../crates/sculta-texture/surfaces) and make good starting points. A folder or file with one of these names needs a path: `texture="./wood"`.
 
+## Layers: paint, wear and dirt
+
+`layer()` lays a material over the part, and `mask()` says where it shows. Everything is baked into one set of images when the script ends.
+
+```python
+crate = box(1) | bevel(all, 0.03) | unwrap()
+crate = crate | layer("steel")
+crate = crate | layer("paint", color=(0.55, 0.08, 0.05), roughness=0.45) | mask("edge_wear", invert=true)
+crate = crate | layer("dirt", color=(0.12, 0.09, 0.06), roughness=0.9) | mask("dirt_cavities")
+```
+
+![Layered props in Godot](assets/layers-godot.jpg)
+
+*In Godot: the crate above, a barrel and its lid sharing one atlas, and brick under chipped plaster.*
+
+**`layer(name, color=, metallic=, roughness=, opacity=, texture=, tile=, atlas=, mat=)`**
+
+- 72 materials are known by name, such as `steel`, `copper`, `rust`, `wood_oak`, `rubber` or `snow`, and need nothing else. An unknown name without a colour lists them all.
+- `texture=` takes what [`mat()`](#on-a-part) takes. It repeats over the surface without UVs.
+- The part's own `mat()` is the bottom layer. `mat="body"` layers only that material of a part that has several.
+- `atlas=` is the size of the images, 128 to 4096, usually 1024.
+
+**`mask(name, invert=, amount=, scale=, seed=)`** belongs to the layer before it. `amount=1.3` spreads it, `amount=0.7` draws it back, `scale=` makes its pattern finer.
+
+![All masks](assets/layer-masks.jpg)
+
+*From the left, first row:* `edge_wear`, `edge_chipped`, `dirt_cavities`, `dust_top`, `ground_dirt`, `rust_leaks`, `scratches`, `grunge`. *Second row:* `paint_chips`, `fingerprints`, `edges_soft`, `edges_sharp`, `exposed`, `thin_areas`, `dust_cavities`, `moss_top`. *Third row:* `water_stains`, `sun_faded`, `snow_top`, `moss_ground`, `rust_cavities`, `edge_scratches`, `dirt_streaks`, `occluded`.
+
+Good to know:
+
+- Put `unwrap()` after the last cut or add. A part without UVs is an error, never a wrong texture.
+- Parts with the same `mat()` name and the same layers share one atlas, and are baked where they stand, so a lid shades its barrel. For parts that move apart, use different names.
+- A part takes a few seconds. The same script gives the same file each time.
+- The mask and material tables come from [TextureCraft](https://github.com/storytold/texturecraft), as does the code that applies them. Sculta keeps it in `vendor/texturecraft`.
+
 ## Recipes from the command line
 
 `sculta-texture` turns a text file into a set of tiling PBR maps. It needs no window, GPU or other program, and the same recipe, size and seed give the same bytes on any number of threads.

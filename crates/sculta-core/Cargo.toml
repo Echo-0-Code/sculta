@@ -12,12 +12,26 @@ thiserror = "2.0"
 smallvec = { version = "1.16", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 sculta-texture = { path = "../sculta-texture", optional = true }
+texturecraft-bake = { path = "../../vendor/texturecraft/crates/bake", optional = true }
+texturecraft-compose = { path = "../../vendor/texturecraft/crates/compose", optional = true }
+texturecraft-core = { path = "../../vendor/texturecraft/crates/core", optional = true }
+texturecraft-geom = { path = "../../vendor/texturecraft/crates/geom", optional = true }
+texturecraft-texel = { path = "../../vendor/texturecraft/crates/texel", optional = true }
 
 [features]
 # Read the images of textured parts for a game-ready atlas. Off for the WebAssembly build.
 textures = ["dep:image"]
 # Cook texture recipes named in `mat(texture=)`. Needs the Rust version of sculta-texture.
 recipes = ["dep:sculta-texture"]
+# Bake the images of `layer()` materials. Needs the Rust version of vendor/texturecraft.
+layers = [
+    "dep:image",
+    "dep:texturecraft-bake",
+    "dep:texturecraft-compose",
+    "dep:texturecraft-core",
+    "dep:texturecraft-geom",
+    "dep:texturecraft-texel",
+]
 
 [lints]
 workspace = true

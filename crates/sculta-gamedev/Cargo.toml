@@ -7,7 +7,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-sculta-core = { path = "../sculta-core", features = ["recipes"] }
+sculta-core = { path = "../sculta-core", features = ["recipes", "layers"] }
 sculta-lang = { path = "../sculta-lang" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

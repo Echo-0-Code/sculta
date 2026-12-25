@@ -1905,6 +1905,25 @@ impl Scene {
         Ok(())
     }
 
+    /// Put `new`, which has the same shape, where `old` is used.
+    #[cfg(feature = "layers")]
+    pub(crate) fn replace_mesh(&mut self, old: &Arc<PolyMesh>, new: PolyMesh) {
+        let new = Arc::new(new);
+        for entry in self.parts.values_mut().filter(|e| Arc::ptr_eq(&e.mesh, old)) {
+            *entry = Arc::new(CachedPart::new(
+                Arc::clone(&new),
+                entry.inv.clone(),
+                entry.certs,
+                entry.overlap.get().copied(),
+                entry.self_ix.get().copied(),
+            ));
+        }
+        for node in self.instances.values_mut().flatten().filter(|n| Arc::ptr_eq(&n.mesh, old)) {
+            node.mesh = Arc::clone(&new);
+        }
+        self.revision += 1;
+    }
+
     fn group_path(group: &str) -> String {
         group.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
     }

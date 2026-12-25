@@ -4,12 +4,11 @@
 
 use crate::{GameError, LoadedGameInput, Result};
 use image::{ExtendedColorType, ImageEncoder};
-use sculta_core::{export::write_glb_bytes, PolyMesh};
-use serde_json::Value;
+use sculta_core::shape_mesh::{shape_mesh, uv_overlap, uv_problem};
+use sculta_core::PolyMesh;
 use std::path::Path;
 use texturecraft_bake::{bake, BakeRequest, HighPoly, Progress};
 use texturecraft_core::{BakeAntialiasing, BakeResolution, BakeSettings, BakedMap, CageType};
-use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_geom::{Bvh, Mesh};
 
 /// The maps there are: option name and file name ending, what is baked, and whether 8 bits are
@@ -99,7 +98,7 @@ pub fn bake_maps(low: &LoadedGameInput, high: Option<&LoadedGameInput>, opts: &M
 
     let low = mesh_of(low, true, &opts.parts)?;
     let mut notes = Vec::new();
-    let shared = overlap(&low);
+    let shared = uv_overlap(&low);
     if shared > 0.01 {
         notes.push(format!(
             "{:.0}% of the used texture area belongs to more than one face, so those faces show each other's shading. Give parts their own space: `unwrap()` one merged part, or bake them one at a time",
@@ -148,9 +147,9 @@ fn png(texels: &[f32], (w, h): (u32, u32), rgb: bool, deep: bool) -> Result<Vec<
     Ok(out)
 }
 
-/// The model with the vertices, normals and UVs its `.glb` has, in the scene's own unit.
+/// The parts to bake as one mesh, in the scene's own unit.
 fn mesh_of(input: &LoadedGameInput, needs_uvs: bool, only: &[String]) -> Result<Mesh> {
-    let mut parts: Vec<(String, PolyMesh)> = match input {
+    let parts: Vec<(String, PolyMesh)> = match input {
         LoadedGameInput::Mesh(_) if !only.is_empty() => {
             return Err(GameError::InvalidOption("parts can only be chosen in a script".into()));
         }
@@ -171,103 +170,14 @@ fn mesh_of(input: &LoadedGameInput, needs_uvs: bool, only: &[String]) -> Result<
                 .collect()
         }
     };
-    let mut all = Vertices::default();
-    for (name, part) in &mut parts {
-        if part.faces.is_empty() {
-            continue;
-        }
-        if needs_uvs && part.faces.iter().any(|f| f.uvs.len() != f.verts.len()) {
-            return Err(GameError::InvalidGeometry(format!("{name} has faces without UVs: add `| unwrap()`")));
-        }
-        // Repeating UVs are fine on the high model, which is only looked at.
-        let outside = |v: f32| !(-0.001..=1.001).contains(&v);
-        if needs_uvs && part.faces.iter().flat_map(|f| &f.uvs).any(|uv| outside(uv[0]) || outside(uv[1])) {
-            return Err(GameError::InvalidGeometry(format!("{name} has UVs outside 0..1, which repeat a texture: use `| unwrap()`")));
-        }
-        for m in &mut part.materials {
-            *m = sculta_core::Material::default();
-        }
-        all.append(&write_glb_bytes(part, true).map_err(GameError::InvalidGeometry)?)?;
-    }
-    Mesh::from_parts(all.positions, Some(all.normals), all.uvs, all.indices, "model")
-        .map_err(|e| GameError::InvalidGeometry(e.to_string()))
-}
-
-#[derive(Default)]
-struct Vertices {
-    positions: Vec<Vec3>,
-    normals: Vec<Vec3>,
-    uvs: Vec<Vec2>,
-    indices: Vec<u32>,
-}
-
-impl Vertices {
-    /// Add every primitive of a `.glb` just written by `write_glb_bytes`.
-    fn append(&mut self, glb: &[u8]) -> Result<()> {
-        self.read(glb).ok_or_else(|| GameError::InvalidGeometry("cannot read back the exported part".into()))
-    }
-
-    fn read(&mut self, glb: &[u8]) -> Option<()> {
-        let word = |at: usize| Some(u32::from_le_bytes(glb.get(at..at + 4)?.try_into().ok()?) as usize);
-        let text = word(12)?;
-        let doc: Value = serde_json::from_slice(glb.get(20..20 + text)?).ok()?;
-        let bin = glb.get(28 + text..)?;
-        let bytes = |accessor: &Value, item: usize| {
-            let a = &doc["accessors"][accessor.as_u64()? as usize];
-            let v = &doc["bufferViews"][a["bufferView"].as_u64()? as usize];
-            let at = |v: &Value| v["byteOffset"].as_u64().unwrap_or(0) as usize;
-            let start = at(a) + at(v);
-            bin.get(start..start + a["count"].as_u64()? as usize * item)
-        };
-        let floats = |accessor: &Value, n: usize| -> Option<Vec<f32>> {
-            Some(bytes(accessor, 4 * n)?.chunks(4).map(|b| b.try_into().map_or(0.0, f32::from_le_bytes)).collect())
-        };
-        for prim in doc["meshes"].as_array()?.iter().flat_map(|m| m["primitives"].as_array().into_iter().flatten()) {
-            let first = self.positions.len() as u32;
-            let attributes = &prim["attributes"];
-            self.positions.extend(floats(&attributes["POSITION"], 3)?.chunks(3).map(Vec3::from_slice));
-            self.normals.extend(floats(&attributes["NORMAL"], 3)?.chunks(3).map(Vec3::from_slice));
-            if let Some(uvs) = floats(&attributes["TEXCOORD_0"], 2) {
-                self.uvs.extend(uvs.chunks(2).map(Vec2::from_slice));
-            }
-            self.uvs.resize(self.positions.len(), Vec2::ZERO);
-            let kind = doc["accessors"][prim["indices"].as_u64()? as usize]["componentType"].as_u64()?;
-            let index = if kind == 5125 {
-                |b: &[u8]| b.try_into().map_or(0, u32::from_le_bytes)
-            } else {
-                |b: &[u8]| b.try_into().map_or(0, |b| u32::from(u16::from_le_bytes(b)))
-            };
-            let width = if kind == 5125 { 4 } else { 2 };
-            self.indices.extend(bytes(&prim["indices"], width)?.chunks(width).map(|b| first + index(b)));
-        }
-        Some(())
-    }
-}
-
-/// The share of the used texture area that more than one triangle covers.
-fn overlap(mesh: &Mesh) -> f64 {
-    const N: usize = 512;
-    let mut hits = vec![0u8; N * N];
-    for t in mesh.indices.chunks(3) {
-        let [a, b, c] = [0, 1, 2].map(|k| mesh.uvs[t[k] as usize] * N as f32);
-        let area = (b - a).perp_dot(c - a);
-        if area.abs() < 1e-9 {
-            continue;
-        }
-        let (lo, hi) = (a.min(b).min(c), a.max(b).max(c));
-        let pixels = |lo: f32, hi: f32| (lo.max(0.0) as usize)..((hi.max(0.0) as usize + 1).min(N));
-        for y in pixels(lo.y, hi.y) {
-            for x in pixels(lo.x, hi.x) {
-                let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                let inside = |p0: Vec2, p1: Vec2| (p1 - p0).perp_dot(p - p0) / area > 1e-6;
-                if inside(a, b) && inside(b, c) && inside(c, a) {
-                    hits[y * N + x] = hits[y * N + x].saturating_add(1);
-                }
-            }
+    // Repeating UVs are fine on the high model, which is only looked at.
+    for (name, part) in parts.iter().filter(|_| needs_uvs) {
+        if let Some(problem) = uv_problem(part, |_, _| true) {
+            return Err(GameError::InvalidGeometry(format!("{name} {problem}")));
         }
     }
-    let count = |least: u8| hits.iter().filter(|h| **h >= least).count() as f64;
-    count(2) / count(1).max(1.0)
+    let parts: Vec<&PolyMesh> = parts.iter().map(|p| &p.1).collect();
+    shape_mesh(&parts, |_, _| true).map_err(GameError::InvalidGeometry)
 }
 
 /// Write each map to `<dir>/<name>_<map>.png`.

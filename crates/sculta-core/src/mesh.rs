@@ -182,6 +182,9 @@ pub struct Material {
     /// no UVs are box-projected at that size when the part is stored.
     #[serde(skip)]
     pub tile: Option<[f64; 2]>,
+    /// The layers its images are made from ([`crate::layers`]).
+    #[serde(skip)]
+    pub layers: Option<Arc<crate::layers::LayerStack>>,
 }
 
 impl Default for Material {
@@ -202,6 +205,7 @@ impl Default for Material {
             metallic_roughness_tex: None,
             occlusion_tex: None,
             tile: None,
+            layers: None,
         }
     }
 }
