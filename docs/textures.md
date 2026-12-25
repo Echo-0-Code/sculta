@@ -48,6 +48,8 @@ sculta eval --scene --out wall.glb wall.sculta
 | `concrete` | Cloudy, with small air holes | 2 m |
 | `ground` | Packed earth with pebbles | 2 m |
 
+`metal`, and the bare parts of `paint` and `rust`, are true metals: they look black in a scene with no sky or reflection probe.
+
 They are simplified on purpose, to sit well beside stylised models, and cook at 512 pixels. For a realistic close-up, a photo texture is better ([side by side](assets/texture-surfaces-vs-photos.jpg); photos from [Poly Haven](https://polyhaven.com), CC0). Their recipes are in [`crates/sculta-texture/surfaces`](../crates/sculta-texture/surfaces) and make good starting points. A folder or file with one of these names needs a path: `texture="./wood"`.
 
 ## Recipes from the command line
