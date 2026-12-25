@@ -9,6 +9,7 @@
 
 pub mod atmos;
 mod decal;
+mod cache;
 mod denoise;
 pub mod light;
 pub mod keys;

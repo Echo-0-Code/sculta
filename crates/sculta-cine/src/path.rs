@@ -7,6 +7,7 @@
 //! a lamp's is power. Lamps and suns are not seen themselves; glowing surfaces are.
 
 use crate::math::{add, cross, dot, len, lerp, mul, norm, scale, sub, V3};
+use crate::cache::{Cache, Spot};
 use crate::photoreal::Photoreal;
 use crate::sky::Glow;
 use crate::timing::Stage;
@@ -24,6 +25,9 @@ const VIEWS: usize = 32;
 const CLEAR: f32 = 0.1;
 /// Surfaces a path may pass through without bouncing.
 const PASSES: usize = 32;
+/// Least roughness after a dull bounce: glints found that way are mostly noise. From there on
+/// a path may also end in the cache.
+const SOFT: f32 = 0.3;
 
 fn sum(c: V3) -> f32 {
     c[0] + c[1] + c[2]
@@ -199,6 +203,8 @@ struct Skin {
     f0: V3,
     /// Makes up for light lost between facets (Turquin).
     gain: V3,
+    /// Share of light that is mirrored, whatever the way.
+    mirrored: V3,
     /// Share of light that reaches the diffuse base and comes back out, colour aside.
     under: V3,
     base: V3,
@@ -221,7 +227,7 @@ impl Skin {
         let under = [(1.0 - coat).max(0.0) * (1.0 - metal); 3];
         let (s, d) = (sum(mirrored), sum(mul(under, base)));
         let p = if d <= 0.0 { 1.0 } else { (s / (s + d)).clamp(0.1, 0.9) };
-        Skin { n, face, frame: basis(n), v, nv, a: alpha(rough), f0, gain, under, base, p }
+        Skin { n, face, frame: basis(n), v, nv, a: alpha(rough), f0, gain, mirrored, under, base, p }
     }
 
     /// Light sent on from direction `l`, times its cosine: diffuse without the base
@@ -384,6 +390,7 @@ struct World<'a> {
     glow: Option<Glow>,
     windows: Vec<Window>,
     haze: Option<Haze>,
+    cache: Option<Cache>,
     /// Things to aim at: each lamp, all that glows, the sky.
     aims: usize,
 }
@@ -419,13 +426,38 @@ struct Walk {
     from: V3,
     density: f32,
     aimed: f32,
+    /// All light was aimed for at the last bounce: running into more counts for nothing.
+    blind: bool,
     bounces: usize,
     least_rough: f32,
     first: Option<First>,
     found: Found,
+    /// Light from the cache at its end in the air, not yet added to `found`.
+    known: Option<V3>,
+    /// Where it bounced, when someone wants to know.
+    trail: Option<Vec<Spot>>,
 }
 
 impl Walk {
+    fn new(o: V3, d: V3, through: V3) -> Walk {
+        Walk {
+            o,
+            d,
+            through,
+            split: ([0.0; 3], [1.0; 3]),
+            from: o,
+            density: 0.0,
+            aimed: 1.0,
+            blind: false,
+            bounces: 0,
+            least_rough: 0.0,
+            first: None,
+            found: Found::default(),
+            known: None,
+            trail: None,
+        }
+    }
+
     fn add(&mut self, light: V3, clamp: f32) {
         let mut l = mul(self.through, light);
         let top = most(l);
@@ -508,7 +540,7 @@ impl<'a> World<'a> {
         });
         let glow = if windows.is_empty() { Glow::new(&scene.sky) } else { None };
         let aims = lamps.len() + usize::from(!glowing.tris.is_empty()) + usize::from(glow.is_some() || !windows.is_empty());
-        World { r, set, look, subs, trees, lamps, glowing, glow, windows, haze, aims }
+        World { r, set, look, subs, trees, lamps, glowing, glow, windows, haze, cache: None, aims }
     }
 
     fn sky(&self, d: V3) -> V3 {
@@ -677,7 +709,13 @@ impl<'a> World<'a> {
 
     /// Weight of light a path ran into, against having aimed at it with `density`.
     fn weigh(&self, w: &Walk, density: f32) -> f32 {
-        if w.density <= 0.0 { 1.0 } else { w.density / (w.density + density * w.aimed) }
+        if w.density <= 0.0 {
+            1.0
+        } else if w.blind && density > 0.0 {
+            0.0
+        } else { 
+            w.density / (w.density + density * w.aimed)
+        }
     }
 
     /// Scatter in the air at `w.o`: aim at the lights, then turn.
@@ -685,16 +723,21 @@ impl<'a> World<'a> {
         w.through = mul(w.through, haze.color);
         let all = w.bounces == 0;
         let d = w.d;
+        let known = self.cache.as_ref().filter(|_| all || w.least_rough >= SOFT).and_then(|c| c.haze(w.o, d, haze.g));
         let (l, _) = self.aim_all(s, w.o, all, dice, |l| {
             let p = phase(dot(d, l), haze.g);
-            ([p; 3], [0.0; 3], p)
+            ([p; 3], [0.0; 3], if known.is_some() { 0.0 } else { p })
         });
         w.add(l, self.set.clamp);
+        if let Some(l) = known {
+            w.known = Some(l);
+            return false;
+        }
         w.d = scatter(d, haze.g, dice.two());
         w.density = phase(dot(d, w.d), haze.g);
-        (w.from, w.aimed) = (w.o, self.aimed(all));
+        (w.from, w.aimed, w.blind) = (w.o, self.aimed(all), false);
         w.bounces += 1;
-        w.least_rough = w.least_rough.max(0.3);
+        w.least_rough = w.least_rough.max(SOFT);
         w.goes_on(dice)
     }
 
@@ -716,6 +759,9 @@ impl<'a> World<'a> {
                     w.o = add(w.o, scale(w.d, t));
                     if self.turn_in_air(haze, s, w, dice) {
                         continue;
+                    }
+                    if let Some(l) = w.known {
+                        w.add(l, clamp);
                     }
                     return;
                 }
@@ -782,6 +828,34 @@ impl<'a> World<'a> {
                 w.first = Some(First { base: Some(skin.base), n, inv_z: 1.0 / dot(sub(p, view.eye), view.fwd).max(1e-6) });
             }
             let o = add(p, scale(face, nudge));
+            if let Some(trail) = w.trail.as_mut().filter(|_| !start) {
+                trail.push((o, face));
+            }
+            if let Some(cache) = self.cache.as_ref().filter(|c| w.least_rough >= SOFT && len(sub(p, w.from)) > c.width(p)) {
+                let ([a, b], c) = (dice.two(), dice.one());
+                if let Some(known) = cache.surface(p, face, [a - 0.5, b - 0.5, c - 0.5]) {
+                    let (diffuse, shine) = self.aim_all(s, o, false, dice, |l| {
+                        let (a, b, _) = skin.send(l);
+                        (a, b, 0.0)
+                    });
+                    w.add(add(mul(add(diffuse, mul(skin.under, known)), skin.base), shine), clamp);
+                    // What it mirrors is not in the cache: now and then, look.
+                    let keep = most(skin.mirrored).min(1.0);
+                    if dice.one() >= keep {
+                        return;
+                    }
+                    let skin = Skin { p: 1.0, ..skin };
+                    let l = skin.pick(0.0, dice.two());
+                    let (_, shine, density) = skin.send(l);
+                    if density <= 0.0 {
+                        return;
+                    }
+                    w.through = mul(w.through, scale(shine, 1.0 / (density * keep)));
+                    (w.o, w.d, w.from, w.density, w.blind) = (o, l, p, density, true);
+                    w.bounces += 1;
+                    continue;
+                }
+            }
             let (diffuse, shine) = self.aim_all(s, o, start, dice, |l| skin.send(l));
             // On the first surface diffuse light is kept apart from the colour under it.
             if shown {
@@ -801,10 +875,9 @@ impl<'a> World<'a> {
                 w.split = (share(diffuse, all), share(shine, all));
             }
             w.through = mul(w.through, scale(all, 1.0 / density));
-            (w.o, w.d, w.from, w.density, w.aimed) = (o, l, p, density, self.aimed(start));
+            (w.o, w.d, w.from, w.density, w.aimed, w.blind) = (o, l, p, density, self.aimed(start), false);
             if which >= skin.p {
-                // Glints found by way of a dull surface are mostly noise.
-                w.least_rough = w.least_rough.max(0.3);
+                w.least_rough = w.least_rough.max(SOFT);
             }
             w.bounces += 1;
             if !w.goes_on(dice) {
@@ -867,19 +940,6 @@ impl<'a> World<'a> {
     /// One path from the camera, and one through the air in front of what it sees: light
     /// scattered there once, and more often.
     fn sample(&self, s: usize, view: &View, eye: V3, d: V3, dice: &mut Dice) -> (Found, [V3; 2], First) {
-        let start = |through: V3| Walk {
-            o: eye,
-            d,
-            through,
-            split: ([0.0; 3], [1.0; 3]),
-            from: eye,
-            density: 0.0,
-            aimed: 1.0,
-            bounces: 0,
-            least_rough: 0.0,
-            first: None,
-            found: Found::default(),
-        };
         // Skip what is nearer than the camera's near plane.
         let along = dot(d, view.fwd).max(1e-3);
         let skip = view.near / along;
@@ -893,20 +953,91 @@ impl<'a> World<'a> {
             if b > a {
                 // Always scatter once along the stretch, weighed by how likely that was.
                 let t = a - (1.0 - dice.one() * (1.0 - left)).ln() / haze.density;
-                let mut w = Walk { o: add(o, scale(d, t.min(b))), ..start([1.0 - left; 3]) };
+                let mut w = Walk::new(add(o, scale(d, t.min(b))), d, [1.0 - left; 3]);
                 let on = self.turn_in_air(haze, s, &mut w, dice);
                 // Beams have edges; light that wandered further does not.
                 air[0] = std::mem::take(&mut w.found.rest);
                 if on {
                     self.follow(s, view, &mut w, None, dice);
+                } else if let Some(l) = w.known {
+                    w.add(l, 0.0);
                 }
                 air[1] = w.found.rest;
             }
         }
-        let mut w = Walk { o, ..start([left; 3]) };
+        let mut w = Walk::new(o, d, [left; 3]);
+        w.from = eye;
         self.follow(s, view, &mut w, Some(hit), dice);
         (w.found, air, w.first.unwrap_or_default())
     }
+}
+
+/// Paths that find out which patches there are, paths per patch and pass, and in the last pass.
+const SCOUTS: usize = 1 << 16;
+const PER_PASS: usize = 24;
+const LAST_PASS: usize = 192;
+
+impl World<'_> {
+    /// Work out the light that bounces between surfaces and in the haze.
+    fn fill_cache(&mut self, view: &View, [w, h]: [usize; 2], threads: usize) {
+        if !self.set.cache || self.set.bounces < 2 {
+            return;
+        }
+        let s = self.subs.len() / 2;
+        let dice = |index: u32, seed: u32| Dice { index, seed: mix(seed ^ 0x5bd1_e995), uses: 0 };
+        let scouted = crate::cache::share_out(SCOUTS, threads, |i| {
+            let mut dice = dice(i as u32, 1);
+            let [x, y] = dice.two();
+            let d = norm(add(add(scale(view.right, (x * w as f32 - view.cx) / view.focal), scale(view.up, (view.cy - y * h as f32) / view.focal)), view.fwd));
+            let mut walk = Walk::new(add(view.eye, scale(d, view.near)), d, [1.0; 3]);
+            walk.trail = Some(Vec::new());
+            self.follow(s, view, &mut walk, None, &mut dice);
+            walk.trail.unwrap_or_default()
+        });
+        let spots: Vec<Spot> = scouted.into_iter().flatten().collect();
+        let air = self.haze.as_ref().map(|h| (h.lo, h.hi));
+        self.cache = Cache::new(view.eye, &spots, air, |p, i| {
+            // Inside of something, the nearest surface shows its back.
+            let d = ball(dice(i as u32, 2).two());
+            !self.trees[s].closest(p, d, f32::INFINITY).is_some_and(|h| h.tri.solid && dot(cross(h.tri.e1, h.tri.e2), d) > 0.0)
+        });
+        for pass in 1..self.set.bounces {
+            let paths = if pass + 1 == self.set.bounces { LAST_PASS } else { PER_PASS };
+            // Only light that has bounced: the rest is aimed for on the spot.
+            let gather = |o: V3, d: V3, dice: &mut Dice| {
+                let mut w = Walk { density: 1.0, blind: true, bounces: 1, least_rough: SOFT, ..Walk::new(o, d, [1.0; 3]) };
+                self.follow(s, view, &mut w, None, dice);
+                w.found.rest
+            };
+            let Some(cache) = &self.cache else { return };
+            let light = cache.gather(
+                paths,
+                threads,
+                |(o, n), k, i| {
+                    let mut dice = dice(k, mix(i) ^ pass as u32);
+                    let ([x, y], (t, b)) = (disc(dice.two()), basis(n));
+                    let d = norm(add(add(scale(t, x), scale(b, y)), scale(n, (1.0 - x * x - y * y).max(1e-6).sqrt())));
+                    gather(o, d, &mut dice)
+                },
+                |o, k, i| {
+                    let mut dice = dice(k, mix(i) ^ pass as u32);
+                    let d = ball(dice.two());
+                    (gather(o, d, &mut dice), d)
+                },
+            );
+            if let Some(cache) = &mut self.cache {
+                cache.set(light);
+            }
+        }
+    }
+}
+
+/// An even direction.
+fn ball([a, b]: [f32; 2]) -> V3 {
+    let z = 1.0 - 2.0 * a;
+    let (s, c) = (TAU * b).sin_cos();
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    [r * c, r * s, z]
 }
 
 /// A camera at `eye`, for looking textures up with.
@@ -980,20 +1111,21 @@ impl Renderer<'_> {
     pub(crate) fn trace_into(&self, set: &Photoreal, f: i32, threads: usize, t: &mut Canvas) {
         let mut clock = Instant::now();
         let (shot, w, h) = (self.shot, t.w, t.h);
-        let stage = World::new(self, set, f, threads);
-        t.time.lap(Stage::Setup, &mut clock);
+        let mut stage = World::new(self, set, f, threads);
         let time = |k: usize, n: usize| f as f32 + shot.shutter * ((k as f32 + 0.5) / n as f32 - 0.5);
         let views: Vec<View> = if shot.shutter > 0.0 {
             (0..VIEWS).map(|k| crate::view_at_time(shot, f, time(k, VIEWS), [0.0; 2])).collect()
         } else {
             vec![crate::view_at(shot, f)]
         };
+        stage.fill_cache(&crate::view_at(shot, f), [w, h], threads);
+        let stage = stage;
+        t.time.lap(Stage::Setup, &mut clock);
         let cam = shot.camera_at(f);
         let lens = cam.focus.as_ref().zip(cam.aperture.as_ref()).map(|(d, a)| (d.at(f as f32).max(1e-3), 0.5 * a.at(f as f32).max(0.0)));
         let base_seed = mix(set.seed ^ mix(f as u32));
         let mut px = vec![denoise::Pixel::default(); w * h];
-        let pixel = |i: usize| {
-            let mut out = denoise::Pixel::default();
+        let pixel = |i: usize, out: &mut denoise::Pixel| {
             let (x, y) = (i % w, i / w);
             let seed = mix(base_seed ^ mix(i as u32));
             for k in 0..set.samples {
@@ -1018,8 +1150,7 @@ impl Renderer<'_> {
                 let (found, air, first) = stage.sample(s, view, eye, d, &mut dice);
                 out.add(&found, air, &first, set.denoise);
             }
-            out.settle(set.samples);
-            out
+            out.settle();
         };
         {
             // Rows go to whichever thread is free.
@@ -1028,7 +1159,7 @@ impl Renderer<'_> {
                 let next = rows.lock().ok().and_then(|mut r| r.next());
                 let Some((y, row)) = next else { return };
                 for (x, p) in row.iter_mut().enumerate() {
-                    *p = pixel(y * w + x);
+                    pixel(y * w + x, p);
                 }
             };
             std::thread::scope(|s| {

@@ -146,6 +146,25 @@ fn a_portal_makes_a_window_smoother_not_brighter() {
 }
 
 #[test]
+fn light_worked_out_ahead_is_as_bright_as_followed_to_the_end() {
+    let mut s = scene([4.0; 3], vec![("cell", cell())]);
+    (s.mats[0].base, s.mats[0].roughness) = ([0.8, 0.8, 0.5], 0.6);
+    for haze in ["", r#", "haze": {"density": 0.15, "anisotropy": 0.4, "box": [[-2, -2, -1.5], [2, 2, 1.5]]}"#] {
+        let render = |cache: bool| {
+            let set = format!(
+                r#", "lights": [{{"type": "sun", "dir": [-1, 0.2, -0.4], "energy": 20}}], "photoreal": {{"samples": 512, "denoise": false, "clamp": 0, "bounces": 10,
+                "cache": {cache}, "portals": [{{"pos": [2.1, 0, 0], "size": [1, 1], "dir": [-1, 0, 0]}}] {haze}}}"#
+            );
+            mean(&render_rgb_on(&shot("[1.5, -1, 0.5]", &set), &s, 1, 4))
+        };
+        let (quick, full) = (render(true), render(false));
+        for k in 0..3 {
+            assert!((quick[k] / full[k] - 1.0).abs() < 0.03, "{quick:?} {full:?} with haze `{haze}`");
+        }
+    }
+}
+
+#[test]
 fn sunlight_comes_through_a_pane_of_glass() {
     let at = |glass: bool, ior: f32| {
         let mut parts = vec![("floor", floor(20.0))];

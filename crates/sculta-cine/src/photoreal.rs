@@ -14,6 +14,8 @@ pub struct Photoreal {
     pub samples: usize,
     /// Times light may bounce after the first surface the camera sees.
     pub bounces: usize,
+    /// Work bounced light out ahead, per patch, rather than follow every path to its end.
+    pub cache: bool,
     /// Filter out the noise that is left.
     pub denoise: bool,
     /// Most light one path may bring by way of a bounce, against stray bright pixels; 0 is no limit.
@@ -28,7 +30,7 @@ pub struct Photoreal {
 
 impl Default for Photoreal {
     fn default() -> Self {
-        Photoreal { samples: 128, bounces: 8, denoise: true, clamp: 10.0, seed: 0, haze: None, portals: Vec::new() }
+        Photoreal { samples: 64, bounces: 8, cache: true, denoise: true, clamp: 10.0, seed: 0, haze: None, portals: Vec::new() }
     }
 }
 

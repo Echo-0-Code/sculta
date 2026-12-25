@@ -1,5 +1,9 @@
-//! Rays against a frame's triangles, for the photoreal style: a 4-wide bounding
+//! Rays against a frame's triangles, for the photoreal style: an 8-wide bounding
 //! volume hierarchy over world-space triangles, split by the surface area heuristic.
+//!
+//! Boxes and triangles are tested eight at a time in plain loops over arrays, which the
+//! compiler turns into vector code: once for any CPU and once for those with AVX2. Both
+//! do the same arithmetic, so the pictures do not depend on the machine.
 
 use crate::math::{add, cross, dot, scale, sub, V3};
 
@@ -55,32 +59,72 @@ impl Bounds {
     }
 }
 
-/// Four children side by side: bounds by axis, then what each holds.
+/// Children per node, and triangles per leaf.
+const WIDE: usize = 8;
+type Lanes = [f32; WIDE];
+
+/// Children side by side: bounds by axis, then what each is.
 #[repr(align(64))]
 struct Node {
-    lo: [[f32; 4]; 3],
-    hi: [[f32; 4]; 3],
-    /// First triangle of a leaf, or the child node.
-    at: [u32; 4],
-    /// Triangles in a leaf; 0 for a child node.
-    count: [u32; 4],
+    lo: [Lanes; 3],
+    hi: [Lanes; 3],
+    /// A node's place, or with the top bit set a leaf's in `packs`.
+    at: [u32; WIDE],
 }
 
-/// Most triangles in a leaf.
-const LEAF: usize = 4;
+const LEAF: u32 = 1 << 31;
+
+/// A leaf's triangles side by side. Empty places have no area, so nothing hits them.
+#[repr(align(64))]
+struct Pack {
+    v0: [Lanes; 3],
+    e1: [Lanes; 3],
+    e2: [Lanes; 3],
+    /// Places in `tris`.
+    tri: [u32; WIDE],
+}
+
 const BINS: usize = 16;
 /// Levels split by cost; below them ranges are halved, which bounds the depth.
 const BY_COST: usize = 16;
-/// Enough for any tree: a level leaves at most three nodes waiting, and halving
-/// every triangle a u32 can count takes 16 levels more.
-const STACK: usize = 96;
 
 pub(crate) struct Bvh {
     nodes: Vec<Node>,
+    packs: Vec<Pack>,
     tris: Vec<Tri>,
     /// Bounds of everything.
     pub lo: V3,
     pub hi: V3,
+}
+
+/// Nodes still to look at. Few rays need more than fit in `near`.
+struct Todo {
+    near: [(f32, u32); 24],
+    n: usize,
+    more: Vec<(f32, u32)>,
+}
+
+impl Todo {
+    #[inline(always)]
+    fn push(&mut self, x: (f32, u32)) {
+        if self.n < self.near.len() {
+            self.near[self.n] = x;
+            self.n += 1;
+        } else {
+            self.more.push(x);
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<(f32, u32)> {
+        if self.n == self.near.len() {
+            if let Some(x) = self.more.pop() {
+                return Some(x);
+            }
+        }
+        self.n = self.n.checked_sub(1)?;
+        Some(self.near[self.n])
+    }
 }
 
 struct Prim {
@@ -100,145 +144,229 @@ impl Bvh {
             })
             .collect();
         let all = prims.iter().fold(Bounds::EMPTY, |b, p| b.with(p.bounds));
-        let mut nodes = Vec::with_capacity(tris.len() / 6 + 1);
+        let mut out = Bvh { nodes: Vec::with_capacity(tris.len() / 16 + 1), packs: Vec::with_capacity(tris.len() / 4 + 1), tris: tris.to_vec(), lo: all.lo, hi: all.hi };
         if !prims.is_empty() {
-            build(&mut nodes, &mut prims, 0, 0);
+            out.build(&mut prims, 0);
         }
-        Bvh { nodes, tris: prims.iter().map(|p| tris[p.index as usize]).collect(), lo: all.lo, hi: all.hi }
+        out
     }
 
-    /// Call `leaf` with each triangle near the ray, nearest boxes first, until it
-    /// returns false. `leaf` may shorten the ray.
-    #[inline]
-    fn walk(&self, o: V3, d: V3, far: &mut f32, mut leaf: impl FnMut(&Tri, &mut f32) -> bool) {
+    /// Call `leaf` with the leaves near the ray and where it meets their triangles, nearest
+    /// first if `SORT`, until it returns false. `leaf` may shorten the ray.
+    // The triangles are tested in here: a closure would be compiled without AVX2.
+    #[inline(always)]
+    fn walk<const SORT: bool>(&self, o: V3, d: V3, far: &mut f32, mut leaf: impl FnMut(&[u32; WIDE], &Met, u32, &mut f32) -> bool) {
         if self.nodes.is_empty() {
             return;
         }
         // A zero component would make 0 * infinity below.
         let inv = d.map(|c| 1.0 / if c.abs() < 1e-18 { 1e-18f32.copysign(c) } else { c });
-        let mut stack = [(0u32, 0u32, 0.0f32); STACK];
-        let mut n = 1;
-        while n > 0 {
-            n -= 1;
-            let (at, count, near) = stack[n];
+        let mut todo = Todo { near: [(0.0, 0); 24], n: 0, more: Vec::new() };
+        todo.push((0.0, 0));
+        while let Some((near, at)) = todo.pop() {
             if near > *far {
                 continue;
             }
-            if count > 0 {
-                for t in &self.tris[at as usize..(at + count) as usize] {
-                    if !leaf(t, far) {
-                        return;
-                    }
+            if at & LEAF != 0 {
+                let pack = &self.packs[(at & !LEAF) as usize];
+                let met = meet(pack, o, d, *far);
+                let hit = mask(&met.t, &[*far; WIDE], |t, far| t < far);
+                if hit != 0 && !leaf(&pack.tri, &met, hit, far) {
+                    return;
                 }
                 continue;
             }
             let node = &self.nodes[at as usize];
-            let mut t0 = [0.0f32; 4];
-            let mut t1 = [*far; 4];
+            let (mut t0, mut t1) = ([0.0f32; WIDE], [*far; WIDE]);
             for k in 0..3 {
-                let (near, far) = if inv[k] >= 0.0 { (&node.lo[k], &node.hi[k]) } else { (&node.hi[k], &node.lo[k]) };
-                for i in 0..4 {
-                    let a = (near[i] - o[k]) * inv[k];
+                let (a, b) = if inv[k] >= 0.0 { (&node.lo[k], &node.hi[k]) } else { (&node.hi[k], &node.lo[k]) };
+                for i in 0..WIDE {
+                    let a = (a[i] - o[k]) * inv[k];
                     // Rounded outwards, so a ray along a face is not lost.
-                    let b = (far[i] - o[k]) * inv[k] * 1.000_001;
+                    let b = (b[i] - o[k]) * inv[k] * 1.000_001;
                     t0[i] = if a > t0[i] { a } else { t0[i] };
                     t1[i] = if b < t1[i] { b } else { t1[i] };
                 }
             }
-            // Push the hit children far to near.
-            let first = n;
-            for i in 0..4 {
-                if t0[i] <= t1[i] && node.at[i] != u32::MAX && n < STACK {
-                    let mut j = n;
-                    while j > first && stack[j - 1].2 < t0[i] {
-                        stack[j] = stack[j - 1];
-                        j -= 1;
-                    }
-                    stack[j] = (node.at[i], node.count[i], t0[i]);
-                    n += 1;
+            let mut hit = mask(&t0, &t1, |a, b| a <= b);
+            if !SORT {
+                while hit != 0 {
+                    let i = hit.trailing_zeros() as usize % WIDE;
+                    hit &= hit - 1;
+                    todo.push((t0[i], node.at[i]));
                 }
+                continue;
+            }
+            // The nearest goes on top.
+            let mut found = [(0.0f32, 0u32); WIDE];
+            let mut n = 0;
+            while hit != 0 {
+                let i = hit.trailing_zeros() as usize % WIDE;
+                hit &= hit - 1;
+                let mut j = n;
+                while j > 0 && found[j - 1].0 < t0[i] {
+                    found[j] = found[j - 1];
+                    j -= 1;
+                }
+                found[j] = (t0[i], node.at[i]);
+                n += 1;
+            }
+            for &x in &found[..n] {
+                todo.push(x);
             }
         }
     }
 
-    /// The nearest triangle within `far` along the unit direction `d`.
-    pub fn closest(&self, o: V3, d: V3, mut far: f32) -> Option<Hit> {
+    #[inline(always)]
+    fn closest_by(&self, o: V3, d: V3, mut far: f32) -> Option<Hit> {
         let mut best = None;
-        self.walk(o, d, &mut far, |tri, far| {
-            if let Some((t, b)) = meet(tri, o, d, *far) {
-                *far = t;
-                best = Some(Hit { t, b, tri: *tri });
+        self.walk::<true>(o, d, &mut far, |tri, met, _, far| {
+            for (i, &tri) in tri.iter().enumerate() {
+                if met.t[i] < *far {
+                    *far = met.t[i];
+                    best = Some((met.t[i], [met.u[i], met.v[i]], tri));
+                }
             }
             true
         });
-        best
+        best.map(|(t, b, tri)| Hit { t, b, tri: self.tris[tri as usize] })
+    }
+
+    #[inline(always)]
+    fn clear_by(&self, o: V3, d: V3, mut far: f32, mut through: impl FnMut(&Hit) -> V3) -> V3 {
+        let mut left = [1.0f32; 3];
+        self.walk::<false>(o, d, &mut far, |tri, met, mut hit, _| {
+            while hit != 0 {
+                let i = hit.trailing_zeros() as usize % WIDE;
+                hit &= hit - 1;
+                let tri = self.tris[tri[i] as usize];
+                left = if tri.solid { [0.0; 3] } else { crate::math::mul(left, through(&Hit { t: met.t[i], b: [met.u[i], met.v[i]], tri })) };
+                if left[0] + left[1] + left[2] <= 1e-5 {
+                    left = [0.0; 3];
+                    return false;
+                }
+            }
+            true
+        });
+        left
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn closest_avx2(&self, o: V3, d: V3, far: f32) -> Option<Hit> {
+        self.closest_by(o, d, far)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn clear_avx2(&self, o: V3, d: V3, far: f32, through: impl FnMut(&Hit) -> V3) -> V3 {
+        self.clear_by(o, d, far, through)
+    }
+
+    /// The nearest triangle within `far` along the unit direction `d`.
+    pub fn closest(&self, o: V3, d: V3, far: f32) -> Option<Hit> {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { self.closest_avx2(o, d, far) };
+        }
+        self.closest_by(o, d, far)
     }
 
     /// The share of light that gets `far` along a ray: 0 behind anything solid, else
     /// the product of `through` over what it crosses.
-    pub fn clear(&self, o: V3, d: V3, mut far: f32, mut through: impl FnMut(&Hit) -> V3) -> V3 {
-        let mut left = [1.0f32; 3];
-        self.walk(o, d, &mut far, |tri, far| {
-            if let Some((t, b)) = meet(tri, o, d, *far) {
-                left = if tri.solid { [0.0; 3] } else { crate::math::mul(left, through(&Hit { t, b, tri: *tri })) };
-            }
-            left[0] + left[1] + left[2] > 1e-5
-        });
-        if left[0] + left[1] + left[2] > 1e-5 { left } else { [0.0; 3] }
+    pub fn clear(&self, o: V3, d: V3, far: f32, through: impl FnMut(&Hit) -> V3) -> V3 {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { self.clear_avx2(o, d, far, through) };
+        }
+        self.clear_by(o, d, far, through)
     }
+
+    /// Add the node for `prims`; returns its place.
+    fn build(&mut self, prims: &mut [Prim], depth: usize) -> u32 {
+        let me = self.nodes.len();
+        self.nodes.push(Node { lo: [[f32::INFINITY; WIDE]; 3], hi: [[f32::NEG_INFINITY; WIDE]; 3], at: [0; WIDE] });
+        let bounds = |p: &[Prim]| p.iter().fold(Bounds::EMPTY, |b, p| b.with(p.bounds));
+        // Split the costliest range until there is one per child, or nothing worth splitting.
+        let mut ranges = vec![(0, prims.len(), bounds(prims))];
+        while ranges.len() < WIDE {
+            let cost = |r: &(usize, usize, Bounds)| r.2.half_area() * (r.1 - r.0) as f32;
+            let Some(k) = (0..ranges.len()).filter(|&i| ranges[i].1 - ranges[i].0 > WIDE).max_by(|&a, &b| cost(&ranges[a]).total_cmp(&cost(&ranges[b]))) else {
+                break;
+            };
+            let (a, b, _) = ranges.swap_remove(k);
+            let mid = a + split(&mut prims[a..b], depth);
+            ranges.push((a, mid, bounds(&prims[a..mid])));
+            ranges.push((mid, b, bounds(&prims[mid..b])));
+        }
+        for (i, (a, b, bb)) in ranges.into_iter().enumerate() {
+            let at = if b - a <= WIDE { LEAF | self.pack(&prims[a..b]) } else { self.build(&mut prims[a..b], depth + 1) };
+            let node = &mut self.nodes[me];
+            for k in 0..3 {
+                node.lo[k][i] = bb.lo[k];
+                node.hi[k][i] = bb.hi[k];
+            }
+            node.at[i] = at;
+        }
+        me as u32
+    }
+
+    fn pack(&mut self, prims: &[Prim]) -> u32 {
+        let mut out = Pack { v0: [[0.0; WIDE]; 3], e1: [[0.0; WIDE]; 3], e2: [[0.0; WIDE]; 3], tri: [0; WIDE] };
+        for (i, p) in prims.iter().enumerate() {
+            let t = &self.tris[p.index as usize];
+            for k in 0..3 {
+                (out.v0[k][i], out.e1[k][i], out.e2[k][i]) = (t.v0[k], t.e1[k], t.e2[k]);
+            }
+            out.tri[i] = p.index;
+        }
+        self.packs.push(out);
+        self.packs.len() as u32 - 1
+    }
+}
+
+/// Where a ray meets a pack: distances (infinite for a miss) and the weights of the
+/// triangles' second and third corners.
+struct Met {
+    t: Lanes,
+    u: Lanes,
+    v: Lanes,
+}
+
+/// A bit for each lane that passes.
+#[inline(always)]
+fn mask(a: &Lanes, b: &Lanes, test: impl Fn(f32, f32) -> bool) -> u32 {
+    let mut m = 0;
+    for i in 0..WIDE {
+        m |= u32::from(test(a[i], b[i])) << i;
+    }
+    m
 }
 
 /// Möller-Trumbore, both sides, with a hair of overlap so rays do not slip between neighbours.
-#[inline]
-fn meet(t: &Tri, o: V3, d: V3, far: f32) -> Option<(f32, [f32; 2])> {
+#[inline(always)]
+fn meet(p: &Pack, o: V3, d: V3, far: f32) -> Met {
     const SLACK: f32 = 1e-6;
-    let p = cross(d, t.e2);
-    let det = dot(t.e1, p);
-    if det == 0.0 {
-        return None;
+    let (mut t, mut us, mut vs) = ([f32::INFINITY; WIDE], [0.0; WIDE], [0.0; WIDE]);
+    for i in 0..WIDE {
+        let at = |a: &[Lanes; 3]| [a[0][i], a[1][i], a[2][i]];
+        let (v0, e1, e2) = (at(&p.v0), at(&p.e1), at(&p.e2));
+        let q = cross(d, e2);
+        // Edge-on this is infinite, and the comparisons below fail.
+        let inv = 1.0 / dot(e1, q);
+        let s = sub(o, v0);
+        let u = dot(s, q) * inv;
+        let r = cross(s, e1);
+        let v = dot(d, r) * inv;
+        let z = dot(e2, r) * inv;
+        let hit = (u >= -SLACK) & (v >= -SLACK) & (u + v <= 1.0 + SLACK) & (z > 0.0) & (z < far);
+        t[i] = if hit { z } else { f32::INFINITY };
+        us[i] = u;
+        vs[i] = v;
     }
-    let inv = 1.0 / det;
-    let s = sub(o, t.v0);
-    let u = dot(s, p) * inv;
-    if !(-SLACK..=1.0 + SLACK).contains(&u) {
-        return None;
-    }
-    let q = cross(s, t.e1);
-    let v = dot(d, q) * inv;
-    if v < -SLACK || u + v > 1.0 + SLACK {
-        return None;
-    }
-    let at = dot(t.e2, q) * inv;
-    (at > 0.0 && at < far).then_some((at, [u, v]))
-}
-
-/// Add the node for `prims` (which start at `base` in the final order); returns its index.
-fn build(nodes: &mut Vec<Node>, prims: &mut [Prim], base: usize, depth: usize) -> u32 {
-    let me = nodes.len();
-    nodes.push(Node { lo: [[f32::INFINITY; 4]; 3], hi: [[f32::NEG_INFINITY; 4]; 3], at: [u32::MAX; 4], count: [0; 4] });
-    let bounds = |p: &[Prim]| p.iter().fold(Bounds::EMPTY, |b, p| b.with(p.bounds));
-    // Split the costliest range until there are four, or nothing worth splitting.
-    let mut ranges = vec![(0, prims.len(), bounds(prims))];
-    while ranges.len() < 4 {
-        let cost = |r: &(usize, usize, Bounds)| r.2.half_area() * (r.1 - r.0) as f32;
-        let Some(k) = (0..ranges.len()).filter(|&i| ranges[i].1 - ranges[i].0 > LEAF).max_by(|&a, &b| cost(&ranges[a]).total_cmp(&cost(&ranges[b]))) else {
-            break;
-        };
-        let (a, b, _) = ranges.swap_remove(k);
-        let mid = a + split(&mut prims[a..b], depth);
-        ranges.push((a, mid, bounds(&prims[a..mid])));
-        ranges.push((mid, b, bounds(&prims[mid..b])));
-    }
-    for (i, (a, b, bb)) in ranges.into_iter().enumerate() {
-        let (at, count) = if b - a <= LEAF { ((base + a) as u32, (b - a) as u32) } else { (build(nodes, &mut prims[a..b], base + a, depth + 1), 0) };
-        let node = &mut nodes[me];
-        for k in 0..3 {
-            node.lo[k][i] = bb.lo[k];
-            node.hi[k][i] = bb.hi[k];
-        }
-        (node.at[i], node.count[i]) = (at, count);
-    }
-    me as u32
+    Met { t, u: us, v: vs }
 }
 
 /// Order `prims` into two groups and return where the second starts.
@@ -310,16 +438,26 @@ mod tests {
     fn the_tree_finds_what_testing_every_triangle_finds() {
         let tris = soup(3000);
         let bvh = Bvh::new(&tris);
+        let alone = |t: &Tri, o: V3, d: V3, far: f32| {
+            let mut p = Pack { v0: [[0.0; WIDE]; 3], e1: [[0.0; WIDE]; 3], e2: [[0.0; WIDE]; 3], tri: [0; WIDE] };
+            for k in 0..3 {
+                (p.v0[k][0], p.e1[k][0], p.e2[k][0]) = (t.v0[k], t.e1[k], t.e2[k]);
+            }
+            let hit = meet(&p, o, d, far).t;
+            assert!(hit[1..].iter().all(|t| *t == f32::INFINITY), "empty places are never hit");
+            hit[0]
+        };
         let mut hits = 0;
         for i in 0..2000 {
             let v = |k: u32, s: f32| [0, 1, 2].map(|a| (r(900_000 + i * 6 + k * 3 + a) - 0.5) * s);
             // Some rays run along an axis.
             let d = if i % 10 == 0 { [0.0, 0.0, 1.0] } else { norm(v(1, 1.0)) };
             let o = v(0, 12.0);
-            let brute = tris.iter().filter_map(|t| meet(t, o, d, f32::INFINITY).map(|h| (h.0, t.tri))).min_by(|a, b| a.0.total_cmp(&b.0));
+            let brute = tris.iter().map(|t| (alone(t, o, d, f32::INFINITY), t.tri)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|h| h.0 < f32::INFINITY);
             let got = bvh.closest(o, d, f32::INFINITY).map(|h| (h.t, h.tri.tri));
             assert_eq!(got, brute, "ray {i}");
-            let blocked = tris.iter().any(|t| t.solid && meet(t, o, d, 4.0).is_some());
+            assert_eq!(bvh.closest_by(o, d, f32::INFINITY).map(|h| (h.t, h.tri.tri)), brute, "ray {i} without AVX2");
+            let blocked = tris.iter().any(|t| t.solid && alone(t, o, d, 4.0) < 4.0);
             assert_eq!(bvh.clear(o, d, 4.0, |_| [1.0; 3]) == [0.0; 3], blocked, "shadow ray {i}");
             hits += u32::from(brute.is_some());
         }

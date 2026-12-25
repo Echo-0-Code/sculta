@@ -24,9 +24,10 @@ pub(crate) struct Pixel {
     /// Sum of its squares, then (settled) whether the pixel sees more than one surface.
     inv_z2: f32,
     mixed: bool,
-    /// Paths that found a surface with a base colour (settled: their share), and any surface.
+    /// Paths that found a surface with a base colour (settled: their share), any surface, and all.
     based: f32,
     met: f32,
+    paths: u32,
 }
 
 fn bright(c: V3) -> f32 {
@@ -42,6 +43,7 @@ impl Pixel {
             let lit = mul(add(found.direct, found.bounced), first.base.unwrap_or_default());
             [[0.0; 3], [0.0; 3], add(add(lit, found.rest), add(air[0], air[1])), [0.0; 3], [0.0; 3]]
         };
+        self.paths += 1;
         // One broken path must not blacken its pixel.
         if !layers.iter().flatten().all(|c| c.is_finite()) {
             return;
@@ -62,14 +64,14 @@ impl Pixel {
         }
     }
 
-    /// Turn the sums of `paths` paths into means.
-    pub fn settle(&mut self, paths: usize) {
-        let n = paths as f32;
+    /// Turn the sums into means.
+    pub fn settle(&mut self) {
+        let n = self.paths.max(1) as f32;
         for k in 0..LAYERS {
             self.sum[k] = scale(self.sum[k], 1.0 / n);
             // With a single path there is nothing to measure: count it as noisy as it is bright.
             let square = self.var[k] / n;
-            self.var[k] = if paths > 1 { (square - bright(self.sum[k]).powi(2)).max(0.0) / (n - 1.0) } else { square };
+            self.var[k] = if self.paths > 1 { (square - bright(self.sum[k]).powi(2)).max(0.0) / (n - 1.0) } else { square };
         }
         self.base = scale(self.base, 1.0 / self.based.max(1.0));
         self.based /= n;
@@ -124,6 +126,12 @@ pub(crate) fn resolve(px: &[Pixel], w: usize, view: &View, filter: bool, threads
     });
 }
 
+/// `exp(-x)` to four digits.
+#[inline(always)]
+fn fade(x: f32) -> f32 {
+    1.0 / (1.0 + x * (1.0 + x * (0.48 + x * 0.235)))
+}
+
 /// Layer `k`, blurred: colour, then the variance left.
 fn smooth(px: &[Pixel], k: usize, places: &[Place], w: usize, threads: usize) -> Vec<[f32; 4]> {
     let h = px.len() / w;
@@ -145,6 +153,19 @@ fn smooth(px: &[Pixel], k: usize, places: &[Place], w: usize, threads: usize) ->
                 }
                 *o = from[i];
                 o[3] = o[3].max(sum / n);
+                // One spot far brighter than all around it is a stray path, not a picture.
+                let mut top = 0.0f32;
+                for y in y.saturating_sub(1)..(y + 2).min(h) {
+                    for x in x.saturating_sub(1)..(x + 2).min(w) {
+                        let q = &from[y * w + x];
+                        top = if y * w + x == i { top } else { top.max(bright([q[0], q[1], q[2]])) };
+                    }
+                }
+                let here = bright([o[0], o[1], o[2]]);
+                if here > 4.0 * top {
+                    let k = 4.0 * top / here;
+                    *o = [o[0] * k, o[1] * k, o[2] * k, o[3]];
+                }
             }
         });
         std::mem::swap(&mut from, &mut to);
@@ -209,7 +230,7 @@ fn smooth(px: &[Pixel], k: usize, places: &[Place], w: usize, threads: usize) ->
                                 apart += dot(a.n, off).abs().max(dot(b.n, off).abs()) / (reach + 0.01 * len(off));
                                 g *= dot(a.n, b.n).max(0.0).powi(32);
                             }
-                            g *= (-apart).exp();
+                            g *= fade(apart);
                         }
                         col = add(col, scale([q[0], q[1], q[2]], g));
                         left += g * g * q[3];
@@ -224,7 +245,6 @@ fn smooth(px: &[Pixel], k: usize, places: &[Place], w: usize, threads: usize) ->
     }
     // A pixel across an edge has no neighbours like it, so the passes above left it as it
     // was. Its light is a blend of what is on both sides: take that from there.
-    let paths = px.iter().map(|p| p.met).fold(0.0, f32::max);
     if !in_air && px.iter().any(|p| p.mixed) {
         let src = &from;
         crate::post::par_rows(&mut to, w, threads, |top, rows| {
@@ -232,7 +252,7 @@ fn smooth(px: &[Pixel], k: usize, places: &[Place], w: usize, threads: usize) ->
                 let i = i + top * w;
                 *o = src[i];
                 // Where the sky shows past an edge, how much of it shows must stay as it is.
-                if !px[i].mixed || (k == 2 && px[i].met < paths) {
+                if !px[i].mixed || (k == 2 && px[i].met < px[i].paths as f32) {
                     continue;
                 }
                 let (x, y) = (i % w, i / w);
@@ -245,7 +265,7 @@ fn smooth(px: &[Pixel], k: usize, places: &[Place], w: usize, threads: usize) ->
                             let share = if k < 2 { px[i].based / px[j].based } else { 1.0 };
                             let q = scale([src[j][0], src[j][1], src[j][2]], share);
                             let apart = (bright(q) - here).abs() / (3.0 * px[i].var[k].max(o[3]).sqrt() + 1e-3 * here + 1e-9);
-                            let g = BLUR[x.abs_diff(u)] * BLUR[y.abs_diff(v)] * (-apart).exp();
+                            let g = BLUR[x.abs_diff(u)] * BLUR[y.abs_diff(v)] * fade(apart);
                             (col, total) = (add(col, scale(q, g)), total + g);
                         }
                     }

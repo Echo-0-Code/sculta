@@ -5,7 +5,7 @@
   "world": {"daylight": {"elevation": 32, "azimuth": -2, "strength": 5, "dust": 0.4, "ground": [0.16, 0.17, 0.12]}},
   "style": "photoreal",
   "photoreal": {
-    "samples": 256, "bounces": 12,
+    "samples": 64, "bounces": 12,
     "portals": [{"pos": [6.12, 3.5, 1.55], "size": [1.3, 2.1], "dir": [-1, 0, 0]}],
     "haze": {"density": 0.1, "anisotropy": 0.4, "box": [[0, 0, 0], [6, 5, 3]]}
   },

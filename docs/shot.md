@@ -231,15 +231,16 @@ sculta shot examples/white_room/evening.json -o evening_%04d.png    # the same r
 ```json
 "style": "photoreal",
 "world": {"daylight": {"elevation": 32, "azimuth": -2}},
-"photoreal": {"samples": 256, "bounces": 12,
+"photoreal": {"samples": 64, "bounces": 12,
               "portals": [{"pos": [6.12, 3.5, 1.55], "size": [1.3, 2.1], "dir": [-1, 0, 0]}],
               "haze": {"density": 0.1, "anisotropy": 0.4, "box": [[0, 0, 0], [6, 5, 3]]}}
 ```
 
 | Key | Effect |
 |---|---|
-| `samples` | Paths per pixel (128). Noise halves with four times as many. `--draft` caps it at 16. |
+| `samples` | Paths per pixel (64). Noise halves with four times as many. `--draft` caps it at 16. |
 | `bounces` | How often light goes on after the first surface seen (8). 0 is light straight from the lamps and sky only; white rooms want 12 or more. |
+| `cache` | Work bounced light out ahead, once per patch of surface and box of haze, and let paths end there from their second bounce on (`true`). About ten times faster at the same quality. What is seen directly or in a mirror, shadows and the first bounce are never taken from it. `false` follows every path to its end, to check against. |
 | `denoise` | Filter the noise that is left (`true`), guided by the surfaces so textures and edges stay sharp. |
 | `clamp` | Most light one path may bring by way of a bounce (10), which removes stray bright pixels and a little energy with them. 0 is no limit. |
 | `seed` | Another noise pattern (0). The same seed gives the same picture on any number of threads. |
@@ -260,7 +261,7 @@ Good to know:
 
 - Colours should leave room for the light: real white paint is about 0.91 in sRGB, not 1.
 - Interiors are dark next to daylight. Raise `post.exposure`, use `"view": "agx"`, and set `post.white` to the colour of the light.
-- It is far slower than the rasteriser. The room above, 1280x720 with 256 paths and haze, takes about 10 minutes on 4 cores (6 without haze, under one with `--draft`).
+- It is far slower than the rasteriser. The room above, 1280x720 with 64 paths and haze, takes about 50 seconds on 4 cores (16 with `--draft`).
 - Each frame is filtered by itself, so moving shots need more `samples` than stills to stay calm.
 - `stars`, `fog` and translucent sprites are laid over the finished picture; they are not lit by bounces.
 
