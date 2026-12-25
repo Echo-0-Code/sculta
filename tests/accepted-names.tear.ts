@@ -2,9 +2,9 @@ import { choice, expect, host, test } from "@anomaly/tear/mbt";
 import { loadSculta, type ScultaSession } from "../lib/index.mjs";
 
 const cases = {
-  call: ["p = bx(1,1,1)", "box"],
+  call: ["p = bx()", "box"],
   shared: ["groupp()", "group"],
-  pipe: ["p = box(1,1,1) | bevell(all,0.1)", "bevel"],
+  pipe: ["p = box(1,1,1) | bevell()", "bevel"],
 };
 type Action = { op: keyof typeof cases };
 const script = host<ScultaSession, Action, string>({

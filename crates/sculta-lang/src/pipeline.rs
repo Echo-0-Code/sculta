@@ -1019,6 +1019,12 @@ const RENDER_SCENE_HINT: &str = " (frame a preview with the native CLI `sculta r
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
+    // Meaning beats spelling: `cube` is one edit from `tube`, but it means `box`.
+    match crate::repair::synonym(name) {
+        Some(crate::repair::Synonym::Rename(k)) => return format!(" (did you mean '{k}'?); accepted: {}", known.join(", ")),
+        Some(crate::repair::Synonym::Hint(h)) => return format!(" ({h})"),
+        None => {}
+    }
     let lower = name.to_lowercase();
     let suggestion = if RENDER_SCENE_NAMES.contains(&lower.as_str()) {
         RENDER_SCENE_HINT.to_string()
@@ -1364,7 +1370,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn run(&mut self) -> Result<(), String> {
+    fn run(&mut self, until: Option<std::time::Instant>) -> Result<(), String> {
         while !matches!(self.peek(), Tok::Eof) {
             while matches!(self.peek(), Tok::Newline) {
                 self.bump();
@@ -1378,6 +1384,9 @@ impl<'a> Parser<'a> {
                 return Err(format!(
                     "script exceeds maximum statement limit ({max_stmts})"
                 ));
+            }
+            if until.is_some_and(|t| std::time::Instant::now() > t) {
+                return Err(format!("line {}: {}", self.line(), crate::repair::STOPPED));
             }
             let mark = sculta_core::boolean::tool_nudge_mark();
             self.parse_stmt()?;
@@ -6001,7 +6010,7 @@ pub fn eval_pipe_typed(scene: &mut Scene, src: &str) -> Result<(), crate::LangEr
     crate::eval_script_typed(scene, crate::Dialect::Pipe, src).map(|_| ())
 }
 
-pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate::LangError> {
+pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str, until: Option<std::time::Instant>) -> Result<(), crate::LangError> {
     let toks = tokenize(src).map_err(crate::LangError::Message)?;
     let mut vars = HashMap::new();
     for (k, &v) in scene.scalars() {
@@ -6031,7 +6040,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         invariant_err: None,
         name_only_mats: HashMap::new(),
     };
-    p.run().map_err(|msg| {
+    p.run(until).map_err(|msg| {
         p.invariant_err
             .take()
             .unwrap_or(crate::LangError::Message(msg))
