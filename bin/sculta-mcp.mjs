@@ -424,6 +424,7 @@ function unknownArgumentError(tools, name, args) {
 
 async function handleToolCall(engine, session, name, args) {
   try {
+    session.setBoundedText(true);
     if (name === "eval") {
       if (typeof args?.code !== "string") {
         return [true, "ERR: missing 'code' string", []];
@@ -469,7 +470,7 @@ async function handleToolCall(engine, session, name, args) {
         return [false, engine.specTopic(topic), []];
       }
       if (lint) {
-        return [false, session.lint().text, []];
+        return [false, partName ? session.lintPart(partName) : session.lint().text, []];
       }
       if (partName) {
         const obsText = session.inspectPart(partName);

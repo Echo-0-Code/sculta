@@ -11,7 +11,7 @@ use crate::export_opts::{
 };
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
-use crate::invariants::{DisplayVolume, MeshInvariants};
+use crate::invariants::{bounded_len, DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{Pivot, PolyMesh};
 use crate::ops;
@@ -230,6 +230,9 @@ pub struct Scene {
     /// glTF export defaults (pivot, auto-smooth), set by `pivot(...)` / `smooth(...)` statements or CLI flags.
     pub export_settings: ExportSettings,
     pub strict_manifold: bool,
+    /// Shorten long lists of healthy items in `observe().text` for readers with a small context
+    /// window (the MCP servers set it, #919). Structured fields stay complete.
+    pub bounded_text: bool,
     // Conservative scene-wide provenance, restored with undo and checkpoints.
     boolean_approximate: bool,
     pub allow_fs_import: bool,
@@ -289,6 +292,7 @@ impl Scene {
             unit: Unit::default(),
             export_settings: ExportSettings::default(),
             strict_manifold: false,
+            bounded_text: false,
             boolean_approximate: false,
             allow_fs_import: true,
             fs_import_root: None,
@@ -383,6 +387,13 @@ impl Scene {
             fmt_slot("render", self.last_rendered_revision()),
             fmt_slot("export", self.last_exported_revision()),
         ))
+    }
+
+    /// Whether lint text should use its bounded form: asked for by `bounded_text`, and the scene
+    /// has more parts and instances than are listed in full. Smaller scenes print as before.
+    pub fn bounds_lint_text(&self) -> bool {
+        let n = self.parts.len() + self.total_instance_count();
+        self.bounded_text && bounded_len(n) < n
     }
 
     /// Persist a scalar variable on the scene (participates in transactional checkpoints, rollbacks, and undo).
@@ -2512,6 +2523,8 @@ impl Scene {
         let mut all_manifold = true;
         let collapse_unchanged = prev.is_some() && self.parts.len() > 2;
         let mut unchanged_names: Vec<&str> = Vec::new();
+        // Positions in `lines` of parts with nothing wrong.
+        let mut healthy_lines: Vec<usize> = Vec::new();
         for (name, entry) in &self.parts {
             let inv = &entry.inv;
             let mut part_has_issue = false;
@@ -2618,9 +2631,25 @@ impl Scene {
             if collapse_unchanged && !part_changed && !part_has_issue {
                 unchanged_names.push(name.as_str());
             } else {
+                if !part_has_issue {
+                    healthy_lines.push(lines.len());
+                }
                 lines.push(inv.summary_line(name));
             }
             invs.insert(name.clone(), inv.clone());
+        }
+        let healthy = healthy_lines.len();
+        if self.bounded_text && bounded_len(healthy) < healthy {
+            let hidden: BTreeSet<usize> = healthy_lines.split_off(bounded_len(healthy)).into_iter().collect();
+            let mut at = 0;
+            lines.retain(|_| {
+                at += 1;
+                !hidden.contains(&(at - 1))
+            });
+            lines.push(format!(
+                "+{} more parts (all WT=ok); inspect(part=\"<name>\") shows one",
+                hidden.len()
+            ));
         }
         if !unchanged_names.is_empty() {
             const MAX_LISTED: usize = 12;
@@ -2642,9 +2671,12 @@ impl Scene {
 
         if !self.instances.is_empty() {
             let total_inst = self.total_instance_count();
-            let summary: Vec<String> = self
+            let protos = self.instances.len();
+            let shown = if self.bounded_text { bounded_len(protos) } else { protos };
+            let mut summary: Vec<String> = self
                 .instances
                 .iter()
+                .take(shown)
                 .map(|(k, v)| {
                     if let Some(g) = v.first().and_then(|e| e.group.as_deref()) {
                         format!("{k} x{} [{g}]", v.len())
@@ -2653,6 +2685,9 @@ impl Scene {
                     }
                 })
                 .collect();
+            if shown < protos {
+                summary.push(format!("+{} more protos", protos - shown));
+            }
             lines.push(format!(
                 "instances: {} ({} proto{}: {})",
                 total_inst,
@@ -2719,7 +2754,14 @@ impl Scene {
         }
         let diff = diff_parts.join("; ");
         if !diff.is_empty() {
-            lines.push(format!("diff: {diff}"));
+            let changes = diff_parts.len();
+            let shown = if self.bounded_text { bounded_len(changes) } else { changes };
+            if shown < changes {
+                let first = diff_parts[..shown].join("; ");
+                lines.push(format!("diff: {first}; +{} more changes", changes - shown));
+            } else {
+                lines.push(format!("diff: {diff}"));
+            }
         }
         if !warnings.is_empty() {
             lines.push(format!("WARN: {}", warnings.join(" | ")));
