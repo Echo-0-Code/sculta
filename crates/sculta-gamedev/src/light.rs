@@ -102,7 +102,7 @@ pub struct LightBake {
     pub colliders: Vec<String>,
 }
 
-fn is_collider(name: &str) -> bool {
+pub(crate) fn is_collider(name: &str) -> bool {
     ["-col", "-colonly", "-convcolonly", "_col", "_colonly", "_convcolonly"]
         .iter()
         .any(|s| name.ends_with(s))

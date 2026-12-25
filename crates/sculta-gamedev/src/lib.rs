@@ -8,6 +8,7 @@ pub mod collider;
 pub mod engine;
 pub mod hull_policy;
 pub mod light;
+pub mod maps;
 pub mod lod;
 pub mod materials;
 pub mod mcp;

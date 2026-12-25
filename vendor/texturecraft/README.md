@@ -1,0 +1,12 @@
+# TextureCraft crates (vendored)
+
+Unmodified copies of `crates/bake`, `crates/core`, `crates/geom` and `crates/texel` from
+[texturecraft](https://github.com/storytold/texturecraft) at `b7ce09a0476635466e057dc75b9cc1540ddce437`,
+MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`). `sculta-gamedev bake-maps` uses them.
+
+- `Cargo.toml` and this file are ours. The original workspace manifest names every TextureCraft crate.
+- `NOTICE` is upstream's whole file; most of what it lists belongs to parts that are not copied here.
+- The folder is excluded from Sculta's workspace, so Sculta's lints and `rust-version` do not apply to it.
+
+To update: replace the four folders, `NOTICE` and the licences, compare the dependency versions with upstream's
+workspace manifest, and change the revision above. Baked files may then differ from before.
