@@ -252,8 +252,8 @@ impl Groom {
         let jobs: Vec<usize> = (0..roots.len()).step_by(512).collect();
         let grown = crate::par_map(&jobs, |&a| {
             let mut out = Vec::with_capacity(512 * each);
-            for i in a..(a + 512).min(roots.len()) {
-                strand(set, &roots[i], i, body, &mut out);
+            for (i, root) in roots.iter().enumerate().skip(a).take(512) {
+                strand(set, root, i, body, &mut out);
             }
             out
         });
@@ -261,8 +261,8 @@ impl Groom {
         let locks = Locks::new(set, roots);
         let shaped = crate::par_map(&jobs, |&a| {
             let mut out = Vec::with_capacity(512 * each);
-            for i in a..(a + 512).min(roots.len()) {
-                shape(set, &roots[i], i, &raw, each, &locks, &mut out);
+            for (i, root) in roots.iter().enumerate().skip(a).take(512) {
+                shape(set, root, i, &raw, each, &locks, body, &mut out);
             }
             out
         });
@@ -357,7 +357,7 @@ fn strand(set: &Hair, root: &Root, i: usize, body: Option<&Bvh>, out: &mut Vec<V
         d = norm(add(d, scale(root.pull, step)));
         if let Some(body) = body {
             // Off the skin little by little, so that the parting stays flat.
-            let clear = off * smoothstep(0.0, 0.05, k as f32 * step) + 2e-4;
+            let clear = off * smoothstep(0.0, 0.05, k as f32 * step) + CLEAR;
             // Slide along whatever is ahead.
             if let Some(h) = body.closest(add(p, scale(n, 1e-4)), d, step + clear) {
                 n = outwards(&h, d);
@@ -445,8 +445,12 @@ impl Locks {
     }
 }
 
+/// How far hair stays off the skin at least.
+const CLEAR: f32 = 2e-4;
+
 /// Gather strand `i` into its lock, curl it, ruffle it, and give it its thickness.
-fn shape(set: &Hair, root: &Root, i: usize, raw: &[V3], each: usize, locks: &Locks, out: &mut Vec<[f32; 4]>) {
+#[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
+fn shape(set: &Hair, root: &Root, i: usize, raw: &[V3], each: usize, locks: &Locks, body: Option<&Bvh>, out: &mut Vec<[f32; 4]>) {
     let mine = &raw[i * each..(i + 1) * each];
     let boss = locks.leader[i] as usize;
     let lead = &raw[boss * each..(boss + 1) * each];
@@ -478,8 +482,25 @@ fn shape(set: &Hair, root: &Root, i: usize, raw: &[V3], each: usize, locks: &Loc
             let q = sway([far * 45.0, chance(i, 8, set.seed) * 50.0, 0.5], seed);
             p = add(p, scale(q, wild * 0.012 * smoothstep(0.0, 0.08, far) * (0.4 + 0.6 * t)));
         }
+        if let Some(body) = body.filter(|_| k > 0) {
+            p = kept_out(body, mine[k], p);
+        }
         let r = 0.5 * set.width * (0.8 + 0.4 * chance(i, 9, set.seed)) * (1.0 - (1.0 - set.taper) * t * t);
         out.push([p[0], p[1], p[2], r]);
+    }
+}
+
+/// Where hair gets to on its way from `from`, off the skin, to `to`: no further than the skin.
+fn kept_out(body: &Bvh, from: V3, to: V3) -> V3 {
+    let far = len(sub(to, from));
+    if far < 1e-7 {
+        return to;
+    }
+    let d = scale(sub(to, from), 1.0 / far);
+    match body.closest(from, d, far + CLEAR) {
+        // Only from outside: hair in a fold may start behind another part of the skin.
+        Some(h) if dot(cross(h.tri.e1, h.tri.e2), d) < 0.0 => add(add(from, scale(d, h.t.min(far))), scale(outwards(&h, d), CLEAR)),
+        _ => to,
     }
 }
 
@@ -494,13 +515,16 @@ fn threads(points: &[[f32; 4]], each: usize) -> Vec<Thread> {
     out
 }
 
+/// The points of a [`Groom`] that has changed shape, and the tree over them.
+type Moved = (Vec<[f32; 4]>, Arc<Tree<Thread>>);
+
 /// A [`Groom`] at one moment of a frame.
 pub(crate) struct Placed {
     pub groom: Arc<Groom>,
     /// From the hair's space to the world.
     xf: Xform,
     /// Its points and tree where the skin under it changes shape.
-    moved: Option<(Vec<[f32; 4]>, Arc<Tree<Thread>>)>,
+    moved: Option<Moved>,
 }
 
 /// Where a ray meets a strand.
@@ -655,9 +679,16 @@ mod tests {
         assert_eq!(g.strands(), 2000);
         let at = |p: &[f32; 4]| [p[0], p[1], p[2]];
         let deepest = g.points.iter().map(|p| len(at(p))).fold(f32::MAX, f32::min);
-        assert!(deepest > 0.047, "a strand goes {deepest} deep");
+        assert!(deepest > 0.0495, "a strand goes {deepest} deep");
         let low = g.points.chunks_exact(g.each).filter(|s| s[g.each - 1][2] < s[0][2]).count();
         assert!(low > 1900, "{low} of 2000 hang");
+        // Nor do curls and stray hair go in, or hair that lies flat.
+        for set in [Hair { curl: 0.01, ..Hair::default() }, Hair { frizz: 1.0, stray: 0.5, ..Hair::default() }, Hair { volume: 0.0, gather: 1.0, ..Hair::default() }] {
+            let (mut s, _) = ball(0.5);
+            grow_all(&mut s, &[Hair { part: "ball".into(), count: 2000, length: 0.1, ..set }]).expect("it grows");
+            let deepest = s.grooms[0].points.iter().map(|p| len(at(p))).fold(f32::MAX, f32::min);
+            assert!(deepest > 0.0495, "a strand goes {deepest} deep");
+        }
         assert!(grow_all(&mut s, &[Hair { part: "nothing".into(), ..Hair::default() }]).is_err());
     }
 
@@ -675,16 +706,27 @@ mod tests {
 
     #[test]
     fn skin_in_even_light_shows_its_colour() {
-        let (mut s, shot) = ball(0.5);
-        s.mats[0].base = [0.7, 0.4, 0.3];
-        s.mats[0].ior = 1.0;
-        let set = crate::flesh::Flesh { flush: 0.0, pore_depth: 0.0, oil: 0.0, ior: 1.0, ..Default::default() };
-        let name = s.mats[0].name.clone();
-        crate::flesh::attach(&mut s, &[(name, set)].into()).expect("the ball has a material");
-        let got = middle(&render_rgb_on(&shot, &s, 1, 4));
+        let look = |flesh: Option<V3>| {
+            let (mut s, shot) = ball(0.5);
+            s.mats[0].base = [0.7, 0.4, 0.3];
+            s.mats[0].ior = 1.0;
+            if let Some(scatter) = flesh {
+                let set = crate::flesh::Flesh { scatter, roughness: 1.0, flush: 0.0, pore_depth: 0.0, oil: 0.0, ior: 1.0, ..Default::default() };
+                let name = s.mats[0].name.clone();
+                crate::flesh::attach(&mut s, &[(name, set)].into()).expect("the ball has a material");
+            }
+            middle(&render_rgb_on(&shot, &s, 1, 4))
+        };
+        // Any surface also shines a little, so skin is held against a plain one. Where light
+        // comes out close to where it went in, the two look the same.
+        let plain = look(None);
+        let short = look(Some([0.000_05, 0.000_02, 0.000_01]));
         for k in 0..3 {
-            let want = 0.5 * [0.7, 0.4, 0.3][k];
-            assert!((got[k] / want - 1.0).abs() < 0.12, "{got:?}, channel {k} expected {want}");
+            assert!((short[k] / plain[k] - 1.0).abs() < 0.06, "channel {k}: {short:?}, plain {plain:?}");
         }
+        // In a ball this small, light that wanders further also comes through it: red the most.
+        let deep = look(Some(crate::flesh::Flesh::default().scatter));
+        let more = [0, 1, 2].map(|k| deep[k] / short[k]);
+        assert!(more[0] > more[1] && more[1] > 1.0 && more[0] < 1.15, "{more:?}");
     }
 }
