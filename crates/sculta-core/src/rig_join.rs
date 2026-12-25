@@ -372,7 +372,7 @@ fn overlapping_islands(mesh: &PolyMesh) -> Vec<Vec<usize>> {
 
 /// Call `hit` with the index and barycentric weights of each texel centre inside a triangle given
 /// in texels, at least the weight `inset` away from its edges.
-fn for_texels(uv: [[f32; 2]; 3], size: usize, inset: f32, mut hit: impl FnMut(usize, [f32; 3])) {
+pub(crate) fn for_texels(uv: [[f32; 2]; 3], size: usize, inset: f32, mut hit: impl FnMut(usize, [f32; 3])) {
     let [a, b, c] = uv;
     let edge = |p: [f32; 2], q: [f32; 2], x: f32, y: f32| (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]);
     let area = edge(a, b, c[0], c[1]);

@@ -6,12 +6,14 @@
 
 use crate::math::Vec3;
 use crate::mesh::{edge_key, EdgeAdjacency, PolyMesh};
+use crate::rig_join::for_texels;
 use crate::uv_policy::{
     predict_policy_arm_cached, score_split_cut, UvPolicy, SPLIT_FRACS, UV_POLICY_ARMS,
     UV_SPLIT_FEATURE_DIM,
 };
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UvStats {
@@ -32,6 +34,8 @@ struct UvMeshPrep {
     total_area: f64,
     adj: EdgeAdjacency,
     face_nbrs: Vec<Vec<usize>>,
+    /// Edges to cut in UV space whatever the faces beside them.
+    cuts: HashSet<(usize, usize)>,
 }
 
 impl UvMeshPrep {
@@ -68,8 +72,77 @@ impl UvMeshPrep {
             total_area,
             adj,
             face_nbrs,
+            cuts: HashSet::new(),
         }
     }
+
+    /// Faces stay neighbours only across an edge that is not cut.
+    fn cut(&mut self, cuts: HashSet<(usize, usize)>) {
+        for nbrs in &mut self.face_nbrs {
+            nbrs.clear();
+        }
+        for (edge, inc) in &self.adj.edge_faces {
+            if inc.len() == 2 && !cuts.contains(edge) {
+                self.face_nbrs[inc[0]].push(inc[1]);
+                self.face_nbrs[inc[1]].push(inc[0]);
+            }
+        }
+        for nbrs in &mut self.face_nbrs {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+        }
+        self.cuts = cuts;
+    }
+}
+
+/// For each vertex of a cut edge, which fan of `faces` each of its corners is in: faces (by place
+/// in `faces`) that meet across an edge at the vertex which is not cut share one. A UV vertex is
+/// split per fan, which opens a slit even where the faces stay joined around its end.
+fn corner_fans(mesh: &PolyMesh, faces: &[usize], cuts: &HashSet<(usize, usize)>) -> HashMap<(usize, usize), usize> {
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut fans = HashMap::new();
+    if cuts.is_empty() {
+        return fans;
+    }
+    let ends: HashSet<usize> = cuts.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let mut parent: Vec<usize> = (0..faces.len()).collect();
+    // One union-find serves all vertices: it is reset for the faces each vertex touches.
+    let mut around: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (pos, &fi) in faces.iter().enumerate() {
+        let vs = &mesh.faces[fi].verts;
+        for (k, &v) in vs.iter().enumerate() {
+            if ends.contains(&v) {
+                let n = vs.len();
+                let list = around.entry(v).or_default();
+                list.push((pos, vs[(k + 1) % n]));
+                list.push((pos, vs[(k + n - 1) % n]));
+            }
+        }
+    }
+    for (v, list) in around {
+        for &(pos, _) in &list {
+            parent[pos] = pos;
+        }
+        let mut across: HashMap<usize, usize> = HashMap::new();
+        for &(pos, w) in &list {
+            if !cuts.contains(&edge_key(v, w)) {
+                let other = *across.entry(w).or_insert(pos);
+                let (a, b) = (root(&mut parent, pos), root(&mut parent, other));
+                parent[a] = b;
+            }
+        }
+        for &(pos, _) in &list {
+            let r = root(&mut parent, pos);
+            fans.insert((v, pos), r);
+        }
+    }
+    fans
 }
 
 #[derive(Clone)]
@@ -358,14 +431,15 @@ fn count_bad_uv_tris(
 
 /// Project a single chart via planar orthonormal basis (exact 0-distortion for flat charts)
 /// OR Least Squares Conformal Maps (LSCM) via pure-Rust sparse Conjugate Gradient for curved charts!
-fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
-    let mut g2l: HashMap<usize, usize> = HashMap::new();
+fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize], cuts: &HashSet<(usize, usize)>) -> Chart {
+    let fans = corner_fans(mesh, faces, cuts);
+    let mut g2l: HashMap<(usize, usize), usize> = HashMap::new();
     let mut local_to_global: Vec<usize> = Vec::new();
     let mut face_local_verts: Vec<Vec<usize>> = Vec::with_capacity(faces.len());
     let mut area_3d = 0.0f64;
     let mut avg_n = Vec3::ZERO;
 
-    for &fi in faces {
+    for (pos, &fi) in faces.iter().enumerate() {
         let a = mesh.face_area(fi);
         area_3d += a;
         let fnm = mesh.face_normal(fi);
@@ -374,7 +448,8 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         }
         let mut lv = Vec::with_capacity(mesh.faces[fi].verts.len());
         for &gvi in &mesh.faces[fi].verts {
-            let lvi = *g2l.entry(gvi).or_insert_with(|| {
+            let fan = fans.get(&(gvi, pos)).copied().unwrap_or(0);
+            let lvi = *g2l.entry((gvi, fan)).or_insert_with(|| {
                 let id = local_to_global.len();
                 local_to_global.push(gvi);
                 id
@@ -1421,13 +1496,30 @@ pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<U
 /// `groups` values, and, with `angle_deg`, where they fold more than that. Nothing else is cut or
 /// merged, except where a chart cannot be flattened without folding over.
 pub fn unwrap_seams(mesh: &mut PolyMesh, groups: &[u64], angle_deg: Option<f64>, margin: f32) -> Result<UvStats, String> {
+    unwrap_seams_along(mesh, groups, angle_deg, margin, &[]).map(|(stats, _)| stats)
+}
+
+/// [`unwrap_seams`], also cutting along picked edges, one list per seam (see [`seam_path_edges`]).
+/// Unlike a change of group, such a seam may stop partway and leave the faces joined around its end.
+/// A seam that would leave the layout as it was is an error. Also returns how many charts were
+/// added to those the seams make, to flatten them without folding.
+pub fn unwrap_seams_along(
+    mesh: &mut PolyMesh,
+    groups: &[u64],
+    angle_deg: Option<f64>,
+    margin: f32,
+    seams: &[Vec<(usize, usize)>],
+) -> Result<(UvStats, usize), String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("unwrap: empty mesh".into());
     }
     if groups.len() != mesh.faces.len() {
         return Err("unwrap: one group per face".into());
     }
-    let prep = UvMeshPrep::new(mesh);
+    let mut prep = UvMeshPrep::new(mesh);
+    if !seams.is_empty() {
+        prep.cut(seams.iter().flatten().map(|&(a, b)| edge_key(a, b)).collect());
+    }
     let sharp = angle_deg.map(|a| a.clamp(0.0, 180.0).to_radians().cos());
     let mut seen = vec![false; mesh.faces.len()];
     let mut charts = Vec::new();
@@ -1451,9 +1543,169 @@ pub fn unwrap_seams(mesh: &mut PolyMesh, groups: &[u64], angle_deg: Option<f64>,
         }
         charts.push(chart);
     }
+    if !seams.is_empty() {
+        check_seams_open(mesh, &prep, &charts, seams)?;
+    }
     // No splitting for tidiness: only the chosen seams.
     let policy = UvPolicy { split_fill_thresh: 0.0, target_max_side_mult: 1e9, ..UV_POLICY_ARMS[0] };
-    unwrap_lscm_inner(mesh, &prep, angle_deg.unwrap_or(45.0), margin, policy, None, Some(charts))
+    let asked = charts.len();
+    let stats = unwrap_lscm_inner(mesh, &prep, angle_deg.unwrap_or(45.0), margin, policy, None, Some(charts))?;
+    let added = stats.charts.saturating_sub(asked);
+    Ok((stats, added))
+}
+
+fn touches_cut(mesh: &PolyMesh, faces: &[usize], cuts: &HashSet<(usize, usize)>) -> bool {
+    if cuts.is_empty() {
+        return false;
+    }
+    let ends: HashSet<usize> = cuts.iter().flat_map(|&(a, b)| [a, b]).collect();
+    faces.iter().any(|&f| mesh.faces[f].verts.iter().any(|v| ends.contains(v)))
+}
+
+/// Whether two faces of a solved chart cover the same spot, to the nearest of 1024 texels.
+fn overlaps_itself(mesh: &PolyMesh, chart: &Chart) -> bool {
+    const GRID: usize = 1024;
+    let scale = GRID as f64 / chart.w.max(chart.h).max(1e-12);
+    let mut owner = vec![usize::MAX; GRID * GRID];
+    let mut twice = false;
+    for (local_fi, &fi) in chart.faces.iter().enumerate() {
+        let lv = &chart.face_local_verts[local_fi];
+        for corners in mesh.triangulate_face_corners(fi) {
+            let uv = corners.map(|c| chart.uvs[lv[c]].map(|v| (v * scale) as f32));
+            // A hair inside the edge, so neighbours that share one do not count.
+            for_texels(uv, GRID, 1e-3, |at, _| {
+                twice |= owner[at] != usize::MAX && owner[at] != fi;
+                owner[at] = fi;
+            });
+        }
+    }
+    twice
+}
+
+fn check_seams_open(
+    mesh: &PolyMesh,
+    prep: &UvMeshPrep,
+    charts: &[Vec<usize>],
+    seams: &[Vec<(usize, usize)>],
+) -> Result<(), String> {
+    let mut chart_of = vec![0; mesh.faces.len()];
+    for (c, chart) in charts.iter().enumerate() {
+        for &f in chart {
+            chart_of[f] = c;
+        }
+    }
+    let all: Vec<usize> = (0..mesh.faces.len()).collect();
+    let fans = corner_fans(mesh, &all, &prep.cuts);
+    for (i, seam) in seams.iter().enumerate() {
+        let opens = seam.iter().any(|&(a, b)| match prep.adj.edge_faces.get(&edge_key(a, b)) {
+            Some(inc) if inc.len() == 2 => {
+                chart_of[inc[0]] != chart_of[inc[1]]
+                    || [a, b].iter().any(|&v| fans.get(&(v, inc[0])) != fans.get(&(v, inc[1])))
+            }
+            _ => false,
+        });
+        if !opens {
+            return Err(format!(
+                "unwrap: seam path {} cuts nothing: it runs along an open border, or is a single edge with both ends inside the surface (a slit needs two or more edges)",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How far a seam point may be from the nearest edge, as a part of the mesh's diagonal.
+const SEAM_POINT_REACH: f64 = 0.05;
+
+/// The mesh edges a seam through `points` runs along. Each point snaps to the nearer end of the
+/// edge closest to it, and each pair of neighbours is joined by the path over the edges that is
+/// short and stays near the straight line between them. Ties go to the lowest vertex numbers.
+pub fn seam_path_edges(mesh: &PolyMesh, points: &[Vec3]) -> Result<Vec<(usize, usize)>, String> {
+    if points.len() < 2 {
+        return Err("a seam path needs two or more points".into());
+    }
+    let mut edges: Vec<(usize, usize)> = mesh.build_adjacency().edge_faces.into_keys().collect();
+    edges.sort_unstable();
+    if edges.is_empty() {
+        return Err("the mesh has no edges".into());
+    }
+    let to_segment = |p: Vec3, a: Vec3, b: Vec3| {
+        let ab = b - a;
+        let t = if ab.len_sq() > 0.0 { ((p - a).dot(ab) / ab.len_sq()).clamp(0.0, 1.0) } else { 0.0 };
+        (p - (a + ab * t)).len()
+    };
+    let bb = mesh.aabb();
+    let reach = SEAM_POINT_REACH * (bb.max - bb.min).len();
+    let mut snapped = Vec::with_capacity(points.len());
+    for &p in points {
+        let mut best = (f64::INFINITY, (0, 0));
+        for &(a, b) in &edges {
+            let d = to_segment(p, mesh.verts[a], mesh.verts[b]);
+            if d < best.0 {
+                best = (d, (a, b));
+            }
+        }
+        let (d, (a, b)) = best;
+        if d.is_nan() || d > reach {
+            return Err(format!(
+                "seam point ({}, {}, {}) is {d:.4} from the nearest edge; it must be within {reach:.4}",
+                p.x, p.y, p.z
+            ));
+        }
+        snapped.push(if (mesh.verts[b] - p).len_sq() < (mesh.verts[a] - p).len_sq() { b } else { a });
+    }
+
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); mesh.verts.len()];
+    for &(a, b) in &edges {
+        next[a].push(b);
+        next[b].push(a);
+    }
+    let mut out = Vec::new();
+    for i in 1..points.len() {
+        let (from, to) = (snapped[i - 1], snapped[i]);
+        if from == to {
+            continue;
+        }
+        let (start, end) = (mesh.verts[from], mesh.verts[to]);
+        // Dijkstra. Costs are never negative, so their bits sort as they do.
+        let mut cost = vec![f64::INFINITY; mesh.verts.len()];
+        let mut came = vec![usize::MAX; mesh.verts.len()];
+        let mut queue = BinaryHeap::from([Reverse((0u64, from))]);
+        cost[from] = 0.0;
+        while let Some(Reverse((bits, u))) = queue.pop() {
+            if u == to {
+                break;
+            }
+            if f64::from_bits(bits) > cost[u] {
+                continue;
+            }
+            for &v in &next[u] {
+                let (a, b) = (mesh.verts[u], mesh.verts[v]);
+                let c = cost[u] + (b - a).len() + 4.0 * to_segment((a + b) * 0.5, start, end);
+                if c < cost[v] {
+                    cost[v] = c;
+                    came[v] = u;
+                    queue.push(Reverse((c.to_bits(), v)));
+                }
+            }
+        }
+        if came[to] == usize::MAX {
+            let (p, q) = (points[i - 1], points[i]);
+            return Err(format!(
+                "no edges lead from seam point ({}, {}, {}) to ({}, {}, {}): they are on separate pieces",
+                p.x, p.y, p.z, q.x, q.y, q.z
+            ));
+        }
+        let mut v = to;
+        while v != from {
+            out.push(edge_key(came[v], v));
+            v = came[v];
+        }
+    }
+    if out.is_empty() {
+        return Err("all points of a seam path snap to the same vertex, so it has no edge".into());
+    }
+    Ok(out)
 }
 
 /// Unwrap `mesh` with an explicit `UvPolicy` (used by `unwrap_lscm` and offline policy evaluation).
@@ -1513,10 +1765,12 @@ fn unwrap_lscm_inner(
     let min_child_faces: usize = if split_min_faces <= 4 { 1 } else { 2 };
     let inv_max_depth: usize = 10;
     while let Some((fl, depth)) = pending.pop_front() {
-        let ch = solve_chart_lscm(mesh, &fl);
+        let ch = solve_chart_lscm(mesh, &fl, &prep.cuts);
 
-        // Priority 1: eliminate any inverted or collapsed UV triangles by splitting offending charts
-        if ch.bad_tris > 0 && fl.len() >= 2 && depth < inv_max_depth {
+        // Priority 1: eliminate any inverted or collapsed UV triangles by splitting offending charts.
+        // A picked seam can also leave a chart that lies over itself with no triangle inverted.
+        let folded = ch.bad_tris > 0 || (touches_cut(mesh, &fl, &prep.cuts) && overlaps_itself(mesh, &ch));
+        if folded && fl.len() >= 2 && depth < inv_max_depth {
             let mut bad_faces = Vec::new();
             let mut good_faces = Vec::new();
             for (lfi, &fi) in ch.faces.iter().enumerate() {
@@ -1624,7 +1878,7 @@ fn unwrap_lscm_inner(
                 let mut any_bad = false;
                 for half in [a_faces, b_faces] {
                     for comp in split_connected_components(&half, face_nbrs) {
-                        let sub = solve_chart_lscm(mesh, &comp);
+                        let sub = solve_chart_lscm(mesh, &comp, &prep.cuts);
                         if sub.bad_tris > 0 {
                             any_bad = true;
                             break;
@@ -1709,7 +1963,7 @@ fn unwrap_lscm_inner(
                 let mut ok = true;
                 for half in [a_faces, b_faces] {
                     for comp in split_connected_components(&half, face_nbrs) {
-                        let sub = solve_chart_lscm(mesh, &comp);
+                        let sub = solve_chart_lscm(mesh, &comp, &prep.cuts);
                         if sub.bad_tris > ch.bad_tris {
                             ok = false;
                             break;

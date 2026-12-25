@@ -146,6 +146,14 @@ and `unwrap(islands=["top", "sides"])` gives each selection its own chart. Add `
 edges. A chart that cannot flatten without folding is still split. `sculta render --view uv -o uv.png model.sculta`
 draws the layout, with shared texels in red.
 
+A `seams` entry may also be a list of points, which cuts along the mesh's edges, for a seam that stops
+partway: `unwrap(islands=["cap_start"], seams=[[(0,0.3,0), (0,0.3,1.25)]])` slits a capped tube up its back
+from the open end. Each point snaps to the nearer end of the closest edge (it must be within 5% of the
+part's diagonal of an edge), and neighbouring points are joined by the edges that stay near the straight line
+between them, so give more points to steer a seam round a curve; `bezier()` output works. A seam needs two
+or more edges to open inside a surface. If the chart still folds or overlaps itself, it is split and a
+warning says so. Both kinds mix in one list.
+
 ## Baking a room's lighting
 
 ```sh

@@ -5528,14 +5528,22 @@ impl<'a> Parser<'a> {
                 let stats = if kw.contains_key("seams") || kw.contains_key("islands") {
                     // Which side of each seam plane, and which island, a face belongs to.
                     let mut groups = vec![0u64; mesh.faces.len()];
+                    let mut paths = Vec::new();
                     if let Some(v) = kw.get("seams") {
-                        let shape = || format!("{ctx}: seams is a list of up to 32 planes (x, y, z, nx, ny, nz)");
+                        let shape = || format!("{ctx}: seams is a list of planes (x, y, z, nx, ny, nz), up to 32, and edge paths [(x, y, z), ...]");
                         let Val::List(items) = v else { return Err(shape()) };
-                        if items.len() > 32 {
-                            return Err(shape());
-                        }
-                        for (bit, item) in items.iter().enumerate() {
+                        let mut bit = 0;
+                        for item in items {
                             let Val::List(numbers) = item else { return Err(shape()) };
+                            // A list of points is a path over edges; a list of numbers is a plane.
+                            if matches!(numbers.first(), Some(Val::List(_))) {
+                                let points = item.as_vec3_list(&ctx)?;
+                                paths.push(sculta_core::uv::seam_path_edges(&mesh, &points).map_err(|e| format!("{ctx}: {e}"))?);
+                                continue;
+                            }
+                            if bit == 32 {
+                                return Err(shape());
+                            }
                             let n: Vec<f64> = numbers.iter().map(|x| x.as_num(&ctx)).collect::<Result<_, _>>()?;
                             let [x, y, z, nx, ny, nz] = n[..] else { return Err(shape()) };
                             let (point, across) = (Vec3::new(x, y, z), Vec3::new(nx, ny, nz));
@@ -5544,6 +5552,7 @@ impl<'a> Parser<'a> {
                                     *group |= 1 << bit;
                                 }
                             }
+                            bit += 1;
                         }
                     }
                     if let Some(v) = kw.get("islands") {
@@ -5565,7 +5574,16 @@ impl<'a> Parser<'a> {
                         }
                     }
                     let cut = kw.contains_key("angle") || !pos.is_empty();
-                    sculta_core::uv::unwrap_seams(&mut mesh, &groups, cut.then_some(angle), margin)
+                    sculta_core::uv::unwrap_seams_along(&mut mesh, &groups, cut.then_some(angle), margin, &paths).map(
+                        |(stats, added)| {
+                            if added > 0 && !paths.is_empty() {
+                                self.scene.push_warning(format!(
+                                    "{ctx}: a chart could not be flattened along these seams without folding, so {added} more cut(s) were made; add or lengthen a seam path"
+                                ));
+                            }
+                            stats
+                        },
+                    )
                 } else {
                     sculta_core::uv::unwrap_lscm(&mut mesh, angle, margin)
                 }
