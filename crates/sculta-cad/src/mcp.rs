@@ -12,7 +12,7 @@ use crate::cnc_dfm::{audit_cnc_mesh, audit_cnc_scene, CncMachine, CncMaterial, C
 use crate::fits::{compute_iso_fit, list_metric_fasteners, lookup_metric_fastener};
 use crate::params::{diff_params, eval_with_params_with_roots, extract_params};
 use crate::spatial::{probe_mesh_surface, probe_scene_surface, verify_anchors, NamedAnchor};
-use crate::step_import::{import_step_bytes, inspect_step_bytes};
+use crate::step_import::{import_step_bytes, inspect_step_bytes, read_step_file_bounded};
 use crate::{export_scene_to_path, load_cad_path_or_inline_with_roots, LoadedCadInput};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -263,7 +263,8 @@ fn load_step_bytes_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<V
         return Ok(trimmed.as_bytes().to_vec());
     }
     check_root(roots, trimmed, "input path")?;
-    std::fs::read(Path::new(trimmed)).map_err(|e| format!("failed to read '{trimmed}': {e}"))
+    read_step_file_bounded(Path::new(trimmed))
+        .map_err(|e| format!("failed to read '{trimmed}': {e}"))
 }
 
 fn load_script_text_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {

@@ -41,6 +41,9 @@ pub struct NurbsSurface {
     pub weights: Vec<Vec<f64>>,
 }
 
+/// Maximum supported NURBS degree (matches OpenCascade `Geom_BSplineSurface::MaxDegree`).
+pub const MAX_NURBS_DEGREE: usize = 25;
+
 impl NurbsSurface {
     /// Construct and validate a rational tensor-product NURBS surface.
     pub fn new(
@@ -63,9 +66,15 @@ impl NurbsSurface {
                 "NURBS control net must be rectangular with at least 2 columns in V".into(),
             ));
         }
-        if degree_u == 0 || degree_u >= nu || degree_v == 0 || degree_v >= nv {
+        if degree_u == 0
+            || degree_u >= nu
+            || degree_u > MAX_NURBS_DEGREE
+            || degree_v == 0
+            || degree_v >= nv
+            || degree_v > MAX_NURBS_DEGREE
+        {
             return Err(CadError::Nurbs(format!(
-                "invalid NURBS degrees ({degree_u}, {degree_v}) for control net {nu}×{nv}"
+                "invalid NURBS degrees ({degree_u}, {degree_v}) for control net {nu}×{nv} (max degree {MAX_NURBS_DEGREE})"
             )));
         }
         if knots_u.len() != nu + degree_u + 1 {
@@ -133,9 +142,38 @@ impl NurbsSurface {
         weights: Option<Vec<Vec<f64>>>,
     ) -> Result<Self> {
         let nu = ctrl_pts.len();
-        let nv = ctrl_pts.first().map_or(0, Vec::len);
-        let knots_u = expand_step_knots(mults_u, unique_knots_u, nu, degree_u)?;
-        let knots_v = expand_step_knots(mults_v, unique_knots_v, nv, degree_v)?;
+        if nu < 2 {
+            return Err(CadError::Nurbs(
+                "NURBS surface requires at least 2 control rows in U".into(),
+            ));
+        }
+        let nv = ctrl_pts[0].len();
+        if nv < 2 || ctrl_pts.iter().any(|row| row.len() != nv) {
+            return Err(CadError::Nurbs(
+                "NURBS control net must be rectangular with at least 2 columns in V".into(),
+            ));
+        }
+        if degree_u == 0
+            || degree_u >= nu
+            || degree_u > MAX_NURBS_DEGREE
+            || degree_v == 0
+            || degree_v >= nv
+            || degree_v > MAX_NURBS_DEGREE
+        {
+            return Err(CadError::Nurbs(format!(
+                "invalid NURBS degrees ({degree_u}, {degree_v}) for control net {nu}×{nv} (max degree {MAX_NURBS_DEGREE})"
+            )));
+        }
+        let expected_u = nu
+            .checked_add(degree_u)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| CadError::Nurbs("NURBS U knot count overflow".into()))?;
+        let expected_v = nv
+            .checked_add(degree_v)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| CadError::Nurbs("NURBS V knot count overflow".into()))?;
+        let knots_u = expand_step_knots(mults_u, unique_knots_u, expected_u)?;
+        let knots_v = expand_step_knots(mults_v, unique_knots_v, expected_v)?;
         Self::new(degree_u, degree_v, knots_u, knots_v, ctrl_pts, weights)
     }
 
@@ -273,6 +311,66 @@ impl NurbsSurface {
         (p, unit_n)
     }
 
+    /// Project a 3D point onto the closest `(u, v)` parameter in this NURBS patch's domain
+    /// using a coarse grid seed followed by damped Gauss-Newton refinement.
+    pub fn project_uv(&self, target: Vec3) -> (f64, f64) {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        const GRID: usize = 16;
+        let mut best_u = 0.5 * (u0 + u1);
+        let mut best_v = 0.5 * (v0 + v1);
+        let mut best_d2 = f64::INFINITY;
+        for i in 0..=GRID {
+            let u = u0 + (u1 - u0) * (i as f64 / GRID as f64);
+            for j in 0..=GRID {
+                let v = v0 + (v1 - v0) * (j as f64 / GRID as f64);
+                let d2 = (self.eval_point(u, v) - target).len_sq();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_u = u;
+                    best_v = v;
+                }
+            }
+        }
+        let (mut u, mut v) = (best_u, best_v);
+        for _ in 0..12 {
+            let (p, su, sv) = self.eval_point_and_partials(u, v);
+            let r = p - target;
+            let d2 = r.len_sq();
+            if d2 <= 1e-22 {
+                break;
+            }
+            let a00 = su.dot(su);
+            let a01 = su.dot(sv);
+            let a11 = sv.dot(sv);
+            let det = a00 * a11 - a01 * a01;
+            if det.abs() <= 1e-24 {
+                break;
+            }
+            let b0 = -su.dot(r);
+            let b1 = -sv.dot(r);
+            let du = (a11 * b0 - a01 * b1) / det;
+            let dv = (a00 * b1 - a01 * b0) / det;
+            let mut step = 1.0;
+            let mut improved = false;
+            for _ in 0..5 {
+                let nu = (u + du * step).clamp(u0, u1);
+                let nv = (v + dv * step).clamp(v0, v1);
+                let nd2 = (self.eval_point(nu, nv) - target).len_sq();
+                if nd2 < d2 {
+                    u = nu;
+                    v = nv;
+                    improved = true;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if !improved || (du * step).abs().max((dv * step).abs()) <= 1e-11 {
+                break;
+            }
+        }
+        (u, v)
+    }
+
     /// Tessellate the NURBS patch into an open manifold quad sheet [`PolyMesh`].
     pub fn tessellate(&self, opts: NurbsTessOptions) -> Result<PolyMesh> {
         let u_segs = opts.u_segs.clamp(2, 256);
@@ -312,23 +410,227 @@ impl NurbsSurface {
     }
 }
 
-fn expand_step_knots(mults: &[usize], unique: &[f64], n_ctrl: usize, degree: usize) -> Result<Vec<f64>> {
+/// A 1D (possibly rational) STEP `B_SPLINE_CURVE_WITH_KNOTS`.
+pub(crate) struct BsplineCurve<'a> {
+    degree: usize,
+    knots: Vec<f64>,
+    ctrl_pts: &'a [Vec3],
+    weights: Option<&'a [f64]>,
+}
+
+impl<'a> BsplineCurve<'a> {
+    pub(crate) fn new(
+        degree: usize,
+        mults: &[usize],
+        unique_knots: &[f64],
+        ctrl_pts: &'a [Vec3],
+        weights: Option<&'a [f64]>,
+    ) -> Option<Self> {
+        let n = ctrl_pts.len();
+        if degree == 0 || degree >= n || degree > MAX_NURBS_DEGREE {
+            return None;
+        }
+        let expected = n.checked_add(degree)?.checked_add(1)?;
+        let knots = expand_step_knots(mults, unique_knots, expected).ok()?;
+        if let Some(ws) = weights {
+            if ws.len() != n || ws.iter().any(|&w| !w.is_finite() || w <= 0.0) {
+                return None;
+            }
+        }
+        let (t0, t1) = (knots[degree], knots[n]);
+        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+            return None;
+        }
+        Some(Self {
+            degree,
+            knots,
+            ctrl_pts,
+            weights,
+        })
+    }
+
+    fn domain(&self) -> (f64, f64) {
+        (self.knots[self.degree], self.knots[self.ctrl_pts.len()])
+    }
+
+    fn point(&self, t: f64) -> Option<Vec3> {
+        let span = find_knot_span(self.ctrl_pts.len(), self.degree, t, &self.knots);
+        let (basis, _) = basis_and_first_deriv(span, t, self.degree, &self.knots);
+        let mut acc = Vec3::ZERO;
+        let mut w_sum = 0.0;
+        for (j, &bj) in basis.iter().enumerate().take(self.degree + 1) {
+            let ci = span - self.degree + j;
+            let wt = self.weights.map_or(1.0, |ws| ws[ci]);
+            let b = bj * wt;
+            acc += self.ctrl_pts[ci] * b;
+            w_sum += b;
+        }
+        (w_sum.abs() > 1e-15).then(|| acc / w_sum)
+    }
+
+    /// Parameters where the curve comes closest to `p`, in increasing order. Every pass that is
+    /// as close as the best one (within `slack`) is listed. Empty when `p` is farther than `tol`.
+    fn passes(&self, p: Vec3, tol: f64, slack: f64) -> Vec<f64> {
+        const PER_SPAN: usize = 32;
+        let (t0, t1) = self.domain();
+        let mut ts = vec![t0];
+        for w in self.knots[self.degree..=self.ctrl_pts.len()].windows(2) {
+            if w[1] > w[0] {
+                ts.extend(
+                    (1..=PER_SPAN).map(|i| w[0] + (w[1] - w[0]) * (i as f64 / PER_SPAN as f64)),
+                );
+            }
+        }
+        let dist = |t: f64| self.point(t).map_or(f64::INFINITY, |q| (q - p).len());
+        let ds: Vec<f64> = ts.iter().map(|&t| dist(t)).collect();
+        let last = ts.len() - 1;
+        let mut found: Vec<(f64, f64)> = Vec::new();
+        for i in 0..=last {
+            if (i > 0 && ds[i] > ds[i - 1]) || (i < last && ds[i] >= ds[i + 1]) {
+                continue;
+            }
+            // Ternary search between the neighbouring samples.
+            let (mut lo, mut hi) = (ts[i.saturating_sub(1)], ts[(i + 1).min(last)]);
+            for _ in 0..80 {
+                let third = (hi - lo) / 3.0;
+                if dist(lo + third) < dist(hi - third) {
+                    hi -= third;
+                } else {
+                    lo += third;
+                }
+            }
+            let mid = 0.5 * (lo + hi);
+            let (mut t, mut d) = (ts[i], ds[i]);
+            if dist(mid) < d {
+                (t, d) = (mid, dist(mid));
+            }
+            if d <= tol && t <= t1 {
+                found.push((t, d));
+            }
+        }
+        let best = found.iter().map(|f| f.1).fold(f64::INFINITY, f64::min);
+        found.retain(|f| f.1 <= best + slack);
+        found.into_iter().map(|f| f.0).collect()
+    }
+
+    /// Samples of the edge that runs, towards increasing parameter, from vertex `from` to vertex
+    /// `to`, wrapping through the seam of a closed curve. `None` when the edge is the whole curve
+    /// or the vertices cannot be placed on it, so the caller keeps the untrimmed samples.
+    pub(crate) fn sample_between(&self, from: Vec3, to: Vec3, segs: usize) -> Option<Vec<Vec3>> {
+        let (t0, t1) = self.domain();
+        let period = t1 - t0;
+        let eps = 1e-7 * period;
+        let (mut lo, mut hi) = (self.ctrl_pts[0], self.ctrl_pts[0]);
+        for &c in self.ctrl_pts {
+            (lo, hi) = (lo.min(c), hi.max(c));
+        }
+        let size = (hi - lo).len();
+        let tol = (size * 1e-3).max(1e-6);
+        let slack = (size * 1e-6).max(1e-9);
+        let closed = (self.point(t0)? - self.point(t1)?).len() <= slack;
+        let ring = (from - to).len() <= slack;
+        if ring && !closed {
+            return None;
+        }
+
+        // A vertex at the curve's own end stays there, whatever else passes through it.
+        let mut starts = self.passes(from, tol, slack);
+        if starts.first().is_some_and(|&t| t - t0 <= eps) {
+            starts.truncate(1);
+        }
+        let mut ends = self.passes(to, tol, slack);
+        if let Some(&t) = ends.last().filter(|&&t| t1 - t <= eps) {
+            ends = vec![t];
+        }
+        // Otherwise take the shortest way forward from one vertex to the other.
+        let mut best: Option<(f64, f64)> = None;
+        for &a in &starts {
+            for &b in &ends {
+                let span = if ring {
+                    period
+                } else if b - a > eps {
+                    b - a
+                } else if closed && a - b > eps {
+                    b - a + period
+                } else {
+                    continue;
+                };
+                if best.is_none_or(|(_, s)| span < s) {
+                    best = Some((a, span));
+                }
+            }
+        }
+        let (mut a, span) = best?;
+        if t1 - a <= eps {
+            a = t0;
+        }
+        if a - t0 <= eps && span >= period - eps {
+            return None;
+        }
+
+        let b = a + span;
+        let mut ts: Vec<f64> = if self.degree == 1 {
+            // A polyline bends only at its knots.
+            let knots = &self.knots[self.degree..=self.ctrl_pts.len()];
+            knots
+                .iter()
+                .copied()
+                .chain(knots.iter().map(|k| k + period))
+                .filter(|&t| t > a + eps && t < b - eps)
+                .collect()
+        } else {
+            let steps = segs.clamp(4, 64);
+            let mut ts: Vec<f64> = (1..steps)
+                .map(|i| a + span * (i as f64 / steps as f64))
+                .collect();
+            // Keep the seam of a closed curve, which may be a corner.
+            if t1 > a + eps && t1 < b - eps {
+                ts.push(t1);
+            }
+            ts
+        };
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|x, y| (*x - *y).abs() <= eps);
+        let mut out = vec![from];
+        for t in ts {
+            out.push(self.point(if t > t1 { t - period } else { t })?);
+        }
+        out.push(to);
+        Some(out)
+    }
+}
+
+/// Evaluate a 1D (possibly rational) STEP `B_SPLINE_CURVE_WITH_KNOTS` into `segs + 1` points
+/// along its valid parameter domain.
+pub fn eval_bspline_curve_step(
+    degree: usize,
+    mults: &[usize],
+    unique_knots: &[f64],
+    ctrl_pts: &[Vec3],
+    weights: Option<&[f64]>,
+    segs: usize,
+) -> Option<Vec<Vec3>> {
+    let curve = BsplineCurve::new(degree, mults, unique_knots, ctrl_pts, weights)?;
+    let (t0, t1) = curve.domain();
+    let steps = segs.clamp(4, 64);
+    (0..=steps)
+        .map(|i| curve.point(t0 + (t1 - t0) * (i as f64 / steps as f64)))
+        .collect()
+}
+
+fn expand_step_knots(mults: &[usize], unique: &[f64], expected: usize) -> Result<Vec<f64>> {
     if mults.len() != unique.len() || mults.is_empty() {
         return Err(CadError::Nurbs(
             "STEP knot multiplicities and knot values must be non-empty with equal length".into(),
         ));
     }
-    let expected = n_ctrl
-        .checked_add(degree)
-        .and_then(|v| v.checked_add(1))
-        .ok_or_else(|| CadError::Nurbs("NURBS control count overflows".into()))?;
     let total = mults
         .iter()
         .try_fold(0usize, |acc, &m| acc.checked_add(m))
-        .ok_or_else(|| CadError::Nurbs("STEP knot multiplicities overflow".into()))?;
+        .ok_or_else(|| CadError::Nurbs("STEP knot multiplicity sum overflow".into()))?;
     if total != expected {
         return Err(CadError::Nurbs(format!(
-            "STEP knot multiplicity total {total} != n_ctrl ({n_ctrl}) + degree ({degree}) + 1"
+            "STEP knot multiplicity sum {total} != expected knot count {expected}"
         )));
     }
     let mut out = Vec::with_capacity(total);
