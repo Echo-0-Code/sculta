@@ -15,18 +15,34 @@ pub struct MapFiles {
     pub normal: Option<Arc<[u8]>>,
     /// R = occlusion, G = roughness, B = metallic.
     pub orm: Option<Arc<[u8]>>,
+    /// Metres one repeat covers, where a recipe states it.
+    pub meters: Option<f64>,
 }
 
 /// What `mat()` says about its texture.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TextureUse<'a> {
-    /// A folder, an image (on disk or attached as an asset) or a `.tcgraph` recipe.
+    /// A built-in surface (`wood`), a folder, an image (on disk or attached as an asset) or a
+    /// `.tcgraph` recipe.
     pub source: &'a str,
-    /// Model units one repeat covers. `None`: one metre.
+    /// Model units one repeat covers. `None`: what the recipe states, or one metre.
     pub tile: Option<f64>,
     /// Width a recipe is cooked at, and the shift of its random seeds.
     pub size: Option<usize>,
     pub seed: u32,
+    /// The colour of a recipe that has one to choose, in display values.
+    pub color: Option<[f32; 3]>,
+    /// A recipe's colours only, few and coarse, for the look of old consoles.
+    pub retro: bool,
+}
+
+/// What came of [`Scene::texture_material`].
+#[derive(Debug, Clone, Default)]
+pub struct Textured {
+    /// What the script's author should know.
+    pub notes: Vec<String>,
+    /// Whether the images already have [`TextureUse::color`].
+    pub colored: bool,
 }
 
 impl MapFiles {
@@ -63,6 +79,7 @@ impl MapFiles {
             base_color: find(&["basecolor.png", "albedo.png"])?,
             normal: find(&["normal.png"])?,
             orm: find(&["orm.png", "occlusionroughnessmetallic.png"])?,
+            meters: None,
         };
         if set.base_color.is_none() && set.normal.is_none() && set.orm.is_none() {
             return Err(format!("texture folder '{}' has no *basecolor.png, *normal.png or *orm.png", dir.display()));
@@ -88,20 +105,24 @@ impl MapFiles {
     }
 }
 
+/// The surfaces `mat(texture=)` knows by name.
+pub const SURFACE_NAMES: [&str; 10] =
+    ["wood", "stone", "brick", "metal", "paint", "rust", "leather", "cloth", "concrete", "ground"];
+
 fn is_recipe(source: &str) -> bool {
-    Path::new(source).extension().is_some_and(|e| e.eq_ignore_ascii_case("tcgraph"))
+    SURFACE_NAMES.contains(&source) || Path::new(source).extension().is_some_and(|e| e.eq_ignore_ascii_case("tcgraph"))
 }
 
 impl Scene {
-    /// Give `mat` the images `what` names. Returns what the script's author should know.
+    /// Give `mat` the images `what` names.
     /// The files are found, and limited, the way `load()` finds and limits its own.
-    pub fn texture_material(&self, mat: &mut Material, what: &TextureUse) -> Result<Vec<String>, String> {
-        let mut notes = Vec::new();
+    pub fn texture_material(&self, mat: &mut Material, what: &TextureUse) -> Result<Textured, String> {
+        let (mut notes, mut colored) = (Vec::new(), false);
         let files = if is_recipe(what.source) {
-            self.cook_recipe(what, &mut notes)?
+            self.cook_recipe(what, &mut notes, &mut colored)?
         } else {
-            if what.size.is_some() || what.seed != 0 {
-                notes.push("texture_size= and seed= only apply to .tcgraph recipes".to_string());
+            if what.size.is_some() || what.seed != 0 || what.retro {
+                notes.push("texture_size=, seed= and style= only apply to built-in surfaces and .tcgraph recipes".to_string());
             }
             match self.assets.get(what.source) {
                 Some(bytes) => MapFiles::image(bytes.clone()),
@@ -116,7 +137,7 @@ impl Scene {
             }
             .map_err(|e| format!("texture '{}': {e}", what.source))?
         };
-        let across = what.tile.unwrap_or(1.0 / self.unit.meters_per_unit());
+        let across = what.tile.unwrap_or(files.meters.unwrap_or(1.0) / self.unit.meters_per_unit());
         if !across.is_finite() || across <= 0.0 {
             return Err(format!("tile={across} must be above 0"));
         }
@@ -131,12 +152,20 @@ impl Scene {
             if what.seed != 0 {
                 stem += &format!("_seed{}", what.seed);
             }
+            if let Some(rgb) = what.color.filter(|_| colored) {
+                stem.push('_');
+                rgb.iter().for_each(|c| stem += &format!("{:02x}", (c.clamp(0.0, 1.0) * 255.0).round() as u8));
+            }
+            if what.retro {
+                stem += "_retro";
+            }
         }
         let texture = |map: &str, data: Arc<[u8]>| Texture {
             name: format!("{stem}_{map}"),
             mime: if data.starts_with(PNG) { "image/png" } else { "image/jpeg" },
             data,
-            sampler: [0; 4],
+            // Retro textures keep their pixels up close.
+            sampler: if what.retro && is_recipe(what.source) { [9728, 9984, 10497, 10497] } else { [0; 4] },
             alpha: TextureAlpha::Opaque,
         };
         mat.base_color_tex = files.base_color.map(|data| {
@@ -154,11 +183,11 @@ impl Scene {
         mat.normal_tex = files.normal.map(|data| texture("normal", data));
         mat.metallic_roughness_tex = files.orm.map(|data| texture("orm", data));
         mat.occlusion_tex = mat.metallic_roughness_tex.clone();
-        Ok(notes)
+        Ok(Textured { notes, colored })
     }
 
     #[cfg(not(feature = "recipes"))]
-    fn cook_recipe(&self, what: &TextureUse, _: &mut Vec<String>) -> Result<MapFiles, String> {
+    fn cook_recipe(&self, what: &TextureUse, _: &mut Vec<String>, _: &mut bool) -> Result<MapFiles, String> {
         Err(format!(
             "texture '{}': this build cannot cook recipes; use the native sculta, or a folder of images",
             what.source
@@ -166,32 +195,45 @@ impl Scene {
     }
 
     #[cfg(feature = "recipes")]
-    fn cook_recipe(&self, what: &TextureUse, notes: &mut Vec<String>) -> Result<MapFiles, String> {
-        use sculta_texture::{Access, Recipe};
+    fn cook_recipe(&self, what: &TextureUse, notes: &mut Vec<String>, colored: &mut bool) -> Result<MapFiles, String> {
+        use sculta_texture::{Access, Recipe, Surface};
         let fail = |e: String| format!("texture '{}': {e}", what.source);
         if what.size.is_some_and(|s| !(1..=4096).contains(&s)) {
             return Err(fail("texture_size must be 1 to 4096".to_string()));
         }
-        // Recipes come from disk only, so a sandboxed server never spends time on a stranger's.
-        let path = self.resolve_import_path(what.source)?;
-        let text = std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?;
+        // Other recipes come from disk only, so a sandboxed server never spends time on a stranger's.
+        let (text, path) = match Surface::find(what.source) {
+            Some(surface) => (surface.recipe.to_string(), PathBuf::new()),
+            None => {
+                let path = self.resolve_import_path(what.source)?;
+                (std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?, path)
+            }
+        };
         let dir = path.parent().unwrap_or(Path::new(""));
         let roots: Vec<PathBuf> = self.fs_import_root.iter().chain(self.fs_import_roots()).cloned().collect();
         let access = if roots.is_empty() { Access::Anywhere } else { Access::Within(roots) };
         let mut recipe = Recipe::parse_with(&text, dir, access).map_err(fail)?;
         recipe.reseed(what.seed);
+        *colored = what.color.is_some_and(|rgb| recipe.set_color(rgb));
         notes.extend(recipe.unknown_settings().into_iter().map(fail));
 
-        let key = cooked::Key { text, size: what.size, seed: what.seed };
+        let key = cooked::Key {
+            text,
+            size: what.size,
+            seed: what.seed,
+            color: what.color.filter(|_| *colored).map(|rgb| rgb.map(f32::to_bits)),
+            retro: what.retro,
+        };
         let cacheable = recipe.is_self_contained();
         if let Some(files) = cooked::find(&key).filter(|_| cacheable) {
             return Ok(files);
         }
-        let maps = recipe.cook(what.size).map_err(fail)?;
+        let maps = if what.retro { recipe.cook_retro(what.size.unwrap_or(64)) } else { recipe.cook(what.size) }.map_err(fail)?;
         let files = MapFiles {
             base_color: maps.base_color.map(Into::into),
             normal: maps.normal.map(Into::into),
             orm: maps.orm.map(Into::into),
+            meters: recipe.tile(),
         };
         if files.base_color.is_none() && files.normal.is_none() && files.orm.is_none() {
             return Err(fail("the recipe has no basecolor, normal, ambient_occlusion, roughness or metallic output".to_string()));
@@ -214,6 +256,8 @@ mod cooked {
         pub text: String,
         pub size: Option<usize>,
         pub seed: u32,
+        pub color: Option<[u32; 3]>,
+        pub retro: bool,
     }
 
     const KEPT: usize = 16;

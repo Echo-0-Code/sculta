@@ -1202,6 +1202,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "tile",
             "texture_size",
             "seed",
+            "style",
             "faces",
             "tag",
         ],
@@ -1342,24 +1343,35 @@ impl<'a> Parser<'a> {
             Ok(Some(n as u32))
         };
         let Some(source) = kw.get("texture").map(|v| v.as_str(ctx)).transpose()? else {
-            if let Some(key) = ["tile", "texture_size", "seed"].into_iter().find(|k| kw.contains_key(*k)) {
+            if let Some(key) = ["tile", "texture_size", "seed", "style"].into_iter().find(|k| kw.contains_key(*k)) {
                 return Err(format!("{ctx}: {key}= needs texture="));
             }
             return Ok(());
         };
+        let given = |keys: &[&str], at: usize| pos.len() > at || keys.iter().any(|k| kw.contains_key(*k));
+        let retro = match kw.get("style").map(|v| v.as_str(ctx)).transpose()? {
+            None => false,
+            Some("retro") => true,
+            Some(other) => return Err(format!("{ctx}: style=\"{other}\" is not known; the one style is \"retro\"")),
+        };
+        let colored = given(&["color"], 1);
         let what = sculta_core::map_files::TextureUse {
             source,
             tile: kw.get("tile").map(|v| v.as_num(ctx)).transpose()?,
             size: whole("texture_size")?.map(|n| n as usize),
             seed: whole("seed")?.unwrap_or(0),
+            color: colored.then(|| [mat.color[0], mat.color[1], mat.color[2]]),
+            retro,
         };
-        let notes = self.scene.texture_material(mat, &what).map_err(|e| format!("{ctx}: {e}"))?;
-        for note in notes {
+        let done = self.scene.texture_material(mat, &what).map_err(|e| format!("{ctx}: {e}"))?;
+        for note in done.notes {
             self.scene.push_warning(format!("{ctx}: {note}"));
         }
-        let given = |keys: &[&str], at: usize| pos.len() > at || keys.iter().any(|k| kw.contains_key(*k));
-        if mat.base_color_tex.is_some() && !given(&["color"], 1) {
+        if mat.base_color_tex.is_some() && (!colored || done.colored) {
             mat.color = [1.0, 1.0, 1.0, mat.color[3]];
+        }
+        if retro && !given(&["roughness", "r"], 3) {
+            mat.roughness = 1.0;
         }
         if mat.metallic_roughness_tex.is_some() {
             if !given(&["metallic", "m"], 2) {

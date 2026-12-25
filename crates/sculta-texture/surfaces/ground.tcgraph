@@ -1,0 +1,33 @@
+# Packed earth with pebbles.
+format 3
+size 512
+meta tile "2"
+expose red 90 r 0 1
+expose green 90 g 0 1
+expose blue 90 b 0 1
+
+node 1 fbm scale=5 octaves=6 seed=3
+node 2 auto_levels in=@1
+node 3 voronoi scale=18 jitter=1 mode=0 seed=8
+node 4 voronoi scale=18 jitter=1 mode=1 seed=8
+# Red: pebble height, on the third of the cells that have one. Green: the pebble's shade.
+node 5 levels in=@3 low=0.05 high=0.34 out_low=1 out_high=0 gamma=1
+node 6 histogram_scan in=@4 position=0.84 width=0.02
+node 7 blend bg=@5 fg=@6 mode="multiply" opacity=1
+node 8 levels in=@7 low=0.05 high=0.2
+node 10 levels in=@2 out_low=0.62 out_high=1
+node 90 tint in=@10 r=0.46 g=0.35 b=0.25
+node 12 colorize in=@4 p0=0 r0=0.42 g0=0.39 b0=0.36 p1=1 r1=0.56 g1=0.50 b1=0.43
+node 13 blend bg=@90 fg=@12 mask=@8 mode="copy" opacity=1
+node 20 levels in=@2 out_low=0 out_high=0.5
+node 21 blend bg=@20 fg=@7 mode="add" opacity=0.6
+
+node 40 normal in=@21 strength=0.9
+node 41 ao in=@21 radius=6 intensity=1
+node 42 color r=0.95 g=0.95 b=0.95
+
+output basecolor 13
+output normal 40
+output ambient_occlusion 41
+output roughness 42
+output height 21

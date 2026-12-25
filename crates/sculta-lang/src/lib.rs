@@ -225,8 +225,8 @@ Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d,along=normals?) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
-mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false,texture="dir|x.png|x.tcgraph",tile=1) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint) terrain(flatten,raise,ground_z)"#;
+mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false,texture="wood|dir|x.png|x.tcgraph",tile=1) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint) terrain(flatten,raise,ground_z) textures"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -272,6 +272,17 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `raise(at=(x,y), radius, height)` / `dig(at=(x,y), radius, depth)` — smooth mound or hollow\n\
              - `ground_color(low=, high=, steep=, slope=(25,40))` — COLOR_0 by height, turning to `steep` between the slope angles (degrees); multiplies the material colour; apply after shaping\n\
              - `ground_z(ground, x, y)` — surface height, to stand props on it: `inst(tree, at=[(x,y,ground_z(ground,x,y)) for (x,y) in spots])`"
+        ),
+        "textures" | "texture" => Ok(
+            "Sculta-Pipe // Repeating PBR textures on parts:\n\
+             - `mat(\"crate\", texture=\"wood\")` — a built-in surface: wood, stone, brick, metal, paint, rust, leather, cloth, concrete, ground. No `unwrap` needed\n\
+             - `color=(r,g,b)` sets the surface's main colour (paint, brick, cloth; joints and chips keep theirs), `seed=2` another one of the same kind, `tile=1.5` the width of one repeat in scene units (default: life size), `roughness=0.7` scales the shine\n\
+             - `style=\"retro\"` — colours only, 64 pixels wide in 16 colours, unfiltered; `texture_size=32` for coarser\n\
+             - `texture=\"x.tcgraph\"` (your own recipe), a folder with `*basecolor.png`, `*normal.png`, `*orm.png`, or one PNG/JPEG; `./wood` names a folder called wood\n\
+             - `texture_size=512` — pixels across; smaller files at 256\n\
+             - Faces that have UVs keep them unless `tile=` is given. Put `mat()` after `cut()`: cut walls take the cutter's material. Round sides: `uv_project(project=\"cylinder\")` first\n\
+             - Parts share images in one GLB; `--external-textures` shares them between GLBs. `sculta render` shows only the plain colour: check with `sculta shot` on the GLB\n\
+             - Native builds only, except images attached as assets"
         ),
         "deform" => Ok(
             "Sculta-Pipe // Deform & Solidify:\n\
@@ -356,7 +367,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Rig a single soft mesh: `bind(\"body\", \"all\", smooth=12)` — every vertex starts on its nearest bone (distance scaled by how thick the body is around each bone, so a big head keeps its surface) and weights are then averaged over the surface 12 times, up to 4 influences. `weight(...)` brushes still apply. Export with `sculta eval --rigged`.\n\
              - Recipe: `blend` the body from soft primitives with k 0.05-0.1, `paint` the face, `offset` + `clip` clothes, `smooth(80)`, then bones + `bind(..., smooth=)`. See examples/cute_camper.sculta."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, rig, motion, character)")),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, textures, remesh, scene, rig, motion, character)")),
     }
 }
 

@@ -1,0 +1,36 @@
+# Four by twelve bricks in running bond, with even joints and a different shade per brick.
+format 3
+size 512
+meta tile "1"
+expose red 90 r 0 1
+expose green 90 g 0 1
+expose blue 90 b 0 1
+
+node 1 voronoi scale=16 jitter=0 mode=1 seed=2
+# Slightly wavy edges.
+node 5 perlin scale=14 seed=9
+node 2 pixel_processor in=@1 expr="smoothstep(0.005, 0.013, min(min(fract(v*12), 1-fract(v*12))/12, min(fract(u*4+0.5*(floor(v*12)%2)), 1-fract(u*4+0.5*(floor(v*12)%2)))/4))" expr_g="tex((floor(u*4+0.5*(floor(v*12)%2))%4+0.5)/16,(floor(v*12)+0.5)/16)" expr_b="0" expr_a="1"
+node 6 warp in=@2 warp=@5 intensity=0.004
+node 3 channel in=@6 ch=0
+node 4 channel in=@6 ch=1
+
+node 10 fbm scale=10 octaves=4 seed=7
+node 11 levels in=@10 low=0.2 high=0.8 out_low=0.7 out_high=1
+node 12 blend bg=@3 fg=@11 mode="multiply" opacity=0.7
+
+node 20 levels in=@4 out_low=0.62 out_high=1
+node 21 blend bg=@20 fg=@11 mode="multiply" opacity=0.6
+node 90 tint in=@21 r=0.66 g=0.33 b=0.25
+node 23 colorize in=@10 p0=0 r0=0.50 g0=0.47 b0=0.43 p1=1 r1=0.68 g1=0.65 b1=0.60
+node 24 levels in=@3 low=0.25 high=0.55
+node 25 blend bg=@23 fg=@90 mask=@24 mode="copy" opacity=1
+
+node 40 normal in=@12 strength=0.7
+node 41 ao in=@3 radius=6 intensity=1.1
+node 42 levels in=@10 out_low=0.95 out_high=0.75
+
+output basecolor 25
+output normal 40
+output ambient_occlusion 41
+output roughness 42
+output height 12

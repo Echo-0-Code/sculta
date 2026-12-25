@@ -202,3 +202,39 @@ fn file_limits_hold_for_textures_and_what_recipes_open() {
     let out = sculta(&dir, &use_of("in/own.tcgraph"), &root);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn built_in_surfaces_need_only_a_name() {
+    let dir = folder("surfaces");
+    let mut script = String::new();
+    for (i, name) in sculta_core::map_files::SURFACE_NAMES.iter().enumerate() {
+        script += &format!("p{i} = box(1, 1, 1, at=({i} * 2, 0, 0)) | mat(\"m{i}\", texture=\"{name}\", texture_size=32)\n");
+    }
+    assert_eq!(count(&json(&export(&dir, &script, &["--no-fs"]))["images"]), 30);
+    // Wood states a repeat of 1 m, stone of 2 m; both hold in any unit.
+    let width = |script: &str| {
+        let us: Vec<f64> = corners(&export(&dir, script, &[])).iter().map(|c| c.1[0]).collect();
+        us.iter().copied().fold(f64::MIN, f64::max) - us.iter().copied().fold(f64::MAX, f64::min)
+    };
+    let wall = |name: &str| format!("w = box(4, 4, 4) | mat(\"m\", texture=\"{name}\", texture_size=32)\n");
+    assert!((width(&wall("wood")) - 4.0).abs() < 1e-5);
+    assert!((width(&wall("stone")) - 2.0).abs() < 1e-5);
+    assert!((width(&format!("units(\"cm\")\n{}", wall("wood")).replace("4, 4, 4", "400, 400, 400")) - 4.0).abs() < 1e-5);
+}
+
+#[test]
+fn colour_goes_into_a_surface_and_retro_stays_sharp() {
+    let dir = folder("colour");
+    let script = |more: &str| format!("p = box(1) | mat(\"m\", texture=\"paint\"{more})\n");
+    let blue = export(&dir, &script(", color=(0.1, 0.2, 0.9), texture_size=32"), &[]);
+    let red = export(&dir, &script(", color=(0.9, 0.1, 0.1), texture_size=32"), &[]);
+    for glb in [&blue, &red] {
+        let factor = &json(glb)["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"];
+        assert!(factor.is_null() || factor.as_array().expect("factor").iter().all(|c| c.as_f64() == Some(1.0)), "tinted twice: {factor}");
+    }
+    assert_ne!(blue, red);
+    let retro = json(&export(&dir, &script(", style=\"retro\""), &[]));
+    assert_eq!(count(&retro["images"]), 1);
+    assert_eq!(retro["samplers"][0]["magFilter"], 9728);
+    assert!(error(&dir, &script(", style=\"anime\""), &[]).contains("retro"));
+}

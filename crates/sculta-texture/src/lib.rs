@@ -5,6 +5,11 @@
 //! the way glTF and `sculta-gamedev --texture` expect them. The same recipe, size and seed give
 //! the same bytes on every machine and thread count.
 
+mod retro;
+mod surfaces;
+
+pub use surfaces::{Surface, SURFACES};
+
 use craft_material_graph::context::{EvalContext, FileSource, Files};
 use craft_material_graph::graph::{self, Graph, Node};
 use craft_material_graph::png::{self, ColorType};
@@ -161,6 +166,19 @@ impl Recipe {
         })
     }
 
+    /// Width of one repeat in metres, where the recipe states it (`meta tile "2"`).
+    pub fn tile(&self) -> Option<f64> {
+        self.graph.meta.get("tile")?.parse().ok().filter(|t| *t > 0.0)
+    }
+
+    /// Gives the recipe's main colour (display values, 0 to 1), if it exposes `red`, `green` and
+    /// `blue`. Returns whether it does.
+    pub fn set_color(&mut self, rgb: [f32; 3]) -> bool {
+        let names = ["red", "green", "blue"];
+        let exposed = |name: &&str| self.graph.exposed.iter().any(|e| e.label == *name);
+        names.iter().all(exposed) && names.iter().zip(rgb).all(|(name, v)| self.set(name, &[v]).is_ok())
+    }
+
     /// Sets a parameter the recipe exposes.
     pub fn set(&mut self, name: &str, values: &[f32]) -> Result<(), String> {
         self.graph.set_param(name, values)
@@ -181,6 +199,15 @@ impl Recipe {
 
     /// Evaluates the recipe `size` pixels wide (its own `size` line, or 512, when `None`).
     pub fn cook(&self, size: Option<usize>) -> Result<Maps, String> {
+        self.cook_with(size, None)
+    }
+
+    /// Only a base colour, averaged down to `width` pixels and 16 colours. Show it unfiltered.
+    pub fn cook_retro(&self, width: usize) -> Result<Maps, String> {
+        self.cook_with(None, Some(width.max(1)))
+    }
+
+    fn cook_with(&self, size: Option<usize>, retro: Option<usize>) -> Result<Maps, String> {
         let mut graph = self.graph.clone();
         let mut maps = Maps::default();
         let mut wanted: Vec<(Use, String)> = Vec::new();
@@ -192,6 +219,9 @@ impl Recipe {
                 Some(u) => wanted.push((u, ident)),
                 None => maps.notes.push(format!("output '{ident}' is not written")),
             }
+        }
+        if retro.is_some() {
+            wanted.retain(|(u, _)| *u == Use::BaseColor);
         }
         if wanted.is_empty() {
             return Err(
@@ -215,6 +245,13 @@ impl Recipe {
         maps.width = size.unwrap_or(graph.size);
         maps.height = graph.height_for(maps.width);
         let (w, h) = (maps.width, maps.height);
+        if let Some((width, t)) = retro.zip(get(Use::BaseColor)) {
+            let width = width.min(w);
+            let height = (h * width / w).max(1);
+            (maps.width, maps.height) = (width, height);
+            maps.base_color = Some(png::encode(width, height, &retro::shrink(&t.px, (w, h), (width, height)), 8));
+            return Ok(maps);
+        }
 
         maps.base_color = get(Use::BaseColor).map(|t| png::encode(w, h, &t.px, 8));
         maps.normal = get(Use::Normal).map(|t| {

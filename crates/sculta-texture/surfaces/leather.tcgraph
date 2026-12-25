@@ -1,0 +1,30 @@
+# Pebbled leather with soft creases.
+format 3
+size 512
+meta tile "0.3"
+expose red 90 r 0 1
+expose green 90 g 0 1
+expose blue 90 b 0 1
+
+node 1 voronoi scale=36 jitter=0.9 mode=4 seed=4
+node 2 perlin scale=10 seed=6
+node 3 warp in=@1 warp=@2 intensity=0.012
+node 4 auto_levels in=@3
+node 15 blur in=@4 radius=1.2
+node 5 levels in=@15 low=0.02 high=0.5 gamma=1.5
+node 6 fbm scale=3 octaves=3 seed=9
+node 7 auto_levels in=@6
+node 8 levels in=@5 out_low=0.74 out_high=1
+node 9 levels in=@7 out_low=0.86 out_high=1
+node 10 blend bg=@8 fg=@9 mode="multiply" opacity=1
+node 90 tint in=@10 r=0.52 g=0.30 b=0.18
+
+node 40 normal in=@5 strength=0.18
+node 41 ao in=@5 radius=4 intensity=0.8
+node 42 levels in=@5 out_low=0.75 out_high=0.45
+
+output basecolor 90
+output normal 40
+output ambient_occlusion 41
+output roughness 42
+output height 5

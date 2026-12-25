@@ -1,0 +1,41 @@
+# Six planks a metre, each with one joint at its own place, and grain that differs between them.
+format 3
+size 512
+meta tile "1"
+expose red 90 r 0 1
+expose green 90 g 0 1
+expose blue 90 b 0 1
+
+# A grid of seeded random numbers, one row per plank.
+node 1 voronoi scale=16 jitter=0 mode=1 seed=3
+# Red: height with rounded edges. Green: the plank's own shade.
+node 2 pixel_processor in=@1 expr="smoothstep(0.003, 0.014, min(min(fract(v*6), 1-fract(v*6))/6, min(fract(u+tex(0.03,(floor(v*6)+0.5)/16)), 1-fract(u+tex(0.03,(floor(v*6)+0.5)/16)))))" expr_g="tex(0.0938,(floor(v*6)+0.5)/16)" expr_b="0" expr_a="1"
+node 3 channel in=@2 ch=0
+node 4 channel in=@2 ch=1
+
+# Long wavy grain, slid along by a different amount on every plank.
+node 10 perlin scale_x=2 scale_y=34 seed=4
+node 11 perlin scale_x=2 scale_y=5 seed=8
+node 12 blend bg=@10 fg=@11 mode="copy" opacity=0.4
+node 13 pixel_processor in=@12 expr="tex(u+rand(floor(v*6),3), v+0.03*rand(floor(v*6),5))"
+node 14 auto_levels in=@13
+node 15 colorize in=@14 interp=1 p0=0 r0=0.5 g0=0.5 b0=0.5 p1=0.35 r1=0.8 g1=0.8 b1=0.8 p2=0.6 r2=0.9 g2=0.9 b2=0.9 p3=1 r3=1 g3=1 b3=1
+
+node 20 levels in=@14 out_low=0.86 out_high=1
+node 21 blend bg=@3 fg=@20 mode="multiply" opacity=1
+
+node 30 levels in=@4 out_low=0.68 out_high=1
+node 31 blend bg=@15 fg=@30 mode="multiply" opacity=1
+node 32 levels in=@3 out_low=0.28 out_high=1
+node 33 blend bg=@31 fg=@32 mode="multiply" opacity=1
+node 90 tint in=@33 r=0.66 g=0.46 b=0.29
+
+node 40 normal in=@21 strength=0.55
+node 41 ao in=@3 radius=6 intensity=1.2
+node 42 levels in=@14 out_low=0.8 out_high=0.6
+
+output basecolor 90
+output normal 40
+output ambient_occlusion 41
+output roughness 42
+output height 21
