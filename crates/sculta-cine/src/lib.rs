@@ -11,6 +11,10 @@ pub mod atmos;
 mod decal;
 mod cache;
 mod denoise;
+pub mod eye;
+mod fibre;
+pub mod flesh;
+pub mod human;
 pub mod light;
 pub mod keys;
 pub mod math;
@@ -24,6 +28,7 @@ mod reuse;
 pub mod shot;
 pub mod skin;
 pub mod speech;
+pub mod strands;
 pub mod sky;
 pub mod tex;
 pub mod timing;
@@ -64,6 +69,8 @@ pub struct Mat {
     pub transmission: f32,
     /// Index of refraction (photoreal style).
     pub ior: f32,
+    /// Skin that light wanders through (photoreal style).
+    pub flesh: Option<std::sync::Arc<flesh::Flesh>>,
 }
 
 /// How a material uses its base colour image's alpha (glTF `alphaMode`).
@@ -96,7 +103,7 @@ impl Mat {
 type Embedded = (std::sync::Arc<[u8]>, Option<std::sync::Arc<tex::PbrMaps>>, Option<std::sync::Arc<(tex::Mipped, u64)>>);
 
 /// A part ready to draw: unwelded corners (3 per triangle) in model space.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Part {
     pub name: String,
     pub group: Option<String>,
@@ -118,6 +125,10 @@ pub struct Part {
     /// Model-space bounds.
     pub lo: V3,
     pub hi: V3,
+    /// Where the corners are when the part is not posed, for skin that stretches (photoreal style).
+    pub rest: Option<std::sync::Arc<Vec<V3>>>,
+    /// Per triangle of a part with skin: whether it lines a hollow, see [`flesh`].
+    pub hollow: Option<std::sync::Arc<Vec<bool>>>,
 }
 
 #[derive(Clone)]
@@ -130,6 +141,9 @@ pub struct Scene {
     pub sky_hash: u64,
     /// Parts that an animation clip re-poses every frame.
     pub posed: Vec<skin::Posed>,
+    /// Strands of hair and eyes (photoreal style).
+    pub grooms: Vec<std::sync::Arc<strands::Groom>>,
+    pub eyes: Vec<eye::Eye>,
 }
 
 pub fn srgb_to_linear(c: f32) -> f32 {
@@ -205,7 +219,7 @@ fn to_v3(p: sculta_core::math::Vec3) -> V3 {
 
 impl Scene {
     pub fn new() -> Self {
-        Scene { parts: Vec::new(), mats: Vec::new(), sky: sky::Sky::flat([0.0; 3]), sky_hash: 0, posed: Vec::new() }
+        Scene { parts: Vec::new(), mats: Vec::new(), sky: sky::Sky::flat([0.0; 3]), sky_hash: 0, posed: Vec::new(), grooms: Vec::new(), eyes: Vec::new() }
     }
 
     /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
@@ -235,6 +249,7 @@ impl Scene {
                 alpha_mode: AlphaMode::Opaque,
                 transmission: m.transmission.clamp(0.0, 1.0),
                 ior: m.ior.max(1.0),
+                flesh: None,
             });
         }
         if mesh.materials.is_empty() {
@@ -257,6 +272,7 @@ impl Scene {
                 alpha_mode: AlphaMode::Opaque,
                 transmission: 0.0,
                 ior: 1.5,
+                flesh: None,
             });
         }
         let nmat = mesh.materials.len().max(1) as u32;
@@ -277,6 +293,8 @@ impl Scene {
             radius: 0.0,
             lo: [0.0; 3],
             hi: [0.0; 3],
+            rest: None,
+            hollow: None,
         };
         for (fi, f) in mesh.faces.iter().enumerate() {
             let fnrm = to_v3(mesh.face_normal(fi));
@@ -493,6 +511,10 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
         }
     }
+    let mut people = Vec::new();
+    for who in shot.real.iter().flat_map(|r| &r.humans) {
+        people.push((who, human::load(&mut scene, who, root).map_err(|e| format!("photoreal.humans {}: {e}", who.name))?));
+    }
     if !shot.speech.is_empty() {
         speech::attach(&mut scene, shot, root)?;
         skin::pose(&mut scene, shot.fps, shot.frames[0] as f32);
@@ -607,6 +629,14 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     }
     let mut k = keep.iter();
     scene.parts.retain(|_| *k.next().unwrap_or(&true));
+    if let Some(real) = &shot.real {
+        flesh::attach(&mut scene, &real.skin)?;
+        for (who, made) in &people {
+            human::finish(&mut scene, who, made);
+        }
+        eye::attach(&mut scene, &real.eyes)?;
+        strands::grow_all(&mut scene, &real.hair)?;
+    }
     Ok(scene)
 }
 

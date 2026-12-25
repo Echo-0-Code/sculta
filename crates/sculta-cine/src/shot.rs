@@ -964,7 +964,7 @@ pub struct Cull {
 }
 
 /// A constant vector, or `[[frame, [x, y, z]], ...]` keys (see [`Keys`]).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Track {
     Const(V3),
     Keys(Keys<V3>),

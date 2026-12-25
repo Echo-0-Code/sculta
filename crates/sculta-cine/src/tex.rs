@@ -271,6 +271,30 @@ impl PbrMaps {
         Ok(maps)
     }
 
+    /// Maps read from single files, and the base colour's alpha if it is to be `cut` out.
+    pub(crate) fn files(base: &Path, normal: Option<&Path>, ao: Option<&Path>, cut: bool) -> Result<PbrMaps, String> {
+        let mut h = crate::keys::Fnv::default();
+        let mut read = |p: &Path| {
+            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            h.bytes(&bytes);
+            Ok::<_, String>(bytes)
+        };
+        let named = |p: &Path, e: String| format!("{}: {e}", p.display());
+        let bytes = read(base)?;
+        let cut = if cut { crate::sky::decode_cutout(&bytes, false).map_err(|e| named(base, e))? } else { None };
+        let (colour, alpha) = match cut {
+            Some((colour, alpha)) => (colour, Some(Mipped::new(alpha))),
+            None => (crate::sky::decode_image(&bytes, false).map_err(|e| named(base, e))?, None),
+        };
+        let mut plain = |p: Option<&Path>| {
+            p.map(|p| crate::sky::decode_image(&read(p)?, true).map(Mipped::new).map_err(|e| named(p, e))).transpose()
+        };
+        let (normal, ao) = (plain(normal)?, plain(ao)?);
+        let mut maps = PbrMaps { base: Some(Mipped::new(colour)), alpha, normal, ao, tinted: true, hash: h.finish(), ..Default::default() };
+        maps.pack();
+        Ok(maps)
+    }
+
     /// A glTF's normal image with its scale, and its metallic-roughness image (roughness in
     /// green, metalness in blue) with the factors for the two.
     pub(crate) fn relief(normal: Option<(&[u8], f32)>, mr: Option<(&[u8], f32, f32)>) -> Result<PbrMaps, String> {
