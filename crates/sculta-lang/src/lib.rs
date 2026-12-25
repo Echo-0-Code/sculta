@@ -226,7 +226,7 @@ add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d,along=normals?) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false,texture="wood|dir|x.png|x.tcgraph",tile=1) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint) terrain(flatten,raise,ground_z) textures"#;
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint) terrain(flatten,raise,ground_z) textures layers"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -282,7 +282,17 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `texture_size=512` — pixels across; smaller files at 256\n\
              - Faces that have UVs keep them unless `tile=` is given. Put `mat()` after `cut()`: cut walls take the cutter's material. Round sides: `uv_project(project=\"cylinder\")` first\n\
              - Parts share images in one GLB; `--external-textures` shares them between GLBs. `sculta render` shows only the plain colour: check with `sculta shot` on the GLB\n\
+             - Paint, wear and dirt on top: topic `layers`\n\
              - Native builds only, except images attached as assets"
+        ),
+        "layers" | "layer" | "mask" | "masks" => Ok(
+            "Sculta-Pipe // Materials in layers, baked into one texture:\n\
+             - `crate = box(1) | bevel(all, 0.03) | unwrap() | layer(\"steel\") | layer(\"paint\", color=(0.55,0.08,0.05), roughness=0.45) | mask(\"edge_wear\", invert=true) | layer(\"dirt\", color=(0.12,0.09,0.06), roughness=0.9) | mask(\"dirt_cavities\")`\n\
+             - `layer(name, color=, metallic=0, roughness=0.5, opacity=1, texture=, tile=, atlas=1024, mat=)` lies over the part's material and the layers before it. Known without a colour: steel, iron, copper, brass, gold_polished, chrome, rust, wood_oak, marble, rubber, plastic_matte, snow, moss, ... (an unknown name lists all); `texture=\"rust\"` works as in mat()\n\
+             - `mask(name, invert=false, amount=1, scale=1, seed=0)` shows the layer before it only there. Edges: edge_wear edge_chipped edges_soft edges_sharp edge_scratches. Hollows: dirt_cavities dust_cavities rust_cavities occluded. Facing up: dust_top snow_top moss_top sun_faded. Low down: ground_dirt moss_ground. Running down: rust_leaks water_stains dirt_streaks. Anywhere: paint_chips scratches grunge fingerprints. exposed, thin_areas\n\
+             - The part needs `unwrap()`, after the last cut or add. Edges need a bevel or a sharp angle to wear\n\
+             - Parts with the same mat() name and layers share one atlas; other names get their own. `atlas=512` for small props. Takes seconds a part\n\
+             - Z is up. `sculta render` shows only a plain colour: check with `sculta shot` on the GLB. Native builds only"
         ),
         "deform" => Ok(
             "Sculta-Pipe // Deform & Solidify:\n\

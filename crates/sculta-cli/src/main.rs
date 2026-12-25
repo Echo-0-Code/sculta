@@ -265,7 +265,7 @@ fn main() {
                     }
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
-                            eprintln!("ERR: --topic requires value (deform|curves|uv|textures|remesh|scene|rig|motion|character)");
+                            eprintln!("ERR: --topic requires value (deform|curves|uv|textures|layers|remesh|scene|rig|motion|character)");
                             process::exit(2);
                         }
                         topic = Some(args[i + 1].clone());

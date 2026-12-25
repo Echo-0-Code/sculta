@@ -1,7 +1,7 @@
 # Written for this copy: the original workspace, cut down to the crates kept here. See README.md.
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/texel", "crates/geom", "crates/bake"]
+members = ["crates/core", "crates/texel", "crates/geom", "crates/bake", "crates/compose"]
 
 [workspace.package]
 version = "0.7.4"
@@ -13,12 +13,15 @@ texturecraft-core = { path = "crates/core" }
 texturecraft-texel = { path = "crates/texel" }
 texturecraft-geom = { path = "crates/geom" }
 texturecraft-bake = { path = "crates/bake" }
+texturecraft-compose = { path = "crates/compose" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 glam = { version = "0.30", features = ["serde", "bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 rayon = "1"
+half = "2"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 mikktspace = { version = "0.3", default-features = false, features = ["glam"] }
 
 [workspace.lints.rust]
