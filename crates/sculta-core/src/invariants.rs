@@ -662,6 +662,29 @@ pub struct LintFinding {
     pub message: String,
 }
 
+/// A list in bounded text with more entries than this shows only its first [`BOUNDED_SHOWN`].
+const BOUNDED_MAX: usize = 24;
+const BOUNDED_SHOWN: usize = 12;
+
+/// How many of `n` entries bounded text lists.
+pub(crate) fn bounded_len(n: usize) -> usize {
+    if n > BOUNDED_MAX {
+        BOUNDED_SHOWN
+    } else {
+        n
+    }
+}
+
+/// Finding codes that bounded text lists in full: the part or the report cannot be trusted.
+const NEVER_HIDDEN: [&str; 6] = [
+    "SCULTA_BOOLEAN_APPROXIMATE",
+    "CONTACT_CHECK_INCOMPLETE",
+    "EMPTY_SCENE",
+    "INVALID_SOLID",
+    "OVERLAPPING_SHELLS",
+    "SELF_INTERSECTION",
+];
+
 /// Deterministic Layer A geometric critique & pairwise assembly contact report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LintReport {
@@ -679,40 +702,131 @@ impl LintReport {
     /// Compact critique string for `--critique` / `eval` output: returns `None` (0 tokens!) when clean.
     /// `EMPTY_SCENE` is left out: the eval observation already says `parts=0`.
     pub fn critique_text(&self) -> Option<String> {
-        let mut lines = Vec::with_capacity(self.findings.len());
-        for f in self.findings.iter().filter(|f| f.code != "EMPTY_SCENE") {
+        self.render_critique(false)
+    }
+
+    /// [`Self::critique_text`] with each repeated warning kind cut to a few examples (#919).
+    pub fn critique_text_bounded(&self) -> Option<String> {
+        self.render_critique(true)
+    }
+
+    fn render_critique(&self, bounded: bool) -> Option<String> {
+        let findings: Vec<&LintFinding> =
+            self.findings.iter().filter(|f| f.code != "EMPTY_SCENE").collect();
+        let (shown, hidden) = Self::split_findings(&findings, bounded);
+        let mut lines: Vec<String> = shown
+            .iter()
+            .map(|f| format!("lint[{}|{}]: {}: {}", f.severity.as_str(), f.code, f.part, f.message))
+            .collect();
+        for (severity, code, n) in hidden {
             lines.push(format!(
-                "lint[{}|{}]: {}: {}",
+                "lint[{severity}|{code}]: +{n} more; inspect(part=\"<name>\", lint=true) lists one part's"
+            ));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The findings to print and, per (severity, code) that was cut, how many are left out.
+    fn split_findings<'a>(
+        findings: &[&'a LintFinding],
+        bounded: bool,
+    ) -> (Vec<&'a LintFinding>, Vec<(&'static str, &'a str, usize)>) {
+        let mut totals: std::collections::BTreeMap<(&str, &str), usize> = Default::default();
+        for f in findings {
+            *totals.entry((f.severity.as_str(), f.code.as_str())).or_default() += 1;
+        }
+        let limit = |code: &str, n: usize| {
+            if bounded && !NEVER_HIDDEN.contains(&code) {
+                bounded_len(n)
+            } else {
+                n
+            }
+        };
+        let mut seen: std::collections::BTreeMap<(&str, &str), usize> = Default::default();
+        let mut shown = Vec::new();
+        for &f in findings {
+            let key = (f.severity.as_str(), f.code.as_str());
+            let at = seen.entry(key).or_default();
+            if *at < limit(key.1, totals[&key]) {
+                shown.push(f);
+            }
+            *at += 1;
+        }
+        let hidden = totals
+            .iter()
+            .filter(|((_, code), &n)| limit(code, n) < n)
+            .map(|(&(severity, code), &n)| (severity, code, n - limit(code, n)))
+            .collect();
+        (shown, hidden)
+    }
+
+    /// Full formatted report for explicit `sculta lint` / MCP `inspect(lint=true)` calls.
+    pub fn full_text(&self) -> String {
+        self.render_full(false).0
+    }
+
+    /// [`Self::full_text`] with repeated findings and contacts cut to a few examples (#919).
+    /// `part` asks for one part's entries in full; it applies only when something would be cut,
+    /// so a report that fits is the same with or without it.
+    pub fn bounded_text(&self, part: Option<&str>) -> String {
+        let (text, cut) = self.render_full(true);
+        let Some(part) = part.filter(|_| cut) else {
+            return text;
+        };
+        let involves = |name: &str| name == "scene" || name.split("<->").any(|n| n == part);
+        let one = Self {
+            clean: self.clean,
+            findings: self.findings.iter().filter(|f| involves(&f.part)).cloned().collect(),
+            contacts: self
+                .contacts
+                .iter()
+                .filter(|c| c.a == part || c.b == part)
+                .cloned()
+                .collect(),
+        };
+        format!("lint for part '{part}' only\n{}", one.full_text())
+    }
+
+    /// The report, and whether `bounded` left anything out.
+    fn render_full(&self, bounded: bool) -> (String, bool) {
+        let mut lines = Vec::new();
+        if self.findings.is_empty() {
+            lines.push("OK lint: 0 findings".to_string());
+        } else {
+            lines.push(format!("LINT: {} finding(s)", self.findings.len()));
+        }
+        let findings: Vec<&LintFinding> = self.findings.iter().collect();
+        let (shown, hidden) = Self::split_findings(&findings, bounded);
+        for f in shown {
+            lines.push(format!(
+                "- [{}|{}] {}: {}",
                 f.severity.as_str(),
                 f.code,
                 f.part,
                 f.message
             ));
         }
-        (!lines.is_empty()).then(|| lines.join("\n"))
-    }
-
-    /// Full formatted report for explicit `sculta lint` / MCP `inspect(lint=true)` calls.
-    pub fn full_text(&self) -> String {
-        let mut lines = Vec::new();
-        if self.findings.is_empty() {
-            lines.push("OK lint: 0 findings".to_string());
-        } else {
-            lines.push(format!("LINT: {} finding(s)", self.findings.len()));
-            for f in &self.findings {
-                lines.push(format!(
-                    "- [{}|{}] {}: {}",
-                    f.severity.as_str(),
-                    f.code,
-                    f.part,
-                    f.message
-                ));
-            }
+        let mut cut = !hidden.is_empty();
+        for (severity, code, n) in hidden {
+            lines.push(format!(
+                "- [{severity}|{code}] +{n} more; inspect(part=\"<name>\", lint=true) lists one part's"
+            ));
         }
         if !self.contacts.is_empty() {
-            let summary: Vec<String> = self
+            let mut totals: std::collections::BTreeMap<&str, usize> = Default::default();
+            for c in &self.contacts {
+                *totals.entry(c.kind.as_str()).or_default() += 1;
+            }
+            let limit = |n: usize| if bounded { bounded_len(n) } else { n };
+            let mut seen: std::collections::BTreeMap<&str, usize> = Default::default();
+            let mut summary: Vec<String> = self
                 .contacts
                 .iter()
+                .filter(|c| {
+                    let at = seen.entry(c.kind.as_str()).or_default();
+                    *at += 1;
+                    *at <= limit(totals[c.kind.as_str()])
+                })
                 .map(|c| {
                     if c.min_distance > 0.0 {
                         format!("{}<->{}={}({:.4})", c.a, c.b, c.kind.as_str(), c.min_distance)
@@ -721,9 +835,21 @@ impl LintReport {
                     }
                 })
                 .collect();
-            lines.push(format!("contacts: {}", summary.join(", ")));
+            let mut contacts_cut = false;
+            for (kind, &n) in &totals {
+                if limit(n) < n {
+                    summary.push(format!("+{} more {kind}", n - limit(n)));
+                    contacts_cut = true;
+                }
+            }
+            let mut line = format!("contacts: {}", summary.join(", "));
+            if contacts_cut {
+                line.push_str("; inspect(part=\"<name>\", lint=true) lists one part's");
+                cut = true;
+            }
+            lines.push(line);
         }
-        lines.join("\n")
+        (lines.join("\n"), cut)
     }
 }
 

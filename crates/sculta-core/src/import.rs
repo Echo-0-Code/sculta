@@ -702,6 +702,155 @@ impl GlbImportWarnings {
     }
 }
 
+/// Rewrite every sparse accessor the importer reads into an ordinary tightly packed one, so the
+/// readers below need no sparse handling (glTF 2.0 "Sparse Accessors"). Returns the patched
+/// document and the bytes to append to the GLB buffer, or `None` when no such
+/// accessor is sparse.
+fn expand_sparse_accessors(
+    gltf: &Value,
+    bin: &[u8],
+) -> Result<Option<(Value, Vec<u8>)>, String> {
+    let mut used = std::collections::BTreeSet::new();
+    for prim in gltf["meshes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|mesh| mesh["primitives"].as_array())
+        .flatten()
+        .filter(|prim| prim["mode"].as_u64().unwrap_or(4) >= 4)
+    {
+        let attrs = &prim["attributes"];
+        for index in [
+            &prim["indices"],
+            &attrs["POSITION"],
+            &attrs["TEXCOORD_0"],
+            &attrs["COLOR_0"],
+        ] {
+            let Some(i) = index.as_u64().and_then(|i| usize::try_from(i).ok()) else {
+                continue;
+            };
+            if gltf["accessors"][i].get("sparse").is_some() {
+                used.insert(i);
+            }
+        }
+    }
+    if used.is_empty() {
+        return Ok(None);
+    }
+
+    let fail = |i: usize, what: &str| format!("glTF sparse accessor {i}: {what}");
+    let number = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+    let offset = |v: &Value| if v.is_null() { Some(0) } else { number(v) };
+    // The bytes of one bufferView, checked against its buffer.
+    let view = |index: &Value| -> Option<(&[u8], &Value)> {
+        let bv = gltf["bufferViews"].get(number(index)?)?;
+        let start = offset(&bv["byteOffset"])?;
+        let end = start.checked_add(number(&bv["byteLength"])?)?;
+        Some((bin.get(start..end)?, bv))
+    };
+
+    let mut patched = gltf.clone();
+    let mut data: Vec<u8> = Vec::new();
+    // A sparse accessor with no bufferView costs the file nothing, so bound what it expands to.
+    let max_count = MAX_IMPORT_FACES * 3 + 3;
+    for i in used {
+        let acc = &gltf["accessors"][i];
+        let sparse = &acc["sparse"];
+        let width: usize = match acc["componentType"].as_u64() {
+            Some(5120 | 5121) => 1,
+            Some(5122 | 5123) => 2,
+            Some(5125 | 5126) => 4,
+            _ => return Err(fail(i, "unsupported componentType")),
+        };
+        let lanes: usize = match acc["type"].as_str() {
+            Some("SCALAR") => 1,
+            Some("VEC2") => 2,
+            Some("VEC3") => 3,
+            Some("VEC4") => 4,
+            _ => return Err(fail(i, "unsupported type")),
+        };
+        let elem = width * lanes;
+        let count = number(&acc["count"])
+            .filter(|&n| n > 0 && n <= max_count)
+            .ok_or_else(|| fail(i, "count is missing, zero or over the import budget"))?;
+        let len = count
+            .checked_mul(elem)
+            .filter(|&n| n <= MAX_IMPORT_BYTES.saturating_sub(data.len()))
+            .ok_or_else(|| fail(i, "expands past the import size budget"))?;
+        let changed = number(&sparse["count"])
+            .filter(|&n| n > 0 && n <= count)
+            .ok_or_else(|| fail(i, "sparse count must be between 1 and the accessor count"))?;
+
+        let mut dense = vec![0u8; len];
+        if !acc["bufferView"].is_null() {
+            let (bytes, bv) =
+                view(&acc["bufferView"]).ok_or_else(|| fail(i, "base bufferView out of bounds"))?;
+            let stride = if bv["byteStride"].is_null() {
+                Some(elem)
+            } else {
+                number(&bv["byteStride"]).filter(|&n| n >= elem)
+            }
+            .ok_or_else(|| fail(i, "base byteStride is smaller than one element"))?;
+            let start = offset(&acc["byteOffset"]);
+            let fits = start.is_some_and(|start| {
+                (count - 1)
+                    .checked_mul(stride)
+                    .and_then(|n| n.checked_add(start)?.checked_add(elem))
+                    .is_some_and(|end| end <= bytes.len())
+            });
+            let Some(start) = start.filter(|_| fits) else {
+                return Err(fail(i, "base data out of bounds"));
+            };
+            for (k, out) in dense.chunks_exact_mut(elem).enumerate() {
+                out.copy_from_slice(&bytes[start + k * stride..][..elem]);
+            }
+        }
+
+        // Both sparse arrays are tightly packed.
+        let packed = |part: &Value, size: usize| -> Option<&[u8]> {
+            let (bytes, _) = view(&part["bufferView"])?;
+            let start = offset(&part["byteOffset"])?;
+            bytes.get(start..start.checked_add(changed.checked_mul(size)?)?)
+        };
+        let index_width: usize = match sparse["indices"]["componentType"].as_u64() {
+            Some(5121) => 1,
+            Some(5123) => 2,
+            Some(5125) => 4,
+            _ => return Err(fail(i, "indices need componentType 5121, 5123 or 5125")),
+        };
+        let indices = packed(&sparse["indices"], index_width)
+            .ok_or_else(|| fail(i, "indices out of bounds"))?;
+        let values =
+            packed(&sparse["values"], elem).ok_or_else(|| fail(i, "values out of bounds"))?;
+        let mut next = 0;
+        for (raw, value) in indices.chunks_exact(index_width).zip(values.chunks_exact(elem)) {
+            let k = raw.iter().rev().fold(0usize, |k, &b| (k << 8) | usize::from(b));
+            if k < next || k >= count {
+                return Err(fail(i, "indices must increase and stay below the accessor count"));
+            }
+            next = k + 1;
+            dense[k * elem..][..elem].copy_from_slice(value);
+        }
+
+        let views = patched["bufferViews"]
+            .as_array_mut()
+            .ok_or_else(|| fail(i, "file has no bufferViews"))?;
+        let new_view = views.len();
+        views.push(serde_json::json!({
+            "buffer": 0,
+            "byteOffset": bin.len() + data.len(),
+            "byteLength": len,
+        }));
+        data.extend_from_slice(&dense);
+        if let Some(acc) = patched["accessors"][i].as_object_mut() {
+            acc.remove("sparse");
+            acc.insert("bufferView".into(), new_view.into());
+            acc.insert("byteOffset".into(), 0.into());
+        }
+    }
+    Ok(Some((patched, data)))
+}
+
 pub(crate) fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
@@ -764,6 +913,12 @@ pub(crate) fn read_glb_geometry(
             ));
         }
     }
+
+    let (gltf, expanded) = match expand_sparse_accessors(&gltf, bin)? {
+        Some((patched, data)) => (patched, Some([bin, &data].concat())),
+        None => (gltf, None),
+    };
+    let bin = expanded.as_deref().unwrap_or(bin);
 
     // Determine whether to convert glTF Y-up -> Sculta Z-up: (x, y, z) -> (x, -z, y).
     // Standard glTF 2.0 is strictly Y-up; legacy sculta-core 0.2/0.4 GLBs without `asset.extras.sculta_yup`
@@ -951,9 +1106,9 @@ pub(crate) fn read_glb_geometry(
         }
         let flip_winding = mat4_det3(&world_m) < 0.0;
         for prim in prims {
-            // TRIANGLES (default) or TRIANGLE_STRIP.
+            // TRIANGLES (default), TRIANGLE_STRIP or TRIANGLE_FAN.
             let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
-            if !matches!(mode, 4 | 5) {
+            if !matches!(mode, 4..=6) {
                 continue;
             }
             let Some(pos_acc_i) = prim.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64()) else {
@@ -1297,6 +1452,14 @@ pub(crate) fn read_glb_geometry(
                 v
             } else {
                 (0..local_v.len()).collect()
+            };
+
+            // Expand a fan into the equivalent triangle list.
+            let local_indices = if mode == 6 {
+                let ix = &local_indices;
+                (2..ix.len()).flat_map(|i| [ix[0], ix[i - 1], ix[i]]).collect()
+            } else {
+                local_indices
             };
 
             // Strip parity advances even across degenerate connector triangles.

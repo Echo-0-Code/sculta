@@ -101,8 +101,10 @@ pub fn convex_hull(mesh: &PolyMesh, op_id: u32) -> Result<PolyMesh, String> {
             edges.insert((b, c));
             edges.insert((c, a));
         }
-        let horizon: Vec<(usize, usize)> =
+        let mut horizon: Vec<(usize, usize)> =
             edges.iter().copied().filter(|&(a, b)| !edges.contains(&(b, a))).collect();
+        // HashSet order is random per process; face and vertex indices follow this order.
+        horizon.sort_unstable();
         for &i in &visible {
             tris[i].alive = false;
         }

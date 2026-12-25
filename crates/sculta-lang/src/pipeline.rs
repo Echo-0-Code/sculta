@@ -1068,6 +1068,7 @@ fn is_bare_selector_kw(id: &str) -> bool {
             | "right"
             | "sides"
             | "side"
+            | "normals"
             | "x"
             | "y"
             | "z"
@@ -1169,7 +1170,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
         "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments"],
         "shell" => &["t", "thickness", "wall", "open_top"],
-        "extrude" => &["faces", "dist", "d"],
+        "extrude" => &["faces", "dist", "d", "along"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
         "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "flat" => &[],
@@ -1261,6 +1262,9 @@ struct Parser<'a> {
     join_bytes_left: usize,
     macro_depth: usize,
     macro_calls: usize,
+    /// Macro parameters and comprehension variables bound in `vars` right now, each with the
+    /// value it covers.
+    locals: Vec<(String, Option<Val>)>,
     scene: &'a mut Scene,
     vars: HashMap<String, Val>,
     macros: HashMap<String, MacroDef>,
@@ -1583,6 +1587,10 @@ impl<'a> Parser<'a> {
                     }
                     other => other,
                 };
+                // Only numbers persist across evals: drop the number this name held before.
+                if !matches!(stored_val, Val::Num(_)) {
+                    self.scene.remove_scalar(&name);
+                }
                 self.vars.insert(name, stored_val);
                 return Ok(());
             }
@@ -2152,10 +2160,11 @@ impl<'a> Parser<'a> {
         };
 
         // Moved out, not cloned: a long list under a loop variable's name is not copied per clause.
-        let prev_vars: Vec<(String, Option<Val>)> = var_names
-            .iter()
-            .map(|n| (n.clone(), self.vars.remove(n)))
-            .collect();
+        let locals_mark = self.locals.len();
+        for n in &var_names {
+            let prev = self.vars.remove(n);
+            self.locals.push((n.clone(), prev));
+        }
         let item_count = items.len();
         let eval_res: Result<Vec<Val>, String> = (|| {
             let mut out = Vec::with_capacity(items.len());
@@ -2220,16 +2229,7 @@ impl<'a> Parser<'a> {
             Ok(out)
         })();
 
-        for (name, prev) in prev_vars.into_iter().rev() {
-            match prev {
-                Some(v) => {
-                    self.vars.insert(name, v);
-                }
-                None => {
-                    self.vars.remove(&name);
-                }
-            }
-        }
+        self.unbind_locals(locals_mark);
         self.pos = after_bracket;
         Ok(Val::List(eval_res?))
     }
@@ -2279,6 +2279,21 @@ impl<'a> Parser<'a> {
         Ok((names, saw_comma))
     }
 
+    /// Exchange a local's value in `vars` with the one it covers.
+    fn swap_local(vars: &mut HashMap<String, Val>, (name, covered): &mut (String, Option<Val>)) {
+        let current = vars.remove(name);
+        if let Some(v) = std::mem::replace(covered, current) {
+            vars.insert(name.clone(), v);
+        }
+    }
+
+    /// Drop every local bound since `mark` and bring back the values they covered.
+    fn unbind_locals(&mut self, mark: usize) {
+        for mut local in self.locals.drain(mark..).rev() {
+            Self::swap_local(&mut self.vars, &mut local);
+        }
+    }
+
     fn eval_macro_call(
         &mut self,
         name: &str,
@@ -2320,7 +2335,11 @@ impl<'a> Parser<'a> {
 
         let saved_pos = self.pos;
         self.macro_depth += 1;
-        let mut shadowed: Vec<(String, Option<Val>)> = Vec::with_capacity(mdef.params.len());
+        // The body sees the script's variables, not its caller's parameters or loop variables.
+        let mut callers = std::mem::take(&mut self.locals);
+        for local in callers.iter_mut().rev() {
+            Self::swap_local(&mut self.vars, local);
+        }
 
         let result: Result<Val, String> = (|| {
             for (i, param) in mdef.params.iter().enumerate() {
@@ -2344,7 +2363,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: missing required argument '{}'", param.name));
                 };
                 let old = self.vars.insert(param.name.clone(), val);
-                shadowed.push((param.name.clone(), old));
+                self.locals.push((param.name.clone(), old));
             }
             self.pos = mdef.body_start;
             let val = self.parse_pipe()?;
@@ -2358,16 +2377,11 @@ impl<'a> Parser<'a> {
             Ok(val)
         })();
 
-        for (pname, old) in shadowed.into_iter().rev() {
-            match old {
-                Some(v) => {
-                    self.vars.insert(pname, v);
-                }
-                None => {
-                    self.vars.remove(&pname);
-                }
-            }
+        self.unbind_locals(0);
+        for local in &mut callers {
+            Self::swap_local(&mut self.vars, local);
         }
+        self.locals = callers;
         self.pos = saved_pos;
         self.macro_depth = self.macro_depth.saturating_sub(1);
         result
@@ -4379,6 +4393,71 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// `front` and `back` are selectors for the -y and +y directions, but `sheet` also uses them
+    /// as face tags. Warn when the bare word picks other faces than the tag does (#920).
+    fn warn_shadowed_tag(&mut self, mesh: &PolyMesh, selector: &str, op: &str, line: usize) {
+        for atom in selector.split([',', '(', ')']) {
+            let atom = atom.trim();
+            let atom = atom
+                .strip_prefix("between:")
+                .or_else(|| atom.strip_prefix("on:"))
+                .unwrap_or(atom)
+                .trim()
+                .to_ascii_lowercase();
+            let (tag, dir, sel) = match atom.as_str() {
+                "front" => ("front", "-y", FaceSelector::Front),
+                "back" => ("back", "+y", FaceSelector::Back),
+                _ => continue,
+            };
+            let tagged = FaceSelector::Tag(tag.to_string()).select(mesh);
+            // A part that also has `left`/`right` tags (box, heightfield) uses all these words as
+            // direction labels, so after a rotation the bare word still reads as a direction.
+            if tagged.is_empty()
+                || tagged == sel.select(mesh)
+                || mesh.faces.iter().any(|f| f.has_tag("left") || f.has_tag("right"))
+            {
+                continue;
+            }
+            let part = match self.current_target.as_deref() {
+                Some(part) => format!(" ('{part}')"),
+                None => String::new(),
+            };
+            self.scene.push_warning(format!(
+                "line {line}{part}: {op}(): '{atom}' selects the faces facing {dir}, not the faces tagged \"{tag}\"; write \"tag:{tag}\" for the tagged faces (or \"{dir}\" to silence this)"
+            ));
+        }
+    }
+
+    /// Run [`Self::warn_shadowed_tag`] on the selector argument of a pipe operation, if it has one.
+    fn warn_shadowed_op_selector(
+        &mut self,
+        mesh: &PolyMesh,
+        op_name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        line: usize,
+    ) {
+        let selector = match op_name {
+            "bevel" => kw.get("edges").or_else(|| kw.get("select")).or_else(|| pos.first()),
+            "extrude" | "inset" => kw.get("faces").or_else(|| pos.first()),
+            "mat" | "material" | "color" => kw.get("faces").or_else(|| kw.get("tag")),
+            "vcolor" | "bake_color" => kw.get("faces"),
+            "uv_project" => kw.get("faces").or_else(|| pos.get(1)),
+            "unwrap" | "uv" => kw.get("islands"),
+            _ => None,
+        };
+        let selectors = match selector {
+            Some(Val::List(items)) => items.as_slice(),
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        for selector in selectors {
+            if let Val::Str(selector) = selector {
+                self.warn_shadowed_tag(mesh, selector, op_name, line);
+            }
+        }
+    }
+
     fn apply_pipe_op(
         &mut self,
         mesh: Arc<PolyMesh>,
@@ -4566,6 +4645,7 @@ impl<'a> Parser<'a> {
         kw: HashMap<String, Val>,
         line: usize,
     ) -> Result<(PolyMesh, Option<(bool, bool)>), String> {
+        self.warn_shadowed_op_selector(&mesh, op_name, &pos, &kw, line);
         let (res, events) = sculta_core::boolean::with_tool_nudge_report(|| {
             if is_boolean_op(op_name) {
                 self.apply_boolean_op_certified(mesh, known_certs, op_name, pos, kw, line)
@@ -4804,8 +4884,14 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .ok_or(format!("{ctx}: missing dist"))?
                     .as_num(&ctx)?;
-                sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))
+                let out = match kw.get("along").map(|v| v.as_str(&ctx)).transpose()? {
+                    None => sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id),
+                    Some("normals") => {
+                        sculta_core::ops::extrude_faces_along_normals(&mesh, &sel, dist, op_id)
+                    }
+                    Some(other) => return Err(format!("{ctx}: along must be normals (got '{other}')")),
+                };
+                out.map_err(|e| format!("{ctx}: {e}"))
             }
             "inset" => {
                 let sel_s = kw
@@ -5908,6 +5994,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         join_bytes_left: MAX_JOIN_BYTES,
         macro_depth: 0,
         macro_calls: 0,
+        locals: Vec::new(),
         scene,
         vars,
         macros: HashMap::new(),

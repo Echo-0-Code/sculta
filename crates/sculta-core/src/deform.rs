@@ -253,7 +253,7 @@ fn curved_top_faces(mesh: &PolyMesh, z_max: f64, z_tol: f64) -> std::collections
 /// Offset for a hard corner of two or three planes that moves each of them by exactly
 /// `thickness`, when `current` misses one of them by more than 10%. `None` keeps `current`:
 /// more planes, planes within 25° of each other (facets of a curved surface), or a corner
-/// past the 2.2 miter limit.
+/// sharper than about 11° (a miter over 10).
 fn plane_miter(face_normals: &[Vec3], current: Vec3, thickness: f64) -> Option<Vec3> {
     let mut planes: SmallVec<[Vec3; 4]> = SmallVec::new();
     for &n in face_normals {
@@ -280,7 +280,7 @@ fn plane_miter(face_normals: &[Vec3], current: Vec3, thickness: f64) -> Option<V
         }
         _ => return None,
     };
-    (d.len() <= 2.2 * thickness.abs()).then_some(d)
+    (d.len() <= 10.0 * thickness.abs()).then_some(d)
 }
 
 /// True normal-offset Solidify modifier (angle-weighted vertex pseudonormals + miter clamping).

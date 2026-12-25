@@ -283,7 +283,10 @@ impl ParsedStep {
 
         let item_colors = self.extract_item_colors();
         let mut unique_colors: Vec<StepColor> = Vec::new();
-        for c in item_colors.values() {
+        // Entity-id order, so the reported colour list is stable.
+        let mut color_ids: Vec<usize> = item_colors.keys().copied().collect();
+        color_ids.sort_unstable();
+        for c in color_ids.iter().map(|id| &item_colors[id]) {
             if !unique_colors.iter().any(|u| {
                 u.name == c.name
                     && (u.rgb[0] - c.rgb[0]).abs() < 1e-4
