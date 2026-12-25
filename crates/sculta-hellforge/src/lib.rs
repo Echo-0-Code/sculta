@@ -6,10 +6,12 @@
 //!
 //! See `docs/hellforge.md`.
 
+mod atlas;
+mod copies;
 mod export;
 mod glb;
 mod math;
 mod skeleton;
 
-pub use export::{export, Export, MeshReport, Moved, Options, Report};
+pub use export::{export, AtlasReport, Export, MeshReport, Moved, Options, Report};
 pub use skeleton::{Axes, Joint, Skeleton};
