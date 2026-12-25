@@ -571,3 +571,22 @@ fn curved_step_roundtrips_preserve_topology_and_volume() {
         assert!(drift < 0.02, "{shape}: volume drift {drift}");
     }
 }
+
+#[test]
+fn step_inspect_colour_order_is_stable() {
+    let mut scene = Scene::new();
+    let script = "a = box(1,1,1) | mat(\"red\",color=(1,0,0))\n\
+                  b = box(1,1,1,at=(3,0,0)) | mat(\"green\",color=(0,1,0))\n\
+                  c = box(1,1,1,at=(6,0,0)) | mat(\"blue\",color=(0,0,1))\n";
+    eval_script(&mut scene, Dialect::Pipe, script).unwrap();
+    let step = scene.export_scene_bytes("step").unwrap();
+    let colours = || -> Vec<String> {
+        let summary = inspect_step_bytes(&step).unwrap();
+        summary.colors.into_iter().map(|c| c.name).collect()
+    };
+    let first = colours();
+    assert_eq!(first.len(), 3);
+    for _ in 0..24 {
+        assert_eq!(colours(), first);
+    }
+}
