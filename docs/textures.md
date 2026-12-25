@@ -1,4 +1,58 @@
-# Tiling textures from text recipes
+# Textures
+
+## On a part
+
+```python
+crate = box(1) | mat("crate", texture="wood")
+door = box(1, 0.1, 2, at=(2, 0, 0)) | mat("door", texture="paint", color=(0.55, 0.12, 0.1), seed=2)
+wall = box(3, 0.2, 2) | mat("brick", texture="brick.tcgraph", tile=1.5)
+sign = box(1, 0.05, 1, at=(0, -0.2, 1.4)) | mat("sign", texture="maps/sign", tile=1)
+```
+
+```sh
+sculta eval --scene --out wall.glb wall.sculta
+```
+
+| `mat()` argument | Meaning |
+| --- | --- |
+| `texture` | A [built-in surface](#built-in-surfaces), a `.tcgraph` recipe (below), a folder with `*basecolor.png`, `*normal.png` and `*orm.png` (any of the three), or one PNG or JPEG for the colour. Paths are found the way `load()` finds them |
+| `tile` | Width of one repeat in the scene's unit. Default: what the recipe states, or 1 m |
+| `texture_size` | Width in pixels a recipe is made at. Default: the recipe's own |
+| `seed` | Another surface of the same recipe |
+| `color` | The main colour of a built-in surface, or of a recipe that exposes `red`, `green` and `blue`. Otherwise it is multiplied with the images |
+| `style` | `"retro"`: a recipe's colours only, 64 pixels wide (or `texture_size`) in 16 colours, shown unfiltered |
+
+- Faces without UVs get them from their position, flat along whichever axis they face, so textures are upright on walls and line up between parts. Faces that have UVs (from `unwrap`, `uv_project` or a loaded model) keep them unless `tile` is given.
+- On round sides that projection shows steps where the axis changes. Use `uv_project(project="cylinder")` there.
+- The images are multiplied by `color`, `metallic` and `roughness`. With a texture those start at 1, so `color=` tints and nothing is dimmed by default.
+- A colour image with an alpha channel is cut out where alpha is under 0.5.
+- However many parts use an image, a `.glb` holds it once. `--external-textures`, on `sculta eval` and `sculta-gamedev compile`, saves the images beside the `.glb` instead, so models in one folder that share a texture share its file. Godot imports such files as 2D images at first: open the scene once in the editor, or turn on Mipmaps in their import settings, or they shimmer from afar.
+- Images are as large as the recipe says, often 1024 pixels. `texture_size=512` is a quarter of the download.
+- `sculta render` shows the plain material colour. To see the images, use [`sculta shot`](shot.md) on the `.glb`; normal and roughness maps need its `photoreal` setting.
+- The WebAssembly build and the HTTP server read attached images, but not recipes or built-in surfaces.
+
+## Built-in surfaces
+
+![The ten built-in surfaces](assets/texture-surfaces.jpg)
+
+| Name | Looks like | One repeat |
+| --- | --- | --- |
+| `wood` | Six planks with joints and grain | 1 m |
+| `stone` | A wall of rounded field stones | 2 m |
+| `brick` | Running bond with even joints | 1 m |
+| `metal` | Bare steel with fine scratches | 1 m |
+| `paint` | Painted metal, chipped to the steel | 1 m |
+| `rust` | Rust all over, metal showing in patches | 1 m |
+| `leather` | Pebbled leather | 0.3 m |
+| `cloth` | Plain weave | 0.2 m |
+| `concrete` | Cloudy, with small air holes | 2 m |
+| `ground` | Packed earth with pebbles | 2 m |
+
+`metal`, and the bare parts of `paint` and `rust`, are true metals: they look black in a scene with no sky or reflection probe.
+
+They are simplified on purpose, to sit well beside stylised models, and cook at 512 pixels. For a realistic close-up, a photo texture is better ([side by side](assets/texture-surfaces-vs-photos.jpg); photos from [Poly Haven](https://polyhaven.com), CC0). Their recipes are in [`crates/sculta-texture/surfaces`](../crates/sculta-texture/surfaces) and make good starting points. A folder or file with one of these names needs a path: `texture="./wood"`.
+
+## Recipes from the command line
 
 `sculta-texture` turns a text file into a set of tiling PBR maps. It needs no window, GPU or other program, and the same recipe, size and seed give the same bytes on any number of threads.
 
@@ -9,7 +63,7 @@ sculta-texture cook examples/textures/brick.tcgraph --out brick
 sculta-gamedev compile wall.sculta --out wall.glb --box-uv 2 --texture brick=brick
 ```
 
-The second command puts the maps on every part with `mat("brick")`, repeating every 2 m. Use one folder per material: `--texture` stops when a folder holds two sets.
+The last command puts the maps on every part with `mat("brick")`, repeating every 2 m. Use one folder per material: `--texture` stops when a folder holds two sets.
 
 | File | Recipe output | Contents |
 | --- | --- | --- |
@@ -25,6 +79,7 @@ Only the maps a recipe has outputs for are written. If it has some of the three 
 | `--size <n>` | Width in pixels. Default: the recipe's `size` line, or 512 |
 | `--seed <n>` | Another surface of the same kind |
 | `--set <name>=<value>` | Sets a parameter the recipe exposes, such as `--set rows=12` |
+| `--retro` | Only the colours, 64 pixels wide (or `--size`) in 16 colours |
 | `--name <name>` | Start of the file names. Default: the recipe's file name |
 
 ## Writing a recipe
@@ -47,6 +102,7 @@ Build the height first, then derive colour (`colorize`), normals (`normal`) and 
 - A setting that its node does not have is reported as a warning. The evaluator itself ignores it.
 - To tile, a pattern has to repeat a whole number of times: use whole numbers for `scale`, `rows`, `cols` and the like, and an even number of `rows` for bricks with `offset=0.5`.
 - Radii of blurs and `ao` are in pixels at the recipe's own `size`, and grow with `--size`.
+- `meta tile "2"` states the width of one repeat in metres, which `mat()` uses.
 - `expose <name> <node> <setting> <min> <max>` makes a setting available to `--set`.
 - Images (`bitmap file="..."`) and linked recipes are found from the recipe's own folder.
 

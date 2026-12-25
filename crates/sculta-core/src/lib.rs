@@ -28,6 +28,7 @@ pub mod import;
 pub mod instancing;
 pub mod invariants;
 pub mod math;
+pub mod map_files;
 pub mod mesh;
 pub mod motion;
 pub mod ops;

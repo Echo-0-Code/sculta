@@ -1,19 +1,23 @@
 //! `sculta-texture`: cooks texture recipes to PNG files. See `docs/textures.md`.
 
-use sculta_texture::{node_help, Recipe};
+use sculta_texture::{node_help, Recipe, Surface, SURFACES};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const HELP: &str = "\
 sculta-texture: tiling PBR textures from text recipes
 
-  sculta-texture cook <recipe.tcgraph> --out <folder> [options]
+  sculta-texture cook <recipe.tcgraph or built-in surface> --out <folder> [options]
       Writes <name>_basecolor.png, _normal.png, _orm.png and _height.png, whichever the
       recipe has outputs for. `sculta-gamedev compile --texture <material>=<folder>` reads them.
       --size <n>          Width in pixels (default: the recipe's `size`, or 512)
       --seed <n>          Another surface of the same kind
       --set <name>=<v>    Set a parameter the recipe exposes (repeatable; up to four values: 1,0.5,0)
+      --retro             Only a colour map, 64 pixels wide (or --size) and in 16 colours
       --name <name>       Start of the file names (default: the recipe's file name)
+
+  sculta-texture surfaces
+      Lists the built-in surfaces
 
   sculta-texture nodes [<text>]
       Lists the node kinds whose name or description contains <text>
@@ -27,6 +31,12 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("cook") => cook(&args[1..]),
+        Some("surfaces") => {
+            for s in SURFACES {
+                println!("{:<9} {}", s.name, s.about());
+            }
+            Ok(())
+        }
         Some("nodes") => {
             print!("{}", node_help(args.get(1).map_or("", String::as_str)));
             Ok(())
@@ -45,6 +55,7 @@ fn main() -> ExitCode {
 fn cook(args: &[String]) -> Result<(), String> {
     let (mut recipe, mut out, mut size, mut seed, mut name) = (None, None, None, 0, None);
     let mut sets = Vec::new();
+    let mut retro = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -52,6 +63,7 @@ fn cook(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--size" => size = Some(number(arg, value()?)?),
             "--seed" => seed = number(arg, value()?)?,
+            "--retro" => retro = true,
             "--name" => name = Some(value()?.clone()),
             "--set" => sets.push(value()?),
             flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}'")),
@@ -66,7 +78,10 @@ fn cook(args: &[String]) -> Result<(), String> {
         None => path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
     };
 
-    let mut recipe = Recipe::load(&path)?;
+    let mut recipe = match path.to_str().and_then(Surface::find) {
+        Some(surface) => Recipe::parse(surface.recipe, Path::new(""))?,
+        None => Recipe::load(&path)?,
+    };
     recipe.reseed(seed);
     for set in sets {
         let (key, values) = set
@@ -81,7 +96,7 @@ fn cook(args: &[String]) -> Result<(), String> {
     for warning in recipe.unknown_settings() {
         eprintln!("warning: {warning}");
     }
-    let maps = recipe.cook(size)?;
+    let maps = if retro { recipe.cook_retro(size.unwrap_or(64))? } else { recipe.cook(size)? };
     for note in &maps.notes {
         eprintln!("note: {note}");
     }

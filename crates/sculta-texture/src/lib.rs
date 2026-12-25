@@ -5,6 +5,11 @@
 //! the way glTF and `sculta-gamedev --texture` expect them. The same recipe, size and seed give
 //! the same bytes on every machine and thread count.
 
+mod retro;
+mod surfaces;
+
+pub use surfaces::{Surface, SURFACES};
+
 use craft_material_graph::context::{EvalContext, FileSource, Files};
 use craft_material_graph::graph::{self, Graph, Node};
 use craft_material_graph::png::{self, ColorType};
@@ -58,6 +63,16 @@ impl Use {
 pub struct Recipe {
     graph: Graph,
     dir: PathBuf,
+    access: Access,
+}
+
+/// Which files a recipe may open besides itself.
+#[derive(Debug, Clone, Default)]
+pub enum Access {
+    #[default]
+    Anywhere,
+    /// Only images and fonts inside these folders, and no linked recipes. With no folder: nothing.
+    Within(Vec<PathBuf>),
 }
 
 /// The PNG files of one cooked recipe. A map whose outputs the recipe lacks is `None`.
@@ -78,21 +93,31 @@ pub struct Maps {
 }
 
 /// Files a recipe names are found from the recipe's folder, not from wherever the cook was started.
-struct RecipeFolder(PathBuf);
+struct RecipeFolder(PathBuf, Access);
 
 impl RecipeFolder {
-    fn path(&self, path: &str) -> PathBuf {
-        self.0.join(path.replace('\\', "/"))
+    fn path(&self, path: &str) -> Result<PathBuf, String> {
+        let file = self.0.join(path.replace('\\', "/"));
+        let Access::Within(roots) = &self.1 else {
+            return Ok(file);
+        };
+        let real = file.canonicalize().map_err(|e| e.to_string())?;
+        let inside = |root: &PathBuf| root.canonicalize().is_ok_and(|root| real.starts_with(root));
+        if roots.iter().any(inside) {
+            Ok(real)
+        } else {
+            Err(format!("'{path}' is outside the allowed folders"))
+        }
     }
 }
 
 impl FileSource for RecipeFolder {
     fn read(&self, path: &str) -> Result<Vec<u8>, String> {
-        std::fs::read(self.path(path)).map_err(|e| e.to_string())
+        std::fs::read(self.path(path)?).map_err(|e| e.to_string())
     }
 
     fn stamp(&self, path: &str) -> Option<(u64, u64)> {
-        Files::disk().stamp(self.path(path).to_str()?)
+        Files::disk().stamp(self.path(path).ok()?.to_str()?)
     }
 }
 
@@ -105,9 +130,30 @@ impl Recipe {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Whether the recipe's text alone decides the result: it opens no other file.
+    pub fn is_self_contained(&self) -> bool {
+        fn plain(g: &Graph) -> bool {
+            g.links.is_empty()
+                && g.nodes.values().all(|n| !n.strs.contains_key("file") && !n.strs.contains_key("font"))
+                && g.subgraphs.values().all(plain)
+        }
+        plain(&self.graph)
+    }
+
     /// Parses recipe text whose files and links are relative to `dir`.
     pub fn parse(text: &str, dir: &Path) -> Result<Self, String> {
+        Self::parse_with(text, dir, Access::Anywhere)
+    }
+
+    /// Like [`Self::parse`], for recipes that may not open every file.
+    pub fn parse_with(text: &str, dir: &Path, access: Access) -> Result<Self, String> {
+        fn links(g: &Graph) -> bool {
+            !g.links.is_empty() || g.subgraphs.values().any(links)
+        }
         let mut graph = Graph::parse_unchecked(text).map_err(|e| e.to_string())?;
+        if matches!(access, Access::Within(_)) && links(&graph) {
+            return Err("linked recipes are not available when file access is limited".to_string());
+        }
         let broken = graph.resolve_links(dir);
         if !broken.is_empty() {
             return Err(broken.join("; "));
@@ -116,7 +162,21 @@ impl Recipe {
         Ok(Self {
             graph,
             dir: dir.to_path_buf(),
+            access,
         })
+    }
+
+    /// Width of one repeat in metres, where the recipe states it (`meta tile "2"`).
+    pub fn tile(&self) -> Option<f64> {
+        self.graph.meta.get("tile")?.parse().ok().filter(|t| *t > 0.0)
+    }
+
+    /// Gives the recipe's main colour (display values, 0 to 1), if it exposes `red`, `green` and
+    /// `blue`. Returns whether it does.
+    pub fn set_color(&mut self, rgb: [f32; 3]) -> bool {
+        let names = ["red", "green", "blue"];
+        let exposed = |name: &&str| self.graph.exposed.iter().any(|e| e.label == *name);
+        names.iter().all(exposed) && names.iter().zip(rgb).all(|(name, v)| self.set(name, &[v]).is_ok())
     }
 
     /// Sets a parameter the recipe exposes.
@@ -139,6 +199,15 @@ impl Recipe {
 
     /// Evaluates the recipe `size` pixels wide (its own `size` line, or 512, when `None`).
     pub fn cook(&self, size: Option<usize>) -> Result<Maps, String> {
+        self.cook_with(size, None)
+    }
+
+    /// Only a base colour, averaged down to `width` pixels and 16 colours. Show it unfiltered.
+    pub fn cook_retro(&self, width: usize) -> Result<Maps, String> {
+        self.cook_with(None, Some(width.max(1)))
+    }
+
+    fn cook_with(&self, size: Option<usize>, retro: Option<usize>) -> Result<Maps, String> {
         let mut graph = self.graph.clone();
         let mut maps = Maps::default();
         let mut wanted: Vec<(Use, String)> = Vec::new();
@@ -151,6 +220,9 @@ impl Recipe {
                 None => maps.notes.push(format!("output '{ident}' is not written")),
             }
         }
+        if retro.is_some() {
+            wanted.retain(|(u, _)| *u == Use::BaseColor);
+        }
         if wanted.is_empty() {
             return Err(
                 "no output to write: name one basecolor, normal, ambient_occlusion, roughness, metallic or height"
@@ -160,7 +232,7 @@ impl Recipe {
         graph.keep_outputs(&wanted.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>())?;
 
         let context = EvalContext {
-            files: Files(Arc::new(RecipeFolder(self.dir.clone()))),
+            files: Files(Arc::new(RecipeFolder(self.dir.clone(), self.access.clone()))),
             ..EvalContext::default()
         };
         let images = graph
@@ -173,6 +245,13 @@ impl Recipe {
         maps.width = size.unwrap_or(graph.size);
         maps.height = graph.height_for(maps.width);
         let (w, h) = (maps.width, maps.height);
+        if let Some((width, t)) = retro.zip(get(Use::BaseColor)) {
+            let width = width.min(w);
+            let height = (h * width / w).max(1);
+            (maps.width, maps.height) = (width, height);
+            maps.base_color = Some(png::encode(width, height, &retro::shrink(&t.px, (w, h), (width, height)), 8));
+            return Ok(maps);
+        }
 
         maps.base_color = get(Use::BaseColor).map(|t| png::encode(w, h, &t.px, 8));
         maps.normal = get(Use::Normal).map(|t| {

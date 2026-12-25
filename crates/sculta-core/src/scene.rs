@@ -472,7 +472,7 @@ impl Scene {
         Ok(mesh)
     }
 
-    fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
+    pub(crate) fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
         let target = Path::new(path_or_key);
         if !self.allow_fs_import {
             if let Some(hint) = target.extension().and_then(|s| s.to_str()).and_then(crate::import::step_import_hint) {
@@ -1679,6 +1679,7 @@ impl Scene {
             )));
         }
         let mut certs_stamped = known_certs.is_none();
+        crate::uv_place::fill_tiled_uvs(&mut mesh);
         // One fingerprint pass (or zero when `known_certs` is supplied) answers both certificates.
         let (mut si_ok, mut manifold_ok) = known_certs.unwrap_or_else(|| mesh.certificates());
         let mut inv = MeshInvariants::compute_known(&mesh, manifold_ok);
@@ -2024,6 +2025,7 @@ impl Scene {
                 self.max_faces_per_part
             )));
         }
+        crate::uv_place::fill_tiled_uvs(&mut proto);
         let mut inv = MeshInvariants::compute(&proto);
         if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
             proto.flip_winding();

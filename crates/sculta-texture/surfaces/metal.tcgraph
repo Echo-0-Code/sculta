@@ -1,0 +1,29 @@
+# Bare steel: even, with cloudy wear and fine scratches in the shine.
+format 3
+size 512
+meta tile "1"
+expose red 90 r 0 1
+expose green 90 g 0 1
+expose blue 90 b 0 1
+
+node 1 fbm scale=4 octaves=4 seed=3
+node 2 auto_levels in=@1
+node 3 grunge variant=1 seed=5 quantity=0.25
+node 4 auto_levels in=@3
+node 10 levels in=@2 out_low=0.92 out_high=1
+node 11 levels in=@4 out_low=1 out_high=0.9
+node 12 blend bg=@10 fg=@11 mode="multiply" opacity=1
+node 90 tint in=@12 r=0.66 g=0.67 b=0.69
+
+node 20 levels in=@2 out_low=0.3 out_high=0.42
+node 21 levels in=@4 out_low=0 out_high=0.18
+node 22 blend bg=@20 fg=@21 mode="add" opacity=1
+node 30 levels in=@4 out_low=0.5 out_high=0.42
+node 40 normal in=@30 strength=0.12
+node 50 color r=1 g=1 b=1
+
+output basecolor 90
+output normal 40
+output roughness 22
+output metallic 50
+output height 30

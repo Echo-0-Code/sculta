@@ -178,6 +178,10 @@ pub struct Material {
     /// glTF `occlusionTexture` (R), often the same image as `metallic_roughness_tex`.
     #[serde(skip)]
     pub occlusion_tex: Option<Texture>,
+    /// Model units one repeat of the images covers across and up. Faces of this material that have
+    /// no UVs are box-projected at that size when the part is stored.
+    #[serde(skip)]
+    pub tile: Option<[f64; 2]>,
 }
 
 impl Default for Material {
@@ -197,6 +201,7 @@ impl Default for Material {
             normal_tex: None,
             metallic_roughness_tex: None,
             occlusion_tex: None,
+            tile: None,
         }
     }
 }

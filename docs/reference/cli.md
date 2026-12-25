@@ -54,6 +54,7 @@ Run `sculta spec` for the language reference.
 | `--rig <rig.json>` | Script's own rig | Yes | No | Rig JSON that replaces the rig defined in the script. Pose options draw a PNG; see [Pose, rig and clip rendering](#pose-rig-and-clip-rendering). |
 | `--pose <NAME\|FILE[,..]>`, `--time <T[,..]>`, `--frames <N>`, `--cols <N>`, `--frame-to <rest\|union\|BOX>` | see section | Yes | No | Posed PNG renders (need `--render` / `--out` with a `.png` path). Only `eval` and `render`; rejected by `lint` and `draw`. |
 | `--rigged` | Disabled | Yes | No | `eval` only. Write a skinned `.glb` (implies `--scene`). See [Pose, rig and clip rendering](#pose-rig-and-clip-rendering). |
+| `--external-textures` | Disabled | Yes | No | Save the images of a `.glb` as files beside it, so models that share a [texture](../textures.md) share its file. |
 | `--game-ready` | Disabled | Yes | No | With `--rigged`: join all bound parts into one skinned mesh with one material and one colour atlas. See [Game-ready characters](#game-ready-characters). |
 | `--atlas-size <PX>` | `2048` | Yes | No | Atlas side for `--game-ready`: a power of two from `64` to `2048`, else exit `2`. |
 | `--roughness-map` | Disabled | Yes | No | With `--game-ready`: write a second texture that keeps each part's roughness and metalness. |
@@ -328,7 +329,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | In-script `units("mm")` declaration | Yes | Yes | Portable across every runtime surface. |
 | CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
 | CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. Native also accepts `uv`. |
-| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged`, `--game-ready`, `--bone-names` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
+| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged`, `--game-ready`, `--external-textures`, `--bone-names` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
 | `--profile`, `--no-fs`, `--allow-import-dir` / `--fs-root`, `--max-statements`, `--max-macro-calls`, `--report-disjoint`, `--contact-tolerance` | Yes | No | Native only. The npm CLI rejects these as unknown flags. |
 | `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
 | `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
