@@ -65,6 +65,7 @@ fn print_help() {
          \x20                       [--palette-uv] [--trim-sheet ...] [--quantize] [--tscn] [--manifest] [--jobs N] [--json]\n\
          \x20 sculta-gamedev batch <inputs...> --out-dir <dir> [--jobs N] [--engine ...] [--quantize]\n\
          \x20                       [--bake-maps N] [--tscn] [--manifest] [--qa] [--json]\n\
+         \x20 sculta-gamedev bake-maps <model.sculta|glb> --out <folder> [--high <finer model>] [--maps LIST] [--cage D]\n\
          \x20 sculta-gamedev bake-light <room.sculta|glb> --out <file.glb> [--size N] [--samples N] [--ao S]\n\
          \x20                          [--sun az,el,strength] [--sky r,g,b,strength] [--light x,y,z,power]... [--view x,y,z]...\n\
          \x20 sculta-gamedev lods <input> [--engine ...] [--ratios 0.5,0.25] [--out <file.glb>] [--json]\n\
@@ -763,6 +764,45 @@ fn run_compile(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+const BAKE_MAPS_USAGE: &str = "usage: sculta-gamedev bake-maps <model.sculta|glb> --out <folder>
+  [--high <finer.sculta|glb>] [--maps ao,curvature,thickness,position,normal_world,normal,height]
+  [--part name]... [--size 1024] [--samples 1|2|4|8] [--cage distance] [--padding 16] [--name file_name_start]";
+
+fn bake_maps_command(args: &[String]) -> Result<(), String> {
+    let input = Path::new(args.first().ok_or(BAKE_MAPS_USAGE)?);
+    let mut opts = sculta_gamedev::maps::MapOptions::default();
+    let (mut out, mut high, mut name) = (None, None, None);
+    for pair in args[1..].chunks(2) {
+        let [flag, value] = pair else { return Err(format!("{} needs a value", pair[0])) };
+        let whole = || value.parse::<u32>().map_err(|_| format!("{flag} needs a whole number, got '{value}'"));
+        match flag.as_str() {
+            "--out" | "-o" => out = Some(PathBuf::from(value)),
+            "--high" => high = Some(PathBuf::from(value)),
+            "--name" => name = Some(value.clone()),
+            "--maps" => opts.maps = value.split(',').map(|m| m.trim().to_string()).collect(),
+            "--part" => opts.parts.push(value.clone()),
+            "--size" => opts.size = whole()?,
+            "--samples" => opts.samples = whole()?,
+            "--padding" => opts.padding = whole()?,
+            "--cage" => opts.cage = Some(value.parse().map_err(|_| format!("--cage needs a number, got '{value}'"))?),
+            other => return Err(format!("unknown option '{other}'\n{BAKE_MAPS_USAGE}")),
+        }
+    }
+    let out = out.ok_or("bake-maps needs --out <folder>")?;
+    let name = name.unwrap_or_else(|| input.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let load = |path: &Path| sculta_gamedev::load_game_path(path).map_err(|e| format!("{}: {e}", path.display()));
+    let started = std::time::Instant::now();
+    let (low, high) = (load(input)?, high.as_deref().map(load).transpose()?);
+    let baked = sculta_gamedev::maps::bake_maps(&low, high.as_ref(), &opts).map_err(|e| e.to_string())?;
+    for note in &baked.notes {
+        eprintln!("NOTE: {note}");
+    }
+    sculta_gamedev::maps::write_maps(&baked, &out, &name).map_err(|e| e.to_string())?;
+    let list: Vec<&str> = baked.maps.iter().map(|m| m.0).collect();
+    println!("BAKED {name} {0}x{0} -> {1} ({2}) in {3:.1}s", opts.size, out.display(), list.join(", "), started.elapsed().as_secs_f64());
+    Ok(())
+}
+
 const BAKE_LIGHT_USAGE: &str = "usage: sculta-gamedev bake-light <room.sculta|glb> --out <file.glb>
   [--size 1024] [--samples 64] [--bounces 4] [--ao 0.5] [--ao-distance 1]
   [--sun azimuth,elevation,strength] [--sun-color r,g,b] [--sky r,g,b,strength]
@@ -1291,6 +1331,13 @@ fn main() -> ExitCode {
         "lods" => run_lods(&args[1..]),
         "collider" => run_collider(&args[1..]),
         "rigged" => run_rigged(&args[1..]),
+        "bake-maps" => match bake_maps_command(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        },
         "bake-light" => run_bake_light(&args[1..]),
         "batch" => run_batch(&args[1..]),
         "split" => run_split(&args[1..]),

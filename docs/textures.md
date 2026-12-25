@@ -107,3 +107,35 @@ Build the height first, then derive colour (`colorize`), normals (`normal`) and 
 - Images (`bitmap file="..."`) and linked recipes are found from the recipe's own folder.
 
 The full format, with subgraphs and per-pixel functions, is in [`vendor/craft-material-graph/docs/format.md`](../vendor/craft-material-graph/docs/format.md). The evaluator comes from [craft-libs](https://github.com/storytold/craft-libs), MIT OR Apache-2.0.
+
+## Maps of a model's shape
+
+`sculta-gamedev bake-maps` ray-traces a model and writes what its shape says about each point of its texture. Wear belongs on the edges, dirt in the corners, dust on top.
+
+```sh
+sculta-gamedev bake-maps crate.sculta --out maps
+sculta-gamedev bake-maps crate.sculta --high crate_fine.sculta --out maps
+```
+
+| Map | File | What it holds |
+| --- | --- | --- |
+| `ao` | `crate_ao.png` | how open the point is: corners are dark |
+| `curvature` | `crate_curvature.png` | grey is flat, light an outer edge, dark an inner one |
+| `thickness` | `crate_thickness.png` | how thick the model is there: thin is dark |
+| `position` | `crate_position.png` | the place in the model's bounds, Y up, 16 bits |
+| `normal_world` | `crate_normal_world.png` | the way the surface faces, Y up, 16 bits |
+| `normal` | `crate_normal.png` | the finer model's detail as a normal map, green up (Godot) |
+| `height` | `crate_height.png` | how far the finer model is from this one, 16 bits |
+
+![A low-poly prop, the same with the baked normal map, and the finer model](assets/bake-maps-godot.png)
+
+*In Godot: the low-poly prop, the same prop with the baked `normal` map, and the finer model it came from.*
+
+- The model needs its own place in the texture for every face, so finish it with `| unwrap()`. Faces that share space are reported. A material with `tile` repeats its UVs and cannot be baked.
+- `normal` and `height` need the finer model, `--high`. It needs no UVs, but must stand in the same place.
+- `--maps ao,curvature` picks maps. `--size` is 1024, `--samples 2` or `4` smooths the edges and takes 4 or 16 times as long.
+- The distance to the finer model is found by itself. If detail is cut off or a neighbour shows up in the wrong place, set it with `--cage 0.05`, in the model's unit.
+- Parts already built into another one are left out. `--part name` picks parts.
+- The same model gives the same files each time.
+
+This is not the bake of `compile`, which is quicker and coarser, nor `bake-light`, which bakes the light of a room.

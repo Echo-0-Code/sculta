@@ -1,0 +1,32 @@
+# Written for this copy: the original workspace, cut down to the crates kept here. See README.md.
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/texel", "crates/geom", "crates/bake"]
+
+[workspace.package]
+version = "0.7.4"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+texturecraft-core = { path = "crates/core" }
+texturecraft-texel = { path = "crates/texel" }
+texturecraft-geom = { path = "crates/geom" }
+texturecraft-bake = { path = "crates/bake" }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+glam = { version = "0.30", features = ["serde", "bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+rayon = "1"
+mikktspace = { version = "0.3", default-features = false, features = ["glam"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+needless_range_loop = "allow"
+field_reassign_with_default = "allow"
