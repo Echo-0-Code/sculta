@@ -443,6 +443,8 @@ dependencies = [
 name = "sculta-hellforge"
 version = "0.1.0"
 dependencies = [
+ "image",
+ "rayon",
  "sculta-core",
  "sculta-gamedev",
  "sculta-lang",

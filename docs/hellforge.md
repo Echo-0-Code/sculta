@@ -49,7 +49,7 @@ To give a joint another transform, for example a scale of 0.001 to hide what the
 ## The model file
 
 - One node per joint, and under it at most one mesh node: `mesh_<joint>`, or `body` for the joint given with `--body`.
-- One material, `m_weapon` unless `--material` says otherwise, and no images.
+- One material, `m_weapon` unless `--material` says otherwise, and no images inside. `--textures` writes them next to the model.
 - UV set 0 is one atlas over all parts, with 4 pixels between islands. See below.
 - UV set 1 is the same layout, scaled per island to 1 unit per metre for tiling detail.
 - UV set 2 is (2, 2) everywhere. The weapon material draws decals inside 0..1 only.
@@ -63,6 +63,34 @@ To give a joint another transform, for example a scale of 0.001 to hide what the
 - Shared pieces show the same baked shadow and wear.
 - `--atlas-size` takes a power of two from 64 to 8192.
 - `atlas` in the report has the share of the texture in use (`fill`), the number of islands, the pieces on a shared patch (`shared_copies`) and `pixels_per_metre`.
+
+## The textures
+
+With `--textures`, `export` also writes these files next to `gun.glb`. Their side is `--atlas-size`; at 2048, a gun of 6,000 triangles takes about a minute on four cores.
+
+| File | Holds |
+|---|---|
+| `gun_data.png` | red and green: normals of the fine relief, red turned round (255 - x); blue: occlusion; alpha: wear mask |
+| `gun_zones_0.png`, `gun_zones_1.png` | which row of the colour table a place uses: rows 0 to 3 and 4 to 7, one channel each, at half the size |
+| `gun_lut_rows.json` | colours of the zones: row, column, `#RRGGBB` |
+
+The name of a material picks the zone. An ending after `_` makes a material of its own in the same zone, for example `gold_letters`. Every part needs a zone; the colour given to `mat(...)` is not used.
+
+| Zone | Row | Surface |
+|---|---|---|
+| `metal` | 6 | brushed; the only row that turns to bright steel |
+| `gold`, `blue` | 5, 4 | painted accents; they wear little and stay light in crevices |
+| `glow` | 2 | lit parts, without dirt |
+| `poly` | 3 | stippled polymer |
+| `body` | 1 | paint that chips |
+
+- The wear mask is level on flat faces (110 for metal, 128 for the others). Edges, chips and scratches lie above, crevices and grime below. The weapon shader turns that into chipped paint, bare steel and dirt.
+- Edges are looked for among the parts of one joint, shadows among all parts, 25 mm far.
+- Scratches and chips are cut into the normals too.
+- Equal pieces on one patch show the bake of the first of them in the script.
+- Gaps between islands are filled with the nearest surface.
+- `textures` in the report has the share of each zone and the spread of the wear mask (1, 5, 50, 95 and 99 %).
+- The same script gives the same textures.
 
 ## Tests
 

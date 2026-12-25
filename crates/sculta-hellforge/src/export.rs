@@ -2,12 +2,14 @@
 
 use crate::atlas;
 use crate::glb::{index, read, split, Writer};
+use crate::bake::{bake, Part, TextureReport, Textures};
 use crate::math::{apply, cross, determinant, distance, dot, inverse, mul, sub, Mat4, Trs, IDENTITY};
 use crate::skeleton::{check_names, Skeleton};
 use sculta_core::{Scene, MAX_ATLAS_SIZE};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// A script bone further from its joint than this is reported, in metres.
 const MOVED: f64 = 1e-4;
@@ -24,11 +26,13 @@ pub struct Options {
     pub body: Option<String>,
     /// Side of the texture the atlas is laid out for, in pixels; sets the gap between islands.
     pub atlas_size: u32,
+    /// Bake the textures too. Every material must be named after a zone then.
+    pub textures: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { material: "m_weapon".into(), body: None, atlas_size: MAX_ATLAS_SIZE }
+        Self { material: "m_weapon".into(), body: None, atlas_size: MAX_ATLAS_SIZE, textures: false }
     }
 }
 
@@ -66,6 +70,8 @@ pub struct Report {
     pub moved: Vec<Moved>,
     pub meshes: Vec<MeshReport>,
     pub atlas: AtlasReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub textures: Option<TextureReport>,
     /// Animation clips of the script; this format has none.
     pub clips_left_out: usize,
 }
@@ -73,6 +79,7 @@ pub struct Report {
 #[derive(Debug, Clone)]
 pub struct Export {
     pub glb: Vec<u8>,
+    pub textures: Option<Textures>,
     pub report: Report,
 }
 
@@ -83,9 +90,15 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
         return Err(format!("part '{part}' is bound to several bones; a moving part here follows one joint"));
     }
     let mut atlas = AtlasReport::default();
+    let mut laid = Vec::new();
+    let metres = scene.unit.meters_per_unit();
     let rigged = scene
         .export_rigged_glb_unwrapped(&scene.rig, &mut |parts| {
-            atlas = atlas::unwrap(parts, options.atlas_size, scene.unit.meters_per_unit())?;
+            let (report, own_patch) = atlas::unwrap(parts, options.atlas_size, metres)?;
+            atlas = report;
+            if options.textures {
+                laid = parts.iter().zip(own_patch).map(|((name, mesh), own)| (name.to_string(), Arc::clone(mesh), own)).collect();
+            }
             Ok(())
         })
         .map_err(|e| e.to_string())?;
@@ -135,7 +148,22 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
         "meshes": meshes,
         "materials": [{"name": options.material}],
     }))?;
-    Ok(Export { glb, report })
+    let mut textures = None;
+    if options.textures {
+        let parts: Vec<Part> = laid
+            .iter()
+            .map(|(name, mesh, own_patch)| Part {
+                name,
+                mesh,
+                own_patch,
+                joint: scene.rig.bind.get(name).and_then(|b| b.bones().first()).map_or("", String::as_str),
+            })
+            .collect();
+        let (images, spread) = bake(&parts, options.atlas_size, metres)?;
+        textures = Some(images);
+        report.textures = Some(spread);
+    }
+    Ok(Export { glb, textures, report })
 }
 
 fn joint_node(name: &str, local: &Trs) -> Map<String, Value> {

@@ -34,6 +34,20 @@ fn export_writes_the_model_and_prints_a_report() {
 }
 
 #[test]
+fn textures_are_written_next_to_the_model() {
+    let dir = folder("textures");
+    std::fs::write(dir.join("gun.sculta"), format!("{MODEL}hull = hull | mat(\"metal\", color=(0, 0, 0))\n")).expect("script");
+    let at = |f: &str| dir.join(f).display().to_string();
+    let args = ["export", &at("gun.sculta"), "--skeleton", &at("joints.gltf"), "--out", &at("gun.glb"), "--atlas-size", "64", "--textures"];
+    let out = hellforge(&args);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for (file, start) in [("gun_data.png", "PNG"), ("gun_zones_0.png", "PNG"), ("gun_zones_1.png", "PNG"), ("gun_lut_rows.json", "{")] {
+        let data = std::fs::read(dir.join(file)).expect(file);
+        assert!(String::from_utf8_lossy(&data[..4]).contains(start), "{file}");
+    }
+}
+
+#[test]
 fn joints_prints_bone_lines() {
     let dir = folder("joints");
     let out = hellforge(&["joints", &dir.join("joints.gltf").display().to_string()]);

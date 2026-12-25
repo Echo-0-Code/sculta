@@ -7,6 +7,8 @@ description = "Opt-in exporter for HellForge models: moving parts as rigid meshe
 license = "GPL-3.0-or-later"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1"
 sculta-core = { path = "../sculta-core" }
 sculta-gamedev = { path = "../sculta-gamedev" }
 sculta-lang = { path = "../sculta-lang" }

@@ -15,6 +15,8 @@ USAGE:
       --body <joint>        Name the mesh of this joint `body` (the others are `mesh_<joint>`)
       --material <name>     Name of the one material (default: m_weapon)
       --atlas-size <px>     Texture side the UV atlas is laid out for (default: 2048)
+      --textures            Bake the textures too, next to the model: <file>_data.png (relief, shadow,
+                            wear), <file>_zones_0.png, <file>_zones_1.png and <file>_lut_rows.json
       --root <joint>        First joint to read (default: `root` in a .gltf, every node in a .glb)
       --axes z-up|y-up      Axes of the skeleton file (default: z-up for a .gltf, y-up for a .glb)
   sculta-hellforge joints <file.gltf|glb> [--root <joint>] [--axes z-up|y-up]
@@ -80,6 +82,7 @@ fn parse(args: &[String], exporting: bool) -> Result<Args, Stop> {
             "--out" | "-o" if exporting => out.out = Some(value()?),
             "--body" if exporting => out.options.body = Some(value()?),
             "--material" if exporting => out.options.material = value()?,
+            "--textures" if exporting => out.options.textures = true,
             "--atlas-size" if exporting => {
                 let text = value()?;
                 out.options.atlas_size =
@@ -90,6 +93,10 @@ fn parse(args: &[String], exporting: bool) -> Result<Args, Stop> {
         }
     }
     Ok(out)
+}
+
+fn write(path: &str, data: &[u8]) -> Result<(), Stop> {
+    std::fs::write(path, data).map_err(|e| Stop::Failed(format!("write {path}: {e}")))
 }
 
 fn read(path: &str) -> Result<Vec<u8>, Stop> {
@@ -115,7 +122,14 @@ fn run_export(args: Args) -> Result<(), Stop> {
     let mut scene = Scene::new();
     eval_script_typed(&mut scene, Dialect::Pipe, &script).map_err(|e| Stop::Failed(format!("{input}: {e}")))?;
     let done = export(&scene, &joints, &args.options).map_err(Stop::Failed)?;
-    std::fs::write(out, &done.glb).map_err(|e| Stop::Failed(format!("write {out}: {e}")))?;
+    write(out, &done.glb)?;
+    if let Some(textures) = &done.textures {
+        let stem = out.strip_suffix(".glb").unwrap_or(out);
+        write(&format!("{stem}_data.png"), &textures.base_data)?;
+        write(&format!("{stem}_zones_0.png"), &textures.zones[0])?;
+        write(&format!("{stem}_zones_1.png"), &textures.zones[1])?;
+        write(&format!("{stem}_lut_rows.json"), textures.lut_rows.as_bytes())?;
+    }
     let report = serde_json::to_string_pretty(&done.report).map_err(|e| Stop::Failed(e.to_string()))?;
     println!("{report}");
     Ok(())

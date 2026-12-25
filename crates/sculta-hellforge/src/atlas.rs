@@ -26,7 +26,10 @@ struct Loose {
 }
 
 /// Lay out `parts` on a texture of `size` pixels. Lengths are in units of `metres`.
-pub fn unwrap(parts: &mut [(&str, &mut Arc<PolyMesh>)], size: u32, metres: f64) -> Result<AtlasReport, String> {
+///
+/// Also returns, per part and face, whether the face made its patch. The others lie on the patch
+/// of an equal piece.
+pub fn unwrap(parts: &mut [(&str, &mut Arc<PolyMesh>)], size: u32, metres: f64) -> Result<(AtlasReport, Vec<Vec<bool>>), String> {
     if !size.is_power_of_two() || !(64..=8192).contains(&size) {
         return Err(format!("the atlas size must be a power of two from 64 to 8192, not {size}"));
     }
@@ -62,9 +65,11 @@ pub fn unwrap(parts: &mut [(&str, &mut Arc<PolyMesh>)], size: u32, metres: f64) 
     let (sheet, first_faces) = sheet(&patches);
     let (uvs, mut report) = lay_flat(sheet, size, metres)?;
     let mut meshes: Vec<PolyMesh> = parts.iter().map(|(_, mesh)| (***mesh).clone()).collect();
+    let mut own_patch: Vec<Vec<bool>> = meshes.iter().map(|m| vec![false; m.faces.len()]).collect();
     for piece in &loose {
         let patch = &uvs[first_faces[piece.patch]..];
         for (i, &f) in piece.faces.iter().enumerate() {
+            own_patch[piece.part][f] = piece.on.is_none();
             meshes[piece.part].faces[f].uvs = match &piece.on {
                 None => patch[i].clone(),
                 Some(on) => on[i].1.iter().map(|&corner| patch[on[i].0][corner]).collect(),
@@ -75,7 +80,7 @@ pub fn unwrap(parts: &mut [(&str, &mut Arc<PolyMesh>)], size: u32, metres: f64) 
     for ((_, part), mesh) in parts.iter_mut().zip(meshes) {
         **part = Arc::new(mesh);
     }
-    Ok(report)
+    Ok((report, own_patch))
 }
 
 /// All patches as one mesh, and the first face of each.
