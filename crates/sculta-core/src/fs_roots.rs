@@ -12,8 +12,9 @@ pub const ROOT_ENV: &str = "SCULTA_MCP_ROOT";
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
-/// Resolve symlinks (including dangling links) on the path and its ancestors, then collapse
-/// `.` and `..` in the part of the path that does not exist yet.
+/// Resolve symlinks (including dangling links) on the path and its ancestors. A `..` that
+/// follows a folder which does not exist yet is an error: once a writer creates that folder,
+/// the `..` can lead through a link that was never resolved.
 pub fn canonical_path(p: &Path) -> Result<PathBuf, String> {
     let mut abs = if p.is_absolute() {
         p.to_path_buf()
@@ -29,7 +30,7 @@ pub fn canonical_path(p: &Path) -> Result<PathBuf, String> {
                 for part in tail.iter().rev() {
                     out.push(part);
                 }
-                return Ok(normalize_lexically(&out));
+                return Ok(out);
             }
             if let Ok(meta) = std::fs::symlink_metadata(cur) {
                 if meta.file_type().is_symlink() {
@@ -43,7 +44,7 @@ pub fn canonical_path(p: &Path) -> Result<PathBuf, String> {
                     for part in tail.iter().rev() {
                         next.push(part);
                     }
-                    break normalize_lexically(&next);
+                    break next;
                 }
             }
             match (cur.parent(), cur.components().next_back()) {
@@ -51,9 +52,11 @@ pub fn canonical_path(p: &Path) -> Result<PathBuf, String> {
                     tail.push(name.to_os_string());
                     cur = parent;
                 }
-                (Some(parent), Some(Component::ParentDir)) => {
-                    tail.push(std::ffi::OsString::from(".."));
-                    cur = parent;
+                (_, Some(Component::ParentDir)) => {
+                    return Err(format!(
+                        "path '{}' cannot use '..' across a non-existent directory",
+                        p.display()
+                    ));
                 }
                 (Some(parent), Some(Component::CurDir)) => {
                     cur = parent;
@@ -69,7 +72,7 @@ pub fn canonical_path(p: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-/// Collapse `.` and `..` that remain in the not-yet-existing tail of a path.
+/// Collapse `.` and `..` lexically, without looking at the file system.
 pub fn normalize_lexically(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in p.components() {
@@ -171,6 +174,39 @@ pub fn check_inside_roots(roots: &[PathBuf], p: &str, what: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dotdot_after_a_missing_folder_cannot_leave_the_root() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("sculta_fs_roots_dotdot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        symlink(outside.join("new.stl"), root.join("dangling.stl")).unwrap();
+        // `..` in a dangling link's target applies after `hop` is followed.
+        symlink(outside.join("sub"), root.join("hop")).unwrap();
+        symlink("hop/../new.stl", root.join("indirect.stl")).unwrap();
+        let roots = vec![canonical_path(&root).unwrap()];
+
+        for escape in [
+            "missing/../link/escaped.stl",
+            "missing/../dangling.stl",
+            "link/missing/../../root/ok.stl",
+            "indirect.stl",
+        ] {
+            let path = root.join(escape);
+            let checked = check_inside_roots(&roots, path.to_str().unwrap(), "output path");
+            assert!(checked.is_err(), "{escape} was allowed");
+        }
+        let new_folder = root.join("made/later/ok.stl");
+        check_inside_roots(&roots, new_folder.to_str().unwrap(), "output path").unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn mcp_root_args_reject_unknown_flags() {
