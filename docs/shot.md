@@ -284,6 +284,24 @@ sculta shot examples/concrete_stairs/shot.json -o stairs_%04d.png   # add --draf
   {"from": "textures/Concrete028", "size": 2.3, "tint": [7.1, 7.7, 8.4]}]}}
 ```
 
+### People, hair, skin and eyes
+
+All of it is opt-in, inside `photoreal`; shots without these keys render exactly as before.
+
+| Key | Effect |
+|---|---|
+| `humans[]` | People made from [MakeHuman](http://www.makehumancommunity.org)'s files (CC0; Sculta has none of its code). `assets` is the folder that `tools/makehuman/fetch.sh FOLDER` fills (about 420 MB). `gender` 0 (woman) to 1 (man), `age` 18 to 90, `weight`, `muscle`, `height`, `proportions` (0..1), `ancestry`, `targets` (any MakeHuman shape; those in `expression/` stretch the skin), `clothes`, `skin`, `pose` (turns of bones in degrees), `arms` and `legs` (how far they stand off), `hair`, `eyes`, `brows`, `lashes`. They stand at the origin of their `group`, facing -Y, and hold one pose for the whole shot. |
+| `hair[]` | Strands on every part whose name starts with `part`: `count`, `length`, `width`, `comb`, `lift`, `fall`, `volume`, `lock` and `gather` (locks), `curl` and `turn`, `frizz`, `stray`; colour by `melanin` and `redness`, or `color`. `where` limits it to ellipsoids. |
+| `skin.MATERIAL` | Light wanders under this material (`scatter`, metres for red, green and blue), below skin (`roughness`) and a film of oil (`oil`, `oil_roughness`). `pores` stretch and flatten as the part is posed; `wrinkles` come up where it is squeezed. `flush` and `freckles` colour it. |
+| `eyes[]` | Layered eyes on ball-shaped parts named `part`: a cornea that bends light, an iris behind it, the white with `veins`, and a line of `tears`. `forward` or a keyed `target` to look at, keyed `pupil`, `iris` and `inner` colours. |
+
+`examples/stair_portrait` puts a woman in the concrete stairwell. Prepare `examples/concrete_stairs` as above first, then:
+
+```bash
+tools/makehuman/fetch.sh examples/stair_portrait/makehuman
+sculta shot examples/stair_portrait/shot.json -o portrait_%04d.png
+```
+
 What gives light:
 
 - **Sky**: `world.daylight`, a `.hdr` picture, or a plain colour. `world.ambient` is ignored, as real bounces take its place. `ao` still darkens contacts, on top of the traced light.
