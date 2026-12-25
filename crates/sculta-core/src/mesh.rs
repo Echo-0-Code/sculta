@@ -1246,7 +1246,7 @@ impl PolyMesh {
 
     /// Register a PBR material on this mesh (deduplicating by name/params) and return its material slot index.
     pub fn add_material(&mut self, mat: Material) -> u16 {
-        if let Some(pos) = self.materials.iter().position(|m| m == &mat) {
+        if let Some(pos) = self.materials.iter_mut().position(|m| m.merge(&mat)) {
             return pos as u16;
         }
         let idx = self.materials.len() as u16;
@@ -1588,6 +1588,7 @@ impl PolyMesh {
         for s in &mut self.surfaces {
             *s = s.translated(delta);
         }
+        self.move_marks(|p| p + delta);
         if let Some(ref mut meta) = self.render_meta {
             if let Some(TangentMode::Radial { origin, axis }) = meta.tangent_mode {
                 meta.tangent_mode = Some(TangentMode::Radial {
@@ -1610,6 +1611,7 @@ impl PolyMesh {
             v.y *= s.y;
             v.z *= s.z;
         }
+        self.move_marks(|p| Vec3::new(p.x * s.x, p.y * s.y, p.z * s.z));
         if !self.surfaces.is_empty() {
             let mut valid = Vec::with_capacity(self.surfaces.len());
             for surf in &mut self.surfaces {
@@ -1670,6 +1672,7 @@ impl PolyMesh {
         for s in &mut self.surfaces {
             *s = s.rotated_mat3(&m);
         }
+        self.move_marks(|p| p.mul_mat3(&m));
         if let Some(ref mut meta) = self.render_meta {
             if let Some(TangentMode::Radial { origin, axis }) = meta.tangent_mode {
                 let rot_ax = axis.mul_mat3(&m);

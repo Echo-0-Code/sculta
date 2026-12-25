@@ -148,19 +148,17 @@ pub struct PaintSpec {
 }
 
 /// Frame of the paint plane: (u, v, dir), all unit.
-fn frame(spec: &PaintSpec) -> Result<(Vec3, Vec3, Vec3), String> {
-    let dir = spec.dir;
+fn frame(dir: Vec3, mut up: Vec3, rot_deg: f64) -> Result<(Vec3, Vec3, Vec3), String> {
     if ![dir.x, dir.y, dir.z].iter().all(|v| v.is_finite()) || dir.len_sq() <= 1e-18 {
         return Err("paint: dir must be a non-zero direction".into());
     }
     let dir = dir.normalized();
-    let mut up = spec.up;
     if up.cross(dir).len_sq() < 1e-8 {
         up = if dir.z.abs() > 0.9 { Vec3::Y } else { Vec3::Z };
     }
     let u0 = dir.cross(up).normalized();
     let v0 = u0.cross(dir).normalized();
-    let (s, c) = spec.rot_deg.to_radians().sin_cos();
+    let (s, c) = rot_deg.to_radians().sin_cos();
     Ok((u0 * c + v0 * s, v0 * c - u0 * s, dir))
 }
 
@@ -200,6 +198,28 @@ fn first_hit(mesh: &PolyMesh, o: Vec3, d: Vec3) -> Option<f64> {
     best
 }
 
+/// Where the line through `at` along `dir` first meets the front of the mesh.
+fn surface_point(mesh: &PolyMesh, at: Vec3, dir: Vec3) -> Result<Vec3, String> {
+    let diag = mesh.aabb().size().len().max(1e-6);
+    let origin = at - dir * (2.0 * diag + (at - mesh.aabb().center()).len());
+    let t = first_hit(mesh, origin, dir).ok_or_else(|| {
+        format!(
+            "paint: nothing to paint: the line through at=({:.3}, {:.3}, {:.3}) along dir misses the mesh's front",
+            at.x, at.y, at.z
+        )
+    })?;
+    Ok(origin + dir * t)
+}
+
+/// The same point with the directions right, up and out from the surface, for who looks along `dir`.
+pub(crate) fn surface_frame(mesh: &PolyMesh, at: Vec3, dir: Vec3, up: Vec3, rot_deg: f64) -> Result<(Vec3, [Vec3; 3]), String> {
+    if ![at.x, at.y, at.z, up.x, up.y, up.z, rot_deg].iter().all(|v| v.is_finite()) || mesh.faces.is_empty() {
+        return Err("at, up and rot must be finite, and the part not empty".into());
+    }
+    let (right, up, dir) = frame(dir, up, rot_deg)?;
+    Ok((surface_point(mesh, at, dir)?, [right, up, -dir]))
+}
+
 fn vertex_normals(mesh: &PolyMesh) -> Vec<Vec3> {
     let mut n = vec![Vec3::ZERO; mesh.verts.len()];
     for fi in 0..mesh.faces.len() {
@@ -220,16 +240,9 @@ pub fn paint(mesh: &PolyMesh, spec: &PaintSpec, op_id: u32) -> Result<(PolyMesh,
     if mesh.faces.is_empty() {
         return Err("paint: empty mesh".into());
     }
-    let (u_ax, v_ax, dir) = frame(spec)?;
+    let (u_ax, v_ax, dir) = frame(spec.dir, spec.up, spec.rot_deg)?;
     let diag = mesh.aabb().size().len().max(1e-6);
-    let origin = spec.at - dir * (2.0 * diag + (spec.at - mesh.aabb().center()).len());
-    let hit_t = first_hit(mesh, origin, dir).ok_or_else(|| {
-        format!(
-            "paint: nothing to paint: the line through at=({:.3}, {:.3}, {:.3}) along dir misses the mesh's front",
-            spec.at.x, spec.at.y, spec.at.z
-        )
-    })?;
-    let hit = origin + dir * hit_t;
+    let hit = surface_point(mesh, spec.at, dir)?;
     let extent = spec.shape.extent();
     let window = extent.max(diag * 0.01);
     const OUT: f64 = 1e30;

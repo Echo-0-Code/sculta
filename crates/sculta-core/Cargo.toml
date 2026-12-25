@@ -17,6 +17,10 @@ texturecraft-compose = { path = "../../vendor/texturecraft/crates/compose", opti
 texturecraft-core = { path = "../../vendor/texturecraft/crates/core", optional = true }
 texturecraft-geom = { path = "../../vendor/texturecraft/crates/geom", optional = true }
 texturecraft-texel = { path = "../../vendor/texturecraft/crates/texel", optional = true }
+harfrust = { version = "0.12", optional = true }
+skrifa = { version = "0.44", default-features = false, features = ["std"], optional = true }
+epaint_default_fonts = { version = "0.38", optional = true }
+rayon = { version = "1", optional = true }
 
 [features]
 # Read the images of textured parts for a game-ready atlas. Off for the WebAssembly build.
@@ -31,6 +35,10 @@ layers = [
     "dep:texturecraft-core",
     "dep:texturecraft-geom",
     "dep:texturecraft-texel",
+    "dep:harfrust",
+    "dep:skrifa",
+    "dep:epaint_default_fonts",
+    "dep:rayon",
 ]
 
 [lints]

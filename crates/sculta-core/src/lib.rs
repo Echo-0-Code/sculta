@@ -31,6 +31,11 @@ pub mod invariants;
 mod layer_bake;
 mod layer_presets;
 pub mod layers;
+#[cfg(feature = "layers")]
+mod lettering;
+#[cfg(feature = "layers")]
+mod mark_bake;
+pub mod marks;
 pub mod math;
 pub mod map_files;
 pub mod mesh;

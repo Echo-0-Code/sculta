@@ -87,6 +87,35 @@ Good to know:
 - A part takes a few seconds. The same script gives the same file each time.
 - The mask and material tables come from [TextureCraft](https://github.com/storytold/texturecraft), as does the code that applies them. Sculta keeps it in `vendor/texturecraft`.
 
+## Logos, lettering and lines
+
+These put a picture, a text or a stripe into the texture. The part gets no new faces.
+
+```python
+crate = box(1) | bevel(all, 0.03) | mat("crate", texture="wood") | unwrap()
+crate = crate | lettering("FRAGILE\nThis side up", at=(0, -0.5, 0.25), size=0.1)
+crate = crate | decal("logo.png", at=(0, -0.5, -0.15), size=0.5) | mask("paint_chips", invert=true)
+crate = crate | line([(0.42, -0.5, -0.5), (0.42, -0.5, 0.5), (0.42, 0.5, 0.5)], width=0.04, color=(0.75, 0.08, 0.06))
+```
+
+![Logo, lettering and lines in Godot](assets/marks-godot.jpg)
+
+- **`decal(image, at=, dir=, up=, rot=, size=, depth=)`** puts on a PNG or JPEG, transparency included. `size=0.5` is its longest side, `size=(w, h)` stretches it. `anchor="label"` takes the place of a `decal_anchor` instead.
+- **`lettering(text, at=, dir=, up=, rot=, size=, font=)`** writes text. `size=` is the height of a capital letter, and `\n` starts a new line. `font="stencil.ttf"` uses a TrueType or OpenType file, otherwise it is Hack.
+- **`line(points, width=, smooth=)`** follows the surface between the points, over edges and UV seams. `smooth=true` makes it a curve.
+- **`paint(..., texture=true)`** draws any [`paint()`](reference/language-and-formats.md) shape into the texture instead of cutting it into the mesh.
+
+All take `color=`, `metallic=`, `roughness=`, `opacity=`, `atlas=` and `mat=`, and are [layers](#layers-paint-wear-and-dirt): the order counts, and a `mask()` after one wears it off.
+
+Good to know:
+
+- `dir=` is the way you look at the surface: `(0, 1, 0)` for the front, `(-1, 0, 0)` for the right side, `(0, 0, -1)` for the top. The mark lands on the first surface that way through `at=`.
+- It shows on what faces it within `depth=`, so text wraps round a barrel but does not appear on the back.
+- Sharpness comes from the atlas. A 1 m crate with `atlas=1024` has roughly 300 texels to a side. You get a note when letters are too small to read.
+- Put a point of a line on each edge it crosses. Between two far points it takes the nearest surface, which can bend.
+- Marks move with the part. Put them after `mirror()`, or the copy reads backwards, and after `deform()`, which they do not follow.
+- The bumps and shade of the surface stay visible through them.
+
 ## Recipes from the command line
 
 `sculta-texture` turns a text file into a set of tiling PBR maps. It needs no window, GPU or other program, and the same recipe, size and seed give the same bytes on any number of threads.

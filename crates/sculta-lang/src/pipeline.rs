@@ -811,9 +811,34 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "blend" | "offset" | "paint" => 1,
         "flatten" | "raise" | "dig" => 3,
         "ground_color" => 0,
-        "layer" | "mask" => 1,
+        "layer" | "mask" | "decal" | "lettering" | "line" => 1,
         _ => return None,
     })
+}
+
+/// The colour, metallic, roughness and opacity given to a layer.
+fn layer_look(layer: &mut sculta_core::layers::Layer, kw: &HashMap<String, Val>, ctx: &str) -> Result<(), String> {
+    let share = |keys: &[&str], usual: f32| -> Result<f32, String> {
+        let Some(v) = keys.iter().find_map(|k| kw.get(*k)) else { return Ok(usual) };
+        let v = v.as_num(ctx)?;
+        if (0.0..=1.0).contains(&v) { Ok(v as f32) } else { Err(format!("{ctx}: {}={v} must be 0 to 1", keys[0])) }
+    };
+    layer.metallic = share(&["metallic", "m"], layer.metallic)?;
+    layer.roughness = share(&["roughness", "r"], layer.roughness)?;
+    layer.opacity = share(&["opacity"], 1.0)?;
+    if let Some(v) = kw.get("color") {
+        let rgba = v.as_rgba(ctx)?;
+        layer.color = [rgba[0], rgba[1], rgba[2]].map(|c| c.clamp(0.0, 1.0));
+    }
+    Ok(())
+}
+
+fn atlas_size(kw: &HashMap<String, Val>, ctx: &str) -> Result<Option<u32>, String> {
+    let Some(n) = kw.get("atlas").map(|v| v.as_num(ctx)).transpose()? else { return Ok(None) };
+    if ![128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0].contains(&n) {
+        return Err(format!("{ctx}: atlas={n} must be 128, 256, 512, 1024, 2048 or 4096"));
+    }
+    Ok(Some(n as u32))
 }
 
 fn mask_op(mesh: &mut PolyMesh, pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<(), String> {
@@ -1038,6 +1063,9 @@ const PIPE_OP_NAMES: &[&str] = &[
     "ground_color",
     "layer",
     "mask",
+    "decal",
+    "lettering",
+    "line",
 ];
 
 /// Render commands can look like typos for unrelated functions such as `sin`.
@@ -1264,6 +1292,17 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "name", "color", "metallic", "m", "roughness", "r", "opacity", "texture", "tile", "texture_size", "seed", "style",
             "atlas", "mat",
         ],
+        "decal" => &[
+            "image", "at", "dir", "up", "rot", "size", "depth", "anchor", "color", "metallic", "m", "roughness", "r", "opacity",
+            "atlas", "mat",
+        ],
+        "lettering" => &[
+            "text", "at", "dir", "up", "rot", "size", "depth", "font", "color", "metallic", "m", "roughness", "r", "opacity",
+            "atlas", "mat",
+        ],
+        "line" => &[
+            "points", "width", "w", "smooth", "color", "metallic", "m", "roughness", "r", "opacity", "atlas", "mat",
+        ],
         "mask" => &["name", "invert", "amount", "scale", "seed", "mat"],
         "retopo" => &["faces", "iterations", "crease", "quads", "loops"],
         "bisect" => &["normal", "offset", "clear_inner"],
@@ -1272,7 +1311,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "offset" => &["d", "dist", "distance", "clip", "round", "voxel_size", "voxel"],
         "paint" => &[
             "shape", "at", "dir", "up", "rot", "size", "width", "w", "points", "pts", "sag", "depth",
-            "mat", "material", "color", "roughness", "metallic", "emissive",
+            "mat", "material", "color", "roughness", "metallic", "emissive", "texture", "atlas",
         ],
         _ => return None,
     })
@@ -1364,6 +1403,9 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "ground_color"
             | "layer"
             | "mask"
+            | "decal"
+            | "lettering"
+            | "line"
     )
 }
 
@@ -1427,25 +1469,14 @@ impl<'a> Parser<'a> {
         let mut layer = match Layer::preset(name) {
             Some(known) => known,
             None if kw.contains_key("color") || kw.contains_key("texture") => {
-                Layer { name: name.to_string(), color: [1.0; 3], metallic: 0.0, roughness: 0.5, opacity: 1.0, maps: None, mask: None }
+                Layer { name: name.to_string(), color: [1.0; 3], metallic: 0.0, roughness: 0.5, opacity: 1.0, maps: None, mask: None, mark: None }
             }
             None => {
                 let names: Vec<&str> = MATERIALS.iter().map(|m| m.0).collect();
                 return Err(format!("{ctx}: '{name}' needs color= or texture=; known without them: {}", names.join(", ")));
             }
         };
-        let share = |keys: &[&str], usual: f32| -> Result<f32, String> {
-            let Some(v) = keys.iter().find_map(|k| kw.get(*k)) else { return Ok(usual) };
-            let v = v.as_num(ctx)?;
-            if (0.0..=1.0).contains(&v) { Ok(v as f32) } else { Err(format!("{ctx}: {}={v} must be 0 to 1", keys[0])) }
-        };
-        layer.metallic = share(&["metallic", "m"], layer.metallic)?;
-        layer.roughness = share(&["roughness", "r"], layer.roughness)?;
-        layer.opacity = share(&["opacity"], 1.0)?;
-        if let Some(v) = kw.get("color") {
-            let rgba = v.as_rgba(ctx)?;
-            layer.color = [rgba[0], rgba[1], rgba[2]].map(|c| c.clamp(0.0, 1.0));
-        }
+        layer_look(&mut layer, kw, ctx)?;
         // Without texture= this only checks that nothing that needs it was given.
         let mut look = sculta_core::Material {
             color: [layer.color[0], layer.color[1], layer.color[2], 1.0],
@@ -1457,12 +1488,90 @@ impl<'a> Parser<'a> {
         if kw.contains_key("texture") {
             layer = Layer { opacity: layer.opacity, ..Layer::of(&look, name) };
         }
-        let atlas = kw.get("atlas").map(|v| v.as_num(ctx)).transpose()?;
-        if let Some(n) = atlas.filter(|n| ![128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0].contains(n)) {
-            return Err(format!("{ctx}: atlas={n} must be 128, 256, 512, 1024, 2048 or 4096"));
-        }
         let only = kw.get("mat").map(|v| v.as_str(ctx)).transpose()?;
-        mesh.add_layer(&layer, atlas.map(|n| n as u32), only).map_err(|e| format!("{ctx}: {e}"))
+        mesh.add_layer(&layer, atlas_size(kw, ctx)?, only).map_err(|e| format!("{ctx}: {e}"))
+    }
+
+    /// `decal()`, `lettering()` and `line()`.
+    fn mark_op(&mut self, mesh: &mut PolyMesh, op: &str, pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<(), String> {
+        use sculta_core::layers::Layer;
+        use sculta_core::marks::{smooth_path, Art, Mark, Place};
+        const MAX_FILE: usize = 32 << 20;
+        let above_0 = |key: &str, v: f64| if v.is_finite() && v > 0.0 { Ok(v) } else { Err(format!("{ctx}: {key}={v} must be above 0")) };
+        let first = |key: &str| kw.get(key).or(pos.first()).ok_or_else(|| format!("{ctx}: {key}= is missing"));
+        let color = if op == "decal" { [1.0; 3] } else { [0.08, 0.07, 0.07] };
+        let mut layer =
+            Layer { name: op.to_string(), color, metallic: 0.0, roughness: 0.6, opacity: 1.0, maps: None, mask: None, mark: None };
+        layer_look(&mut layer, kw, ctx)?;
+        let vec3 = |key: &str, usual: Vec3| kw.get(key).map_or(Ok(usual), |v| v.as_vec3(ctx));
+
+        let mark = if op == "line" {
+            let mut points = first("points")?.as_vec3_list(ctx)?;
+            if !(2..=MAX_BATCH_POINTS).contains(&points.len()) || points.iter().any(|p| !p.is_finite()) {
+                return Err(format!("{ctx}: points= needs 2 to {MAX_BATCH_POINTS} points (x, y, z)"));
+            }
+            if kw.get("smooth").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(false) {
+                points = smooth_path(&points);
+            }
+            Mark::Line { width: above_0("width", num_kw(kw, &["width", "w"], ctx)?.unwrap_or(0.01))?, paths: vec![points] }
+        } else {
+            let (art, half) = if op == "decal" {
+                let file = first("image")?.as_str(ctx)?;
+                layer.name = file.to_string();
+                let data = self.scene.read_asset_bytes(file, MAX_FILE).map_err(|e| format!("{ctx}: {e}"))?.into_owned().into();
+                let size = match (kw.get("size"), kw.get("anchor")) {
+                    (Some(Val::List(v)), _) if v.len() == 2 => Some([v[0].as_num(ctx)?, v[1].as_num(ctx)?]),
+                    (Some(v), _) => Some([v.as_num(ctx)?; 2]),
+                    (None, Some(_)) => None,
+                    (None, None) => return Err(format!("{ctx}: size= is missing: the longest side, or (width, height)")),
+                };
+                let size = size.map(|[w, h]| Ok::<_, String>([above_0("size", w)? * 0.5, above_0("size", h)? * 0.5])).transpose()?;
+                let fit = !matches!(kw.get("size"), Some(Val::List(_)));
+                (Art::Image { data, fit }, size.map(|[w, h]| [w, h, w.max(h)]))
+            } else {
+                let text = first("text")?.as_str(ctx)?.replace("\\n", "\n");
+                if text.trim().is_empty() || text.chars().count() > 2000 {
+                    return Err(format!("{ctx}: text= needs 1 to 2000 letters"));
+                }
+                let font = match kw.get("font").map(|v| v.as_str(ctx)).transpose()? {
+                    Some(file) => Some(self.scene.read_asset_bytes(file, MAX_FILE).map_err(|e| format!("{ctx}: {e}"))?.into_owned().into()),
+                    None => None,
+                };
+                let half = above_0("size", num_kw(kw, &["size"], ctx)?.unwrap_or(0.1))? * 0.5;
+                let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f64;
+                layer.name = text.lines().next().unwrap_or_default().to_string();
+                (Art::Text { text, font }, Some([half, half, half * longest.max(2.0) * 0.8]))
+            };
+            let depth = num_kw(kw, &["depth"], ctx)?.map(|d| above_0("depth", d)).transpose()?;
+            let places = if let Some(name) = kw.get("anchor").map(|v| v.as_str(ctx)).transpose()? {
+                if let Some(key) = ["at", "dir", "up"].into_iter().find(|k| kw.contains_key(*k)) {
+                    return Err(format!("{ctx}: {key}= is already given by anchor="));
+                }
+                let a = mesh.decal_anchors().iter().find(|a| a.name == name);
+                let a = a.ok_or_else(|| format!("{ctx}: this part has no decal_anchor '{name}'"))?;
+                let [w, h, d] = half.map_or(a.size.map(|s| s * 0.5), |[w, h, _]| [w, h, a.size[2] * 0.5]);
+                let (sin, cos) = num_kw(kw, &["rot"], ctx)?.unwrap_or(0.0).to_radians().sin_cos();
+                let (right, up) = (a.up.cross(a.normal), a.up);
+                let (right, up) = (right * cos + up * sin, up * cos - right * sin);
+                let place = Place { center: a.origin, right: right * w, up: up * h, out: a.normal * depth.unwrap_or(d) };
+                vec![place]
+            } else {
+                let half = half.unwrap_or([0.5; 3]);
+                let ats = kw.get("at").ok_or_else(|| format!("{ctx}: at=(x, y, z) is missing"))?.as_vec3_list(ctx)?;
+                if ats.is_empty() || ats.len() > MAX_BATCH_POINTS {
+                    return Err(format!("{ctx}: at= needs 1 to {MAX_BATCH_POINTS} points"));
+                }
+                let (dir, up) = (vec3("dir", Vec3::Y)?, vec3("up", Vec3::Z)?);
+                let rot = num_kw(kw, &["rot"], ctx)?.unwrap_or(0.0);
+                let half = [half[0], half[1], depth.unwrap_or(half[2])];
+                let places = ats.iter().map(|at| Place::on(mesh, *at, dir, up, rot, half));
+                places.collect::<Result<Vec<_>, _>>().map_err(|e| format!("{ctx}: {}", e.trim_start_matches("paint: ")))?
+            };
+            Mark::Stamp { art, places }
+        };
+        layer.mark = Some(mark);
+        let only = kw.get("mat").map(|v| v.as_str(ctx)).transpose()?;
+        mesh.add_mark(&layer, atlas_size(kw, ctx)?, only).map_err(|e| format!("{ctx}: {e}"))
     }
 
     fn enter(&mut self) -> Result<(), String> {
@@ -3796,7 +3905,8 @@ impl<'a> Parser<'a> {
             | "color" | "decimate" | "lod" | "hull" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "uv_project" | "retopo" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
             | "bake_color" | "remesh" | "bisect" | "pivot" | "blend" | "offset" | "paint"
-            | "flatten" | "raise" | "dig" | "ground_color" | "layer" | "mask" => {
+            | "flatten" | "raise" | "dig" | "ground_color" | "layer" | "mask" | "decal" | "lettering"
+            | "line" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -4799,6 +4909,25 @@ impl<'a> Parser<'a> {
             return Err(format!("{ctx}: {} paint points exceed the limit ({MAX_BATCH_POINTS})", ats.len()));
         }
         let mut out = mesh;
+        if kw.get("texture").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(false) {
+            use sculta_core::marks::{Art, Mark, Place};
+            if let Some(key) = ["mat", "material", "emissive"].into_iter().find(|k| kw.contains_key(*k)) {
+                return Err(format!("{ctx}: {key}= is for paint with a material of its own; texture=true draws into the one that is there"));
+            }
+            shape.validate()?;
+            let reach = if depth > 0.0 { depth } else { shape.extent() };
+            let places = ats.iter().map(|at| Place::on(&out, *at, dir, up, rot_deg, [1.0, 1.0, reach])).collect::<Result<_, _>>();
+            let places = places.map_err(|e| format!("{ctx}: {e}"))?;
+            let layer = sculta_core::layers::Layer {
+                mark: Some(Mark::Stamp { art: Art::Shape(shape), places }),
+                ..sculta_core::layers::Layer::of(&material, &shape_name)
+            };
+            out.add_mark(&layer, atlas_size(kw, ctx)?, None).map_err(|e| format!("{ctx}: {e}"))?;
+            return Ok(out);
+        }
+        if kw.contains_key("atlas") {
+            return Err(format!("{ctx}: atlas= needs texture=true"));
+        }
         for at in ats {
             let spec = PaintSpec { shape: shape.clone(), at, dir, up, rot_deg, depth, material: material.clone() };
             let (m, n) = paint(&out, &spec, op_id).map_err(|e| format!("{ctx}: {e}"))?;
@@ -5535,6 +5664,10 @@ impl<'a> Parser<'a> {
             }
             "layer" => {
                 self.layer_op(&mut mesh, &pos, &kw, &ctx)?;
+                Ok(mesh)
+            }
+            "decal" | "lettering" | "line" => {
+                self.mark_op(&mut mesh, op_name, &pos, &kw, &ctx)?;
                 Ok(mesh)
             }
             "mask" => {
