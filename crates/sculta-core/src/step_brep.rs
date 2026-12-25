@@ -674,6 +674,20 @@ pub(crate) fn append_analytic_step_solid(
         }
     }
 
+    // A planar face thinner than the line-fit tolerance must keep every boundary vertex:
+    // straightening one of its sides would leave a zero-area face (two coincident LINEs).
+    let curve_tol = 2e-4 * char_len;
+    for (ri, region) in regions.iter().enumerate() {
+        let planar = region
+            .surf
+            .is_some_and(|sr| matches!(canon_surfs[sr.id as usize], AnalyticSurface::Plane { .. }));
+        if planar && is_sliver(mesh, &reg_out_edges[ri], 2.0 * curve_tol) {
+            for &vi in reg_out_edges[ri].keys() {
+                is_brep_vert[vi] = true;
+            }
+        }
+    }
+
     // 7. Trace maximal directed boundary chains for every region, preserving exact manifold loop
     //    ordering around pinch vertices via the triangle-fan successor rule.
     let mut visited_he: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -912,7 +926,6 @@ pub(crate) fn append_analytic_step_solid(
 
     // 11. Emit STEP EDGE_CURVE entities for every canonical B-Rep edge (LINE / CIRCLE / ELLIPSE /
     //     C1 Hermite cubic B_SPLINE_CURVE_WITH_KNOTS).
-    let curve_tol = 2e-4 * char_len;
     let region_plane = |ri: usize| -> Option<AnalyticSurface> {
         let t = &tris[*regions[ri].tris.first()?];
         let p0 = mesh.verts[t.v[0]];
@@ -1065,6 +1078,21 @@ pub(crate) fn append_analytic_step_solid(
     out.push_str(&stage);
     *next_id = stage_id;
     Some(StepSolidInfo { msb_id, face_mats })
+}
+
+/// Whether all boundary vertices of a region lie within `tol` of one straight line.
+fn is_sliver(mesh: &PolyMesh, boundary: &BTreeMap<usize, Vec<usize>>, tol: f64) -> bool {
+    let pts = || boundary.keys().map(|&vi| mesh.verts[vi]);
+    let farthest =
+        |from: Vec3| pts().max_by(|&p, &q| (p - from).len_sq().total_cmp(&(q - from).len_sq()));
+    let Some(a) = pts().next().and_then(farthest) else {
+        return false;
+    };
+    let Some(b) = farthest(a) else {
+        return false;
+    };
+    let dir = (b - a).normalized();
+    pts().all(|p| (p - a).cross(dir).len() <= tol)
 }
 
 /// One lifted cylinder: its axis, the vertices of its facets and their axial extent.

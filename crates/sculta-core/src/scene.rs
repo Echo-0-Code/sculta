@@ -562,6 +562,27 @@ impl Scene {
         crate::import::read_glb_file(&self.resolve_import_path(path)?).map(std::borrow::Cow::Owned)
     }
 
+    /// The bytes of an attached asset, or of a file under the same access rules as `load(...)`,
+    /// refusing more than `max` bytes.
+    pub fn read_asset_bytes(&self, path: &str, max: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        let too_big = || format!("'{path}' is larger than the {max} byte limit");
+        if let Some(bytes) = self.assets.get(path) {
+            return if bytes.len() > max { Err(too_big()) } else { Ok(std::borrow::Cow::Borrowed(bytes)) };
+        }
+        let file = self.resolve_import_path(path)?;
+        let cannot = |e: std::io::Error| format!("cannot read '{path}': {e}");
+        if !std::fs::metadata(&file).map_err(cannot)?.is_file() {
+            return Err(format!("cannot read '{path}': not a file"));
+        }
+        let mut bytes = Vec::new();
+        let mut reader = std::io::Read::take(std::fs::File::open(&file).map_err(cannot)?, max as u64 + 1);
+        std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(cannot)?;
+        if bytes.len() > max {
+            return Err(too_big());
+        }
+        Ok(std::borrow::Cow::Owned(bytes))
+    }
+
     /// The animation clips of a skinned humanoid `.glb`: an attached asset, or a file under the
     /// same access rules as `load(...)`.
     pub fn load_motions(&self, path_or_key: &str) -> Result<Vec<crate::motion::Motion>, String> {

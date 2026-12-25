@@ -188,6 +188,9 @@ fn frame_keys_notice_the_style() {
     for other in [r#""snap": 2"#, r#""affine": 0.5"#, r#""color_bits": 6"#, r#""dither": false"#] {
         assert_ne!(base, key(&retro(other)), "{other}");
     }
+    let lit = |how: &str| key(&retro(&format!(r#""snap": 1, "lighting": "{how}""#)));
+    assert_eq!(lit("pixel"), base, "per pixel is the default, and keys as it did");
+    assert!(lit("vertex") != base && lit("face") != base && lit("vertex") != lit("face"));
     assert_ne!(base, key(&shot("")));
 }
 
@@ -286,4 +289,142 @@ fn cut_outs_stay_cut_and_follow_the_affine_texture() {
     });
     let apart = shape[0].iter().zip(&shape[1]).filter(|(a, b)| a != b).count();
     assert!(apart < 8, "mask and blend differ in {apart} pixels");
+}
+
+const LIGHTING: [&str; 3] = ["pixel", "vertex", "face"];
+
+/// A 4 x 4 square facing +X, one quad.
+fn wall() -> Scene {
+    let mut mesh = PolyMesh::new();
+    for [y, z] in [[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]] {
+        mesh.add_vert(Vec3::new(0.0, y, z));
+    }
+    mesh.add_face([0, 1, 2, 3], 0, None);
+    let mut scene = Scene::new();
+    scene.add_mesh("wall", None, &mesh);
+    scene
+}
+
+/// The test shot seen from `eye` under `lights`, with the given lighting and full colour.
+fn lit_shot(how: &str, eye: &str, lights: &str, extra: &str) -> Shot {
+    let text = SHOT
+        .replace("[6, 2.5, 2]", eye)
+        .replace(r#"{"type": "sun", "dir": [-1, 0.2, -0.3], "energy": 3}"#, lights)
+        .replace("STYLE", &format!(r#", "style": "ps1" {extra}, "ps1": {{"upscale": 1, "snap": 0, "color_bits": 8, "lighting": "{how}"}}"#));
+    let s = ps1::parse(&text, false).expect("parses");
+    s.validate().expect("valid");
+    s
+}
+
+const LAMP: &str = r#"{"type": "point", "pos": [1, 1.2, -0.6], "energy": 60}"#;
+
+/// The different colours that are not the black background.
+fn shades(img: &[u8]) -> usize {
+    img.chunks_exact(3).filter(|p| *p != [0, 0, 0]).collect::<std::collections::BTreeSet<_>>().len()
+}
+
+#[test]
+fn light_per_face_vertex_and_pixel() {
+    let mut scene = wall();
+    for alpha in [1.0, 0.8] {
+        // Below 1 the wall goes through the blended pass.
+        scene.mats[0].alpha = alpha;
+        let [pixel, vertex, face] = LIGHTING.map(|how| render_rgb(&lit_shot(how, "[9, 0, 0]", LAMP, ""), &scene, 1));
+        assert_eq!(shades(&face), 2, "one light value for each of the two triangles, alpha {alpha}");
+        assert!(shades(&vertex) > 10, "blended between corners: {}", shades(&vertex));
+        // The lamp is near the middle of the wall and far from its corners.
+        let brightest = |img: &[u8]| img.iter().copied().max().unwrap_or(0);
+        assert!(brightest(&pixel) > brightest(&vertex) + 20, "{} and {}", brightest(&pixel), brightest(&vertex));
+        assert!(differing(&vertex, &face) > 500 && differing(&pixel, &face) > 500);
+    }
+}
+
+#[test]
+fn hard_edges_stay_hard_and_smooth_ones_blend() {
+    let sun = r#"{"type": "sun", "dir": [-1, -0.4, -0.7], "energy": 3, "shadow": false}"#;
+    let apart = |smooth: Option<f64>| {
+        let mut mesh = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 0);
+        mesh.smooth_angle_deg = smooth;
+        let mut scene = Scene::new();
+        scene.add_mesh("cube", None, &mesh);
+        scene.mats[0].roughness = 1.0;
+        let [pixel, vertex, _] = LIGHTING.map(|how| render_rgb(&lit_shot(how, "[6, 2.5, 2]", sun, ""), &scene, 1));
+        pixel.iter().zip(&vertex).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0)
+    };
+    // Flat faces under a sun: each keeps its own normal, so corners give the same light as pixels.
+    assert!(apart(None) <= 2, "{}", apart(None));
+    assert!(apart(Some(180.0)) > 10, "a smoothed cube shades between shared normals: {}", apart(Some(180.0)));
+}
+
+#[test]
+fn textures_vertex_colours_and_glow_stay_per_pixel() {
+    // With no lamps there is no light to evaluate, so the three agree.
+    let mut scene = textured_cube();
+    let mut part = (*scene.parts[0]).clone();
+    part.col = (0..part.pos.len()).map(|i| [1.0, 0.2 + 0.8 * (i % 3) as f32 / 2.0, 1.0]).collect();
+    scene.parts[0] = Arc::new(part);
+    scene.mats[0].emissive = [0.05; 3];
+    let ambient = r#", "world": {"ambient": [0.5, 0.5, 0.5]}"#;
+    let [pixel, vertex, face] = LIGHTING.map(|how| render_rgb(&lit_shot(how, "[6, 2.5, 2]", "", ambient), &scene, 1));
+    assert!(shades(&pixel) > 20);
+    assert_eq!(vertex, pixel);
+    assert_eq!(face, pixel);
+    // Under a lamp the checker still shows within each triangle.
+    let face = render_rgb(&lit_shot("face", "[6, 2.5, 2]", LAMP, ""), &scene, 1);
+    assert!(shades(&face) > 20, "{}", shades(&face));
+}
+
+#[test]
+fn shadows_are_looked_up_where_the_light_is() {
+    // The wall with a small card floating in front of its middle, lit head on.
+    let mut scene = wall();
+    let mut card = PolyMesh::new();
+    for [y, z] in [[-0.4, -0.4], [0.4, -0.4], [0.4, 0.4], [-0.4, 0.4]] {
+        card.add_vert(Vec3::new(1.0, y, z));
+    }
+    card.add_face([0, 1, 2, 3], 0, None);
+    scene.add_mesh("card", None, &card);
+    let sun = r#"{"type": "sun", "dir": [-1, -1.2, 0], "energy": 3}"#;
+    let dark = |how: &str| {
+        let img = render_rgb(&lit_shot(how, "[9, 0, 0]", sun, ""), &scene, 1);
+        img.chunks_exact(3).filter(|p| *p == [0, 0, 0]).count()
+    };
+    // No corner and no triangle centre of the wall lies in the shadow.
+    assert!(dark("pixel") > dark("vertex") + 40, "{} and {}", dark("pixel"), dark("vertex"));
+    assert_eq!(dark("vertex"), dark("face"));
+}
+
+#[test]
+fn coarse_lighting_with_samples_is_the_same_on_any_threads() {
+    let mut scene = sheet();
+    scene.mats[0].emissive = [0.0; 3];
+    for alpha in [1.0, 0.8] {
+        scene.mats[0].alpha = alpha;
+        for how in ["vertex", "face"] {
+            let s = lit_shot(how, "[9, 1.3, 0.7]", LAMP, r#", "samples": 8, "shutter": 0.5"#);
+            let one = render_rgb_on(&s, &scene, 1, 1);
+            for threads in [2, 5, 16] {
+                assert_eq!(render_rgb_on(&s, &scene, 1, threads), one, "{how}, {threads} threads");
+            }
+            // There is no sharing between sub-frames to differ from shading them all.
+            let full = lit_shot(how, "[9, 1.3, 0.7]", LAMP, r#", "samples": 8, "shutter": 0.5, "shading": "full""#);
+            assert_eq!(render_rgb(&full, &scene, 1), one, "{how}");
+        }
+    }
+}
+
+#[test]
+fn an_unknown_lighting_is_an_error() {
+    let text = SHOT.replace("STYLE", r#", "style": "ps1", "ps1": {"lighting": "gouraud"}"#);
+    let e = ps1::parse(&text, false).expect_err("no such lighting");
+    assert!(e.contains("gouraud") && ["vertex", "face", "pixel"].iter().all(|v| e.contains(v)), "{e}");
+}
+
+#[test]
+fn photoreal_takes_no_notice_of_ps1_lighting() {
+    let text = |extra: &str| SHOT.replace("STYLE", &format!(r#", "style": "photoreal", "photoreal": {{"samples": 4}} {extra}"#));
+    let [plain, set] = [text(""), text(r#", "ps1": {"lighting": "face"}"#)].map(|t| sculta_cine::parse_shot(&t, None).expect("parses"));
+    assert!(set.retro.is_none());
+    let scene = textured_cube();
+    assert_eq!(render_rgb(&set, &scene, 1), render_rgb(&plain, &scene, 1));
 }

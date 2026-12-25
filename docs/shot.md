@@ -197,7 +197,7 @@ Every part can be adjusted or turned off on its own:
 
 ```json
 "style": "ps1",
-"ps1": {"resolution": [240, 427], "upscale": 4, "snap": 1.0, "affine": 1.0, "color_bits": 5, "dither": true}
+"ps1": {"resolution": [240, 427], "upscale": 4, "snap": 1.0, "affine": 1.0, "color_bits": 5, "dither": true, "lighting": "vertex"}
 ```
 
 | Key | Effect |
@@ -208,10 +208,25 @@ Every part can be adjusted or turned off on its own:
 | `affine` | How textures are mapped: 0 is perspective-correct, 1 (default) is affine as on the PS1, between is a blend. Lighting, shadows, vertex colours, procedural materials and decals stay perspective-correct. |
 | `color_bits` | Bits per channel of the finished picture, after bloom, grain and tone mapping; default 5 (32 levels), 8 leaves colour alone. |
 | `dither` | The PS1's 4x4 ordered pattern (default `true`), applied before enlarging. |
+| `lighting` | Where the light from lamps and suns is worked out: `"pixel"` (default), `"vertex"` (at each triangle's corners and blended across it, Gouraud, as on the PS1) or `"face"` (once per triangle, at its centre: flat). |
 
 Affine mapping warps large faces far more than small ones. That is authentic, but subdivide floors and walls,
 as PS1 games did, if the swimming is too much. Pixel-sized settings (`post.chromatic`, `grain_size`) count
-rendered pixels. Lighting is still per pixel: per-vertex and per-face lighting are not there yet.
+rendered pixels.
+
+With `"lighting": "vertex"` or `"face"`, only the light is coarser: textures, vertex colours, emission, ambient
+light, occlusion (`ao`), fog, decals, wear and procedural colours stay per pixel.
+
+- `vertex` uses the model's corner normals, so a smooth surface shades smoothly and a hard edge stays hard.
+  `face` uses each triangle's own normal; the two halves of a quad are lit separately, so a near lamp can show
+  the diagonal.
+- Shadows are looked up at the same points as the light. With `vertex` a shadow is blended between corners:
+  one that covers no corner of a large triangle does not show at all, and one that covers a corner smears across
+  the face. With `face` a triangle is shadowed as a whole, up to the soft edge of the shadow map at its centre.
+  Subdivide floors and walls to get shadows on them, or use `"pixel"` to keep sharp ones.
+- Normal maps and bumps do not catch the light, and highlights follow the material's own `roughness`, not a
+  roughness map or wear.
+- `adaptive` shading does not share colour between sub-frames here; each one is shaded.
 
 ## Photoreal style
 

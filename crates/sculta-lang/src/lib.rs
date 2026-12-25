@@ -221,6 +221,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         "terrain" => Ok(
             "Sculta-Pipe // Terrain (height field ground, Z-up):\n\
              - `terrain(size=(x,y), cells=(64,64), noise=[(frequency,height),...], ridged=false, seed=0, skirt=1)` — centred grid; each layer adds up to +-height; UVs in metres; skirt>0 closes it (walls + base that deep below the lowest point), skirt=0 is an open sheet\n\
+             - `terrain(..., heightmap=\"h.png\", heights=(black,white))` — PNG (8/16 bit) or JPEG stretched over size, image top = +Y, noise adds to it; native CLI only, not WASM\n\
+             - `terrain(..., anchor=(x,y), reach=min(size)/10)` — same cell count, finest at anchor (e.g. under the camera); cells are twice as wide `reach` away\n\
              - `flatten(path=[(x,y),...], width, z, falloff=width)` — exactly z within width/2 of the path, easing back over falloff (the level part reaches one grid cell further)\n\
              - `raise(at=(x,y), radius, height)` / `dig(at=(x,y), radius, depth)` — smooth mound or hollow\n\
              - `ground_color(low=, high=, steep=, slope=(25,40))` — COLOR_0 by height, turning to `steep` between the slope angles (degrees); multiplies the material colour; apply after shaping\n\
