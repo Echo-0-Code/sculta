@@ -11,7 +11,7 @@
 //! - Reconstructed [`sculta_core::Scene`] with named parts, AP214 materials, and [`AnalyticSurface`]
 //!   provenance preserved on tessellated faces.
 
-use crate::nurbs::{NurbsSurface, NurbsTessOptions};
+use crate::nurbs::{eval_bspline_curve_step, BsplineCurve, NurbsSurface, NurbsTessOptions};
 use crate::{CadError, Result};
 use sculta_core::analytic::{AnalyticSurface, SurfaceRef};
 use sculta_core::math::Vec3;
@@ -19,7 +19,40 @@ use sculta_core::mesh::Material;
 use sculta_core::{PolyMesh, Scene, Unit};
 use serde::Serialize;
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
+
+/// Maximum STEP input payload accepted by [`inspect_step_bytes`] and [`import_step_bytes`] (32 MiB).
+pub const MAX_STEP_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum STEP Part 21 entities accepted in a single document.
+pub const MAX_STEP_ENTITIES: usize = 500_000;
+/// Maximum total tessellated output faces across all solids in a single STEP import.
+pub const MAX_STEP_OUTPUT_FACES: usize = 200_000;
+/// Maximum total tessellated output vertices across all solids in a single STEP import.
+pub const MAX_STEP_OUTPUT_VERTS: usize = 600_000;
+
+/// Read a STEP file from disk while enforcing [`MAX_STEP_BYTES`] before buffering it in memory.
+pub fn read_step_file_bounded(path: &Path) -> Result<Vec<u8>> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > MAX_STEP_BYTES as u64 {
+            return Err(CadError::StepParse(format!(
+                "STEP file '{}' exceeds max size ({MAX_STEP_BYTES} bytes)",
+                path.display()
+            )));
+        }
+    }
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STEP_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STEP_BYTES {
+        return Err(CadError::StepParse(format!(
+            "STEP file '{}' exceeds max size ({MAX_STEP_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
 
 /// RGB color extracted from STEP AP214 `COLOUR_RGB` / `STYLED_ITEM`.
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +155,11 @@ struct RawEntity {
 
 /// Inspect an ISO 10303-21 STEP file without tessellating geometry.
 pub fn inspect_step_bytes(bytes: &[u8]) -> Result<StepDocumentSummary> {
+    if bytes.len() > MAX_STEP_BYTES {
+        return Err(CadError::StepParse(format!(
+            "STEP input exceeds max size ({MAX_STEP_BYTES} bytes)"
+        )));
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| CadError::StepParse(format!("STEP input is not valid UTF-8: {e}")))?;
     let doc = ParsedStep::parse(text)?;
@@ -131,6 +169,11 @@ pub fn inspect_step_bytes(bytes: &[u8]) -> Result<StepDocumentSummary> {
 /// Import an ISO 10303-21 STEP file into a [`sculta_core::Scene`] with named parts, AP214 colors,
 /// declared model units, and preserved [`AnalyticSurface`] tags.
 pub fn import_step_bytes(bytes: &[u8]) -> Result<StepImportedScene> {
+    if bytes.len() > MAX_STEP_BYTES {
+        return Err(CadError::StepParse(format!(
+            "STEP input exceeds max size ({MAX_STEP_BYTES} bytes)"
+        )));
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| CadError::StepParse(format!("STEP input is not valid UTF-8: {e}")))?;
     let doc = ParsedStep::parse(text)?;
@@ -183,6 +226,11 @@ impl ParsedStep {
                 continue;
             };
             let rhs = rhs.trim();
+            if !entities.contains_key(&id) && entities.len() >= MAX_STEP_ENTITIES {
+                return Err(CadError::StepParse(format!(
+                    "STEP input exceeds max entity budget ({MAX_STEP_ENTITIES})"
+                )));
+            }
             if rhs.starts_with('(') {
                 entities.insert(
                     id,
@@ -302,7 +350,7 @@ impl ParsedStep {
         let mut total_curves: BTreeMap<String, usize> = BTreeMap::new();
 
         for (&id, ent) in &self.entities {
-            if ent.kind != "MANIFOLD_SOLID_BREP" {
+            if ent.kind != "MANIFOLD_SOLID_BREP" && ent.kind != "BREP_WITH_VOIDS" {
                 continue;
             }
             let parts = split_top_level(&ent.args);
@@ -311,10 +359,19 @@ impl ParsedStep {
                 .map(|s| unquote_step(s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("solid_{id}"));
-            let Some(shell_id) = parts.get(1).and_then(|s| parse_ref(s)) else {
+            let shells = self.solid_shells(ent);
+            if shells.is_empty() {
                 continue;
-            };
-            let face_ids = self.shell_faces(shell_id);
+            }
+            let mut face_ids = Vec::new();
+            let mut seen_solid_faces: HashSet<usize> = HashSet::new();
+            for (shell_id, _) in shells {
+                for fid in self.shell_faces(shell_id) {
+                    if seen_solid_faces.insert(fid) {
+                        face_ids.push(fid);
+                    }
+                }
+            }
             let mut surfs: BTreeMap<String, usize> = BTreeMap::new();
             let mut curves: BTreeMap<String, usize> = BTreeMap::new();
             let mut seen_edges: HashMap<usize, ()> = HashMap::new();
@@ -327,7 +384,7 @@ impl ParsedStep {
                     for (bid, _) in bounds {
                         for (ec_id, _) in self.bound_edges(bid) {
                             if seen_edges.insert(ec_id, ()).is_none() {
-                                if let Some((_, _, cid)) = self.parse_edge_curve(ec_id) {
+                                if let Some((_, _, cid, _)) = self.parse_edge_curve(ec_id) {
                                     let cname = self.curve_kind_name(cid);
                                     *curves.entry(cname.clone()).or_insert(0) += 1;
                                     *total_curves.entry(cname).or_insert(0) += 1;
@@ -376,8 +433,10 @@ impl ParsedStep {
         scene.unit = self.unit;
 
         let mut added = 0usize;
+        let mut total_faces = 0usize;
+        let mut total_verts = 0usize;
         for (&msb_id, ent) in &self.entities {
-            if ent.kind != "MANIFOLD_SOLID_BREP" {
+            if ent.kind != "MANIFOLD_SOLID_BREP" && ent.kind != "BREP_WITH_VOIDS" {
                 continue;
             }
             let parts = split_top_level(&ent.args);
@@ -389,14 +448,34 @@ impl ParsedStep {
             if scene.get_part(&name).is_ok() {
                 name = format!("{name}_{msb_id}");
             }
-            let Some(shell_id) = parts.get(1).and_then(|s| parse_ref(s)) else {
+            let shells = self.solid_shells(ent);
+            if shells.is_empty() {
                 open_parts.push(name);
                 continue;
-            };
-            let mesh = self.tessellate_solid(msb_id, shell_id, &item_colors, skipped_faces)?;
+            }
+            let mesh = self.tessellate_solid(
+                msb_id,
+                &shells,
+                &item_colors,
+                skipped_faces,
+                total_faces,
+                total_verts,
+            )?;
             if mesh.faces.is_empty() {
                 open_parts.push(name);
                 continue;
+            }
+            total_faces = total_faces.saturating_add(mesh.faces.len());
+            total_verts = total_verts.saturating_add(mesh.verts.len());
+            if total_faces > MAX_STEP_OUTPUT_FACES {
+                return Err(CadError::StepParse(format!(
+                    "STEP import exceeds global output face budget ({MAX_STEP_OUTPUT_FACES})"
+                )));
+            }
+            if total_verts > MAX_STEP_OUTPUT_VERTS {
+                return Err(CadError::StepParse(format!(
+                    "STEP import exceeds global output vertex budget ({MAX_STEP_OUTPUT_VERTS})"
+                )));
             }
             if !scene.set_part(&name, mesh)?.is_valid_solid() {
                 open_parts.push(name);
@@ -411,6 +490,18 @@ impl ParsedStep {
                 {
                     if let Some(nurbs) = self.parse_nurbs_surface(id) {
                         let mesh = nurbs.tessellate(NurbsTessOptions::default())?;
+                        total_faces = total_faces.saturating_add(mesh.faces.len());
+                        total_verts = total_verts.saturating_add(mesh.verts.len());
+                        if total_faces > MAX_STEP_OUTPUT_FACES {
+                            return Err(CadError::StepParse(format!(
+                                "STEP import exceeds global output face budget ({MAX_STEP_OUTPUT_FACES})"
+                            )));
+                        }
+                        if total_verts > MAX_STEP_OUTPUT_VERTS {
+                            return Err(CadError::StepParse(format!(
+                                "STEP import exceeds global output vertex budget ({MAX_STEP_OUTPUT_VERTS})"
+                            )));
+                        }
                         scene.set_part(format!("nurbs_{id}"), mesh)?;
                         added += 1;
                     }
@@ -429,9 +520,11 @@ impl ParsedStep {
     fn tessellate_solid(
         &self,
         msb_id: usize,
-        shell_id: usize,
+        shells: &[(usize, bool)],
         item_colors: &HashMap<usize, StepColor>,
         skipped_faces: &mut BTreeMap<String, usize>,
+        prior_faces: usize,
+        prior_verts: usize,
     ) -> Result<PolyMesh> {
         let mut mesh = PolyMesh::new();
         let mut mat_cache: HashMap<String, u16> = HashMap::new();
@@ -465,127 +558,153 @@ impl ParsedStep {
             let _ = get_mat(&mut mesh, Some(sc));
         }
 
-        let face_ids = self.shell_faces(shell_id);
-        for (fi_idx, &fid) in face_ids.iter().enumerate() {
-            let Some((bounds, surf_id, same_sense)) = self.parse_advanced_face(fid) else {
-                let kind = self
-                    .entities
-                    .get(&fid)
-                    .map_or("Unknown", |e| e.kind.as_str());
-                *skipped_faces.entry(kind.to_string()).or_insert(0) += 1;
-                continue;
-            };
-            let faces_before = mesh.faces.len();
-            let mat_id = get_mat(&mut mesh, item_colors.get(&fid).or(solid_color));
-            let op_id = (fi_idx as u32) + 1;
-
-            if let Some(surf) = self.parse_analytic_surface(surf_id) {
-                let s_id = mesh.add_surface(surf);
-                let sr = SurfaceRef::new(s_id, same_sense);
-                let loops = self.collect_face_loops(&bounds);
-                let band = |tag| StepBand {
-                    sr,
-                    mat_id,
-                    op_id,
-                    tag,
+        let mut fi_counter = 0u32;
+        let mut seen_shell_faces: HashSet<(usize, bool)> = HashSet::new();
+        for &(shell_id, shell_orient) in shells {
+            let face_ids = self.shell_faces(shell_id);
+            for &fid in &face_ids {
+                if !seen_shell_faces.insert((fid, shell_orient)) {
+                    continue;
+                }
+                fi_counter += 1;
+                let Some((bounds, surf_id, raw_same_sense)) = self.parse_advanced_face(fid) else {
+                    let kind = self
+                        .entities
+                        .get(&fid)
+                        .map_or("Unknown", |e| e.kind.as_str());
+                    *skipped_faces.entry(kind.to_string()).or_insert(0) += 1;
+                    continue;
                 };
-                match surf {
-                    AnalyticSurface::Plane { origin, normal, .. } => {
-                        let eff_n = if same_sense { normal } else { -normal };
-                        tessellate_planar_face(&mut mesh, origin, eff_n, &loops, sr, mat_id, op_id);
-                    }
-                    AnalyticSurface::Cylinder {
-                        origin,
-                        axis,
-                        radius,
-                        ..
-                    } => {
-                        tessellate_cylinder_face(
-                            &mut mesh,
+                let same_sense = raw_same_sense == shell_orient;
+                let faces_before = mesh.faces.len();
+                let mat_id = get_mat(&mut mesh, item_colors.get(&fid).or(solid_color));
+                let op_id = fi_counter;
+
+                if let Some(surf) = self.parse_analytic_surface(surf_id) {
+                    let s_id = mesh.add_surface(surf);
+                    let sr = SurfaceRef::new(s_id, same_sense);
+                    let loops = self.collect_face_loops(&bounds);
+                    let band = |tag| StepBand {
+                        sr,
+                        mat_id,
+                        op_id,
+                        tag,
+                    };
+                    match surf {
+                        AnalyticSurface::Plane { origin, normal, .. } => {
+                            let eff_n = if same_sense { normal } else { -normal };
+                            tessellate_planar_face(
+                                &mut mesh, origin, eff_n, &loops, sr, mat_id, op_id,
+                            );
+                        }
+                        AnalyticSurface::Cylinder {
                             origin,
                             axis,
                             radius,
-                            &loops,
-                            band("step_cyl"),
-                        );
-                    }
-                    AnalyticSurface::Cone {
-                        origin,
-                        axis,
-                        base_radius,
-                        semi_angle,
-                        ..
-                    } => {
-                        tessellate_cone_face(
-                            &mut mesh,
+                            ..
+                        } => {
+                            tessellate_cylinder_face(
+                                &mut mesh,
+                                origin,
+                                axis,
+                                radius,
+                                &loops,
+                                band("step_cyl"),
+                            );
+                        }
+                        AnalyticSurface::Cone {
                             origin,
                             axis,
                             base_radius,
                             semi_angle,
-                            &loops,
-                            band("step_cone"),
-                        );
-                    }
-                    AnalyticSurface::Sphere {
-                        center,
-                        axis,
-                        ref_dir,
-                        radius,
-                    } => {
-                        tessellate_sphere_face(
-                            &mut mesh,
+                            ..
+                        } => {
+                            tessellate_cone_face(
+                                &mut mesh,
+                                origin,
+                                axis,
+                                base_radius,
+                                semi_angle,
+                                &loops,
+                                band("step_cone"),
+                            );
+                        }
+                        AnalyticSurface::Sphere {
                             center,
                             axis,
                             ref_dir,
                             radius,
-                            &loops,
-                            band("step_sphere"),
-                        );
-                    }
-                    AnalyticSurface::Torus {
-                        center,
-                        axis,
-                        ref_dir,
-                        major_radius,
-                        minor_radius,
-                    } => {
-                        tessellate_torus_face(
-                            &mut mesh,
+                        } => {
+                            tessellate_sphere_face(
+                                &mut mesh,
+                                center,
+                                axis,
+                                ref_dir,
+                                radius,
+                                &loops,
+                                band("step_sphere"),
+                            );
+                        }
+                        AnalyticSurface::Torus {
                             center,
                             axis,
                             ref_dir,
                             major_radius,
                             minor_radius,
-                            same_sense,
-                            &loops,
-                            sr,
-                            mat_id,
-                            op_id,
-                        );
+                        } => {
+                            tessellate_torus_face(
+                                &mut mesh,
+                                center,
+                                axis,
+                                ref_dir,
+                                major_radius,
+                                minor_radius,
+                                same_sense,
+                                &loops,
+                                sr,
+                                mat_id,
+                                op_id,
+                            );
+                        }
+                    }
+                } else if let Some(nurbs) = self.parse_nurbs_surface(surf_id) {
+                    let loops = self.collect_face_loops(&bounds);
+                    tessellate_nurbs_face(&mut mesh, &nurbs, &loops, same_sense, mat_id, op_id)?;
+                    if !shell_orient {
+                        for f in &mut mesh.faces[faces_before..] {
+                            f.verts.reverse();
+                        }
+                    }
+                } else if let Some(extrude_dir) = self.parse_linear_extrusion_dir(surf_id) {
+                    let loops = self.collect_face_loops(&bounds);
+                    tessellate_linear_extrusion_face(
+                        &mut mesh,
+                        extrude_dir,
+                        &loops,
+                        mat_id,
+                        op_id,
+                    );
+                    if !shell_orient {
+                        for f in &mut mesh.faces[faces_before..] {
+                            f.verts.reverse();
+                        }
                     }
                 }
-            } else if let Some(nurbs) = self.parse_nurbs_surface(surf_id) {
-                let patch = nurbs.tessellate(NurbsTessOptions {
-                    u_segs: 16,
-                    v_segs: 16,
-                    op_id,
-                })?;
-                let v_off = mesh.verts.len();
-                mesh.verts.extend_from_slice(&patch.verts);
-                for f in patch.faces {
-                    let mut verts: SmallVec<[usize; 4]> =
-                        f.verts.into_iter().map(|v| v + v_off).collect();
-                    if !same_sense {
-                        verts.reverse();
-                    }
-                    let idx = mesh.add_face(verts, op_id, Some("nurbs"));
-                    mesh.faces[idx].mat_id = mat_id;
+                if mesh.faces.len() == faces_before {
+                    *skipped_faces
+                        .entry(self.surface_kind_name(surf_id))
+                        .or_insert(0) += 1;
                 }
-            }
-            if mesh.faces.len() == faces_before {
-                *skipped_faces
-                    .entry(self.surface_kind_name(surf_id))
-                    .or_insert(0) += 1;
+                if prior_faces.saturating_add(mesh.faces.len()) > MAX_STEP_OUTPUT_FACES {
+                    return Err(CadError::StepParse(format!(
+                        "STEP import exceeds global output face budget ({MAX_STEP_OUTPUT_FACES})"
+                    )));
+                }
+                if prior_verts.saturating_add(mesh.verts.len()) > MAX_STEP_OUTPUT_VERTS {
+                    return Err(CadError::StepParse(format!(
+                        "STEP import exceeds global output vertex budget ({MAX_STEP_OUTPUT_VERTS})"
+                    )));
+                }
             }
         }
 
@@ -620,9 +739,13 @@ impl ParsedStep {
         }
 
         let mut psa_color: HashMap<usize, StepColor> = HashMap::new();
+        let mut dead_depth: HashMap<usize, usize> = HashMap::new();
         for (&id, ent) in &self.entities {
             if ent.kind == "PRESENTATION_STYLE_ASSIGNMENT" {
-                if let Some(col) = self.find_color_recursive(id, &colour_rgb, 0) {
+                let mut visits = 0usize;
+                if let Some(col) =
+                    self.find_color_recursive(id, &colour_rgb, 0, &mut dead_depth, &mut visits)
+                {
                     psa_color.insert(id, col);
                 }
             }
@@ -636,11 +759,16 @@ impl ParsedStep {
                     let style_refs = parse_ref_list(parts[1]);
                     if let Some(target_id) = parse_ref(parts[2]) {
                         for sr in style_refs {
-                            if let Some(col) = psa_color
-                                .get(&sr)
-                                .cloned()
-                                .or_else(|| self.find_color_recursive(sr, &colour_rgb, 0))
-                            {
+                            if let Some(col) = psa_color.get(&sr).cloned().or_else(|| {
+                                let mut visits = 0usize;
+                                self.find_color_recursive(
+                                    sr,
+                                    &colour_rgb,
+                                    0,
+                                    &mut dead_depth,
+                                    &mut visits,
+                                )
+                            }) {
                                 out.insert(target_id, col);
                                 break;
                             }
@@ -657,28 +785,99 @@ impl ParsedStep {
         id: usize,
         colours: &HashMap<usize, StepColor>,
         depth: usize,
+        dead_depth: &mut HashMap<usize, usize>,
+        visits: &mut usize,
     ) -> Option<StepColor> {
-        if depth > 8 {
+        const MAX_COLOR_DEPTH: usize = 8;
+        const MAX_COLOR_VISITS: usize = 1024;
+        if depth > MAX_COLOR_DEPTH || *visits >= MAX_COLOR_VISITS {
             return None;
         }
         if let Some(c) = colours.get(&id) {
             return Some(c.clone());
         }
+        if dead_depth.get(&id).is_some_and(|&d| d <= depth) {
+            return None;
+        }
+        dead_depth.insert(id, depth);
+        *visits += 1;
         let ent = self.entities.get(&id)?;
         for child in extract_all_refs(&ent.args) {
-            if let Some(c) = self.find_color_recursive(child, colours, depth + 1) {
+            if let Some(c) =
+                self.find_color_recursive(child, colours, depth + 1, dead_depth, visits)
+            {
                 return Some(c);
             }
         }
         None
     }
 
+    /// Resolve a shell reference (plain `CLOSED_SHELL` or `ORIENTED_CLOSED_SHELL`) into
+    /// `(closed_shell_id, orientation)` where `orientation = false` flips all shell faces.
+    fn resolve_shell_ref(&self, id: usize) -> Option<(usize, bool)> {
+        let mut cur = id;
+        let mut orient = true;
+        for _ in 0..8 {
+            let ent = self.entities.get(&cur)?;
+            if ent.kind == "ORIENTED_CLOSED_SHELL" {
+                let parts = split_top_level(&ent.args);
+                // ISO 10303-42: ORIENTED_CLOSED_SHELL(name, *, #closed_shell, .T.|.F.)
+                let next_id = parts
+                    .get(2)
+                    .and_then(|s| parse_ref(s))
+                    .or_else(|| parts.get(1).and_then(|s| parse_ref(s)))?;
+                let flag = parts
+                    .get(3)
+                    .and_then(|s| parse_bool(s))
+                    .or_else(|| parts.get(2).and_then(|s| parse_bool(s)))
+                    .unwrap_or(true);
+                orient = orient == flag;
+                cur = next_id;
+            } else {
+                return Some((cur, orient));
+            }
+        }
+        Some((cur, orient))
+    }
+
+    /// Collect the outer shell (and any void shells for `BREP_WITH_VOIDS`) with effective orientations.
+    fn solid_shells(&self, ent: &RawEntity) -> Vec<(usize, bool)> {
+        let parts = split_top_level(&ent.args);
+        let mut shells = Vec::new();
+        let mut seen_shells: HashSet<(usize, bool)> = HashSet::new();
+        if let Some(outer_ref) = parts.get(1).and_then(|s| parse_ref(s)) {
+            if let Some(resolved) = self.resolve_shell_ref(outer_ref) {
+                if seen_shells.insert(resolved) {
+                    shells.push(resolved);
+                }
+            }
+        }
+        if ent.kind == "BREP_WITH_VOIDS" {
+            if let Some(voids_str) = parts.get(2) {
+                for vref in parse_unique_ref_list(voids_str) {
+                    if let Some(resolved) = self.resolve_shell_ref(vref) {
+                        if seen_shells.insert(resolved) {
+                            shells.push(resolved);
+                        }
+                    }
+                }
+            }
+        }
+        shells
+    }
+
     fn shell_faces(&self, shell_id: usize) -> Vec<usize> {
-        let Some(ent) = self.entities.get(&shell_id) else {
+        let Some((resolved_id, _)) = self.resolve_shell_ref(shell_id) else {
+            return Vec::new();
+        };
+        let Some(ent) = self.entities.get(&resolved_id) else {
             return Vec::new();
         };
         let parts = split_top_level(&ent.args);
-        parts.get(1).map(|s| parse_ref_list(s)).unwrap_or_default()
+        parts
+            .get(1)
+            .map(|s| parse_unique_ref_list(s))
+            .unwrap_or_default()
     }
 
     fn parse_advanced_face(&self, fid: usize) -> Option<ParsedAdvancedFace> {
@@ -690,7 +889,7 @@ impl ParsedStep {
         if parts.len() < 4 {
             return None;
         }
-        let bound_refs = parse_ref_list(parts[1]);
+        let bound_refs = parse_unique_ref_list(parts[1]);
         let mut bounds = Vec::with_capacity(bound_refs.len());
         for bid in bound_refs {
             let is_outer = self
@@ -720,7 +919,10 @@ impl ParsedStep {
             return Vec::new();
         }
         let lparts = split_top_level(&lent.args);
-        let oe_refs = lparts.get(1).map(|s| parse_ref_list(s)).unwrap_or_default();
+        let oe_refs = lparts
+            .get(1)
+            .map(|s| parse_unique_ref_list(s))
+            .unwrap_or_default();
         let mut edges = Vec::with_capacity(oe_refs.len());
         for oe_id in oe_refs {
             if let Some(oent) = self.entities.get(&oe_id) {
@@ -739,7 +941,7 @@ impl ParsedStep {
         edges
     }
 
-    fn parse_edge_curve(&self, ec_id: usize) -> Option<(usize, usize, usize)> {
+    fn parse_edge_curve(&self, ec_id: usize) -> Option<(usize, usize, usize, bool)> {
         let ent = self.entities.get(&ec_id)?;
         if ent.kind != "EDGE_CURVE" {
             return None;
@@ -748,44 +950,74 @@ impl ParsedStep {
         if parts.len() < 4 {
             return None;
         }
+        let same_sense = parts.get(4).and_then(|s| parse_bool(s)).unwrap_or(true);
         Some((
             parse_ref(parts[1])?,
             parse_ref(parts[2])?,
             parse_ref(parts[3])?,
+            same_sense,
         ))
+    }
+
+    fn resolve_curve_entity(&self, mut cid: usize) -> Option<&RawEntity> {
+        for _ in 0..8 {
+            let ent = self.entities.get(&cid)?;
+            match ent.kind.as_str() {
+                "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE" => {
+                    let parts = split_top_level(&ent.args);
+                    cid = parts.get(1).and_then(|s| parse_ref(s))?;
+                }
+                _ => return Some(ent),
+            }
+        }
+        self.entities.get(&cid)
     }
 
     fn collect_face_loops(&self, bounds: &[(usize, bool)]) -> Vec<(Vec<Vec3>, bool)> {
         let mut out = Vec::new();
         for &(bid, is_outer) in bounds {
-            let mut pts: Vec<Vec3> = Vec::new();
-            for (ec_id, ss) in self.bound_edges(bid) {
-                let seg = self.sample_edge_curve(ec_id, ss);
-                for p in seg {
-                    if pts.last().is_none_or(|&prev| (p - prev).len() > 1e-7) {
-                        pts.push(p);
+            let raw_edges = self.bound_edges(bid);
+            let sub_loops = split_seam_edge_loop(raw_edges);
+            let multi = sub_loops.len() > 1;
+            for (idx, edges) in sub_loops.into_iter().enumerate() {
+                let mut pts: Vec<Vec3> = Vec::new();
+                for (ec_id, ss) in edges {
+                    let seg = self.sample_edge_curve(ec_id, ss);
+                    for p in seg {
+                        if pts.last().is_none_or(|&prev| (p - prev).len() > 1e-7) {
+                            pts.push(p);
+                        }
                     }
                 }
-            }
-            if pts.len() >= 2 && pts.last().is_some_and(|&last| (pts[0] - last).len() <= 1e-7) {
-                pts.pop();
-            }
-            if pts.len() >= 3 {
-                out.push((pts, is_outer));
+                if pts.len() >= 2 && pts.last().is_some_and(|&last| (pts[0] - last).len() <= 1e-7) {
+                    pts.pop();
+                }
+                if pts.len() >= 3 {
+                    // When a seam splits a single periodic face bound into two closed rims
+                    // (e.g. top and bottom circles of a cylinder), both rims are boundary loops.
+                    out.push((pts, is_outer && (!multi || idx == 0)));
+                }
             }
         }
         out
     }
 
     fn sample_edge_curve(&self, ec_id: usize, same_sense: bool) -> Vec<Vec3> {
-        let Some((vp0, vp1, cid)) = self.parse_edge_curve(ec_id) else {
+        let Some((vp0, vp1, cid, ec_same_sense)) = self.parse_edge_curve(ec_id) else {
             return Vec::new();
         };
         let (Some(p0), Some(p1)) = (self.vertex_point(vp0), self.vertex_point(vp1)) else {
             return Vec::new();
         };
         let (start, end) = if same_sense { (p0, p1) } else { (p1, p0) };
-        let Some(cent) = self.entities.get(&cid) else {
+        let curve_sense = same_sense == ec_same_sense;
+        // The end vertices in the order of increasing curve parameter.
+        let (from, to) = if curve_sense {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let Some(cent) = self.resolve_curve_entity(cid) else {
             return vec![start, end];
         };
         match cent.kind.as_str() {
@@ -812,7 +1044,7 @@ impl ParsedStep {
                     },
                     start,
                     end,
-                    same_sense,
+                    curve_sense,
                     24,
                 )
             }
@@ -841,21 +1073,105 @@ impl ParsedStep {
                     },
                     start,
                     end,
-                    same_sense,
+                    curve_sense,
                     24,
                 )
             }
             "B_SPLINE_CURVE_WITH_KNOTS" => {
                 let parts = split_top_level(&cent.args);
+                let deg = parts.get(1).and_then(|s| s.trim().parse::<usize>().ok());
                 let ctrl_refs = parts.get(2).map(|s| parse_ref_list(s)).unwrap_or_default();
-                let mut pts: Vec<Vec3> = ctrl_refs
+                let ctrl_pts: Vec<Vec3> = ctrl_refs
                     .into_iter()
                     .filter_map(|id| self.cartesian_point(id))
                     .collect();
-                if !same_sense {
+                let trimmed = deg.zip(parts.get(6).zip(parts.get(7))).and_then(
+                    |(deg, (mults_s, knots_s))| {
+                        let mults = parse_usize_list(mults_s);
+                        let knots = parse_f64_list(knots_s);
+                        let segs = (ctrl_pts.len() * 4).clamp(16, 48);
+                        BsplineCurve::new(deg, &mults, &knots, &ctrl_pts, None)?
+                            .sample_between(from, to, segs)
+                    },
+                );
+                let mut pts = if let Some(pts) = trimmed {
+                    pts
+                } else if let (Some(deg), Some(mults_s), Some(knots_s)) =
+                    (deg, parts.get(6), parts.get(7))
+                {
+                    if deg >= 2 {
+                        let mults = parse_usize_list(mults_s);
+                        let knots = parse_f64_list(knots_s);
+                        let segs = (ctrl_pts.len() * 4).clamp(16, 48);
+                        eval_bspline_curve_step(deg, &mults, &knots, &ctrl_pts, None, segs)
+                            .unwrap_or(ctrl_pts)
+                    } else {
+                        ctrl_pts
+                    }
+                } else {
+                    ctrl_pts
+                };
+                if !curve_sense {
                     pts.reverse();
                 }
                 if pts.len() >= 2 { pts } else { vec![start, end] }
+            }
+            "COMPLEX" => {
+                let recs = parse_complex_records(&cent.args);
+                if let Some(curve_args) = recs.get("B_SPLINE_CURVE") {
+                    let cparts = split_top_level(curve_args);
+                    let deg = cparts.first().and_then(|s| s.trim().parse::<usize>().ok());
+                    let ctrl_refs = cparts.get(1).map(|s| parse_ref_list(s)).unwrap_or_default();
+                    let ctrl_pts: Vec<Vec3> = ctrl_refs
+                        .into_iter()
+                        .filter_map(|id| self.cartesian_point(id))
+                        .collect();
+                    let weights = recs
+                        .get("RATIONAL_B_SPLINE_CURVE")
+                        .and_then(|wargs| split_top_level(wargs).first().copied())
+                        .map(parse_f64_list);
+                    let trimmed = deg.zip(recs.get("B_SPLINE_CURVE_WITH_KNOTS")).and_then(
+                        |(deg, kargs)| {
+                            let kparts = split_top_level(kargs);
+                            let mults = parse_usize_list(kparts.first()?);
+                            let knots = parse_f64_list(kparts.get(1)?);
+                            let segs = (ctrl_pts.len() * 4).clamp(16, 48);
+                            BsplineCurve::new(deg, &mults, &knots, &ctrl_pts, weights.as_deref())?
+                                .sample_between(from, to, segs)
+                        },
+                    );
+                    let mut pts = if let Some(pts) = trimmed {
+                        pts
+                    } else if let (Some(deg), Some(kargs)) =
+                        (deg, recs.get("B_SPLINE_CURVE_WITH_KNOTS"))
+                    {
+                        if deg >= 2 {
+                            let kparts = split_top_level(kargs);
+                            let mults = kparts.first().map(|s| parse_usize_list(s)).unwrap_or_default();
+                            let knots = kparts.get(1).map(|s| parse_f64_list(s)).unwrap_or_default();
+                            let segs = (ctrl_pts.len() * 4).clamp(16, 48);
+                            eval_bspline_curve_step(
+                                deg,
+                                &mults,
+                                &knots,
+                                &ctrl_pts,
+                                weights.as_deref(),
+                                segs,
+                            )
+                            .unwrap_or(ctrl_pts)
+                        } else {
+                            ctrl_pts
+                        }
+                    } else {
+                        ctrl_pts
+                    };
+                    if !curve_sense {
+                        pts.reverse();
+                    }
+                    if pts.len() >= 2 { pts } else { vec![start, end] }
+                } else {
+                    vec![start, end]
+                }
             }
             _ => vec![start, end],
         }
@@ -880,9 +1196,12 @@ impl ParsedStep {
     }
 
     fn curve_kind_name(&self, cid: usize) -> String {
-        let Some(ent) = self.entities.get(&cid) else {
+        let Some(ent) = self.resolve_curve_entity(cid) else {
             return "Unknown".into();
         };
+        if ent.kind == "COMPLEX" && ent.args.contains("B_SPLINE_CURVE") {
+            return "BSpline".into();
+        }
         match ent.kind.as_str() {
             "LINE" => "Line".into(),
             "CIRCLE" => "Circle".into(),
@@ -954,6 +1273,42 @@ impl ParsedStep {
 
     fn parse_nurbs_surface(&self, id: usize) -> Option<NurbsSurface> {
         let ent = self.entities.get(&id)?;
+        if ent.kind == "COMPLEX" {
+            let recs = parse_complex_records(&ent.args);
+            let surf_args = recs.get("B_SPLINE_SURFACE")?;
+            let knot_args = recs.get("B_SPLINE_SURFACE_WITH_KNOTS")?;
+            let sp = split_top_level(surf_args);
+            let kp = split_top_level(knot_args);
+            if sp.len() < 3 || kp.len() < 4 {
+                return None;
+            }
+            let deg_u = sp[0].trim().parse::<usize>().ok()?;
+            let deg_v = sp[1].trim().parse::<usize>().ok()?;
+            let rows = parse_nested_ref_lists(sp[2]);
+            let mut ctrl_pts = Vec::with_capacity(rows.len());
+            for row in rows {
+                let pts: Vec<Vec3> = row
+                    .into_iter()
+                    .filter_map(|pid| self.cartesian_point(pid))
+                    .collect();
+                if pts.is_empty() {
+                    return None;
+                }
+                ctrl_pts.push(pts);
+            }
+            let mults_u = parse_usize_list(kp[0]);
+            let mults_v = parse_usize_list(kp[1]);
+            let knots_u = parse_f64_list(kp[2]);
+            let knots_v = parse_f64_list(kp[3]);
+            let weights = recs
+                .get("RATIONAL_B_SPLINE_SURFACE")
+                .and_then(|wargs| split_top_level(wargs).first().copied())
+                .map(parse_nested_f64_lists);
+            return NurbsSurface::from_step_knots(
+                deg_u, deg_v, &mults_u, &knots_u, &mults_v, &knots_v, ctrl_pts, weights,
+            )
+            .ok();
+        }
         if ent.kind != "B_SPLINE_SURFACE_WITH_KNOTS" {
             return None;
         }
@@ -983,6 +1338,32 @@ impl ParsedStep {
             deg_u, deg_v, &mults_u, &knots_u, &mults_v, &knots_v, ctrl_pts, None,
         )
         .ok()
+    }
+
+    /// Parse `SURFACE_OF_LINEAR_EXTRUSION(name, #swept_curve, #vector)` and return its unit
+    /// extrusion direction.
+    fn parse_linear_extrusion_dir(&self, id: usize) -> Option<Vec3> {
+        let ent = self.entities.get(&id)?;
+        if ent.kind != "SURFACE_OF_LINEAR_EXTRUSION" {
+            return None;
+        }
+        let parts = split_top_level(&ent.args);
+        let vec_id = parse_ref(parts.get(2)?)?;
+        let vent = self.entities.get(&vec_id)?;
+        if vent.kind == "VECTOR" {
+            let vparts = split_top_level(&vent.args);
+            let dir_id = parse_ref(vparts.get(1)?)?;
+            let dir = self.direction(dir_id)?;
+            let mag = vparts
+                .get(2)
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(1.0);
+            Some(if mag < 0.0 { -dir } else { dir })
+        } else if vent.kind == "DIRECTION" {
+            self.direction(vec_id)
+        } else {
+            None
+        }
     }
 
     fn cartesian_point(&self, id: usize) -> Option<Vec3> {
@@ -1051,6 +1432,44 @@ impl ParsedStep {
     }
 }
 
+/// Split a cyclic edge loop along non-crossing seam edge pairs (the same `EDGE_CURVE` traversed
+/// once forward and once in reverse, as OCCT writes for periodic cylinder/cone/sphere faces) into
+/// its constituent closed boundary rim loops. Crossing seam pairs (e.g. a full torus `[+u,+v,-u,-v]`)
+/// are left intact so both parametric directions remain represented.
+fn split_seam_edge_loop(edges: Vec<(usize, bool)>) -> Vec<Vec<(usize, bool)>> {
+    if edges.len() < 2 {
+        return if edges.is_empty() {
+            Vec::new()
+        } else {
+            vec![edges]
+        };
+    }
+    for i in 0..edges.len() {
+        for j in (i + 1)..edges.len() {
+            if edges[i].0 == edges[j].0 && edges[i].1 != edges[j].1 {
+                let inside = &edges[i + 1..j];
+                let crosses = inside.iter().any(|&(ec, ss)| {
+                    edges[..i]
+                        .iter()
+                        .chain(&edges[j + 1..])
+                        .any(|&(oec, oss)| oec == ec && oss != ss)
+                });
+                if crosses {
+                    continue;
+                }
+                let sub_a = inside.to_vec();
+                let mut sub_b = Vec::with_capacity(edges.len() - (j - i) - 1);
+                sub_b.extend_from_slice(&edges[j + 1..]);
+                sub_b.extend_from_slice(&edges[..i]);
+                let mut out = split_seam_edge_loop(sub_a);
+                out.extend(split_seam_edge_loop(sub_b));
+                return out;
+            }
+        }
+    }
+    vec![edges]
+}
+
 fn sample_conic_arc(
     frame: &ConicFrame,
     start: Vec3,
@@ -1100,6 +1519,246 @@ fn sample_conic_arc(
         .collect()
 }
 
+/// Tessellate a B-spline / NURBS face trimmed to its STEP boundary `loops`, keeping exact
+/// boundary edge vertices so the patch welds cleanly to adjacent faces with zero T-junctions.
+fn tessellate_nurbs_face(
+    mesh: &mut PolyMesh,
+    nurbs: &NurbsSurface,
+    loops: &[(Vec<Vec3>, bool)],
+    same_sense: bool,
+    mat_id: u16,
+    op_id: u32,
+) -> Result<()> {
+    if loops.is_empty() {
+        let patch = nurbs.tessellate(NurbsTessOptions {
+            u_segs: 16,
+            v_segs: 16,
+            op_id,
+        })?;
+        let v_off = mesh.verts.len();
+        mesh.verts.extend_from_slice(&patch.verts);
+        for f in patch.faces {
+            let mut verts: SmallVec<[usize; 4]> =
+                f.verts.into_iter().map(|v| v + v_off).collect();
+            if !same_sense {
+                verts.reverse();
+            }
+            let idx = mesh.add_face(verts, op_id, Some("nurbs"));
+            mesh.faces[idx].mat_id = mat_id;
+        }
+        return Ok(());
+    }
+
+    // Project boundary loops into (u, v) parameter space while keeping exact 3D loop positions.
+    type UvLoop = (Vec<(f64, f64)>, Vec<Vec3>, bool);
+    let mut uv_loops: Vec<UvLoop> = Vec::with_capacity(loops.len());
+    for (pts, is_outer) in loops {
+        let uvs: Vec<(f64, f64)> = pts.iter().map(|&p| nurbs.project_uv(p)).collect();
+        uv_loops.push((uvs, pts.clone(), *is_outer));
+    }
+
+    let outer_idx = uv_loops
+        .iter()
+        .position(|(_, _, is_out)| *is_out)
+        .unwrap_or_else(|| {
+            uv_loops
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    signed_area_2d(&a.0)
+                        .abs()
+                        .total_cmp(&signed_area_2d(&b.0).abs())
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+
+    let mut outer_uv = uv_loops[outer_idx].0.clone();
+    let mut outer_3d = uv_loops[outer_idx].1.clone();
+    let orig_outer_uv_area = signed_area_2d(&outer_uv);
+    if orig_outer_uv_area < 0.0 {
+        outer_uv.reverse();
+        outer_3d.reverse();
+    }
+
+    // Build local 2D/3D vertex arrays: indices 0..n_boundary are locked boundary vertices.
+    let mut all_uv: Vec<(f64, f64)> = Vec::new();
+    let mut all_vid: Vec<usize> = Vec::new();
+    let mut boundary_edges: HashMap<(usize, usize), ()> = HashMap::new();
+
+    let mut add_ring_verts = |uvs: &[(f64, f64)], pts3d: &[Vec3]| -> Vec<usize> {
+        let mut local_ids = Vec::with_capacity(uvs.len());
+        for (&uv, &p) in uvs.iter().zip(pts3d.iter()) {
+            let lid = all_uv.len();
+            all_uv.push(uv);
+            all_vid.push(mesh.add_vert(p));
+            local_ids.push(lid);
+        }
+        for i in 0..local_ids.len() {
+            let a = local_ids[i];
+            let b = local_ids[(i + 1) % local_ids.len()];
+            boundary_edges.insert(if a < b { (a, b) } else { (b, a) }, ());
+        }
+        local_ids
+    };
+
+    let mut stitched_uv = outer_uv.clone();
+    let mut stitched_lid = add_ring_verts(&outer_uv, &outer_3d);
+
+    if uv_loops.len() > 1 {
+        let mut holes: Vec<HoleLoop2D> = Vec::new();
+        for (li, (uvs, pts3d, _)) in uv_loops.iter().enumerate() {
+            if li == outer_idx {
+                continue;
+            }
+            let mut h_uv = uvs.clone();
+            let mut h_3d = pts3d.clone();
+            if signed_area_2d(&h_uv) > 0.0 {
+                h_uv.reverse();
+                h_3d.reverse();
+            }
+            let h_lid = add_ring_verts(&h_uv, &h_3d);
+            holes.push((h_uv, h_lid));
+        }
+        (stitched_uv, stitched_lid) = stitch_holes_into_polygon(stitched_uv, stitched_lid, holes);
+    }
+
+    let mut tris = ear_clip_simple(&stitched_uv, &stitched_lid);
+    if tris.is_empty() {
+        return Ok(());
+    }
+
+    // Refine interior of the trimmed (u, v) triangulation by inserting grid samples strictly
+    // inside existing triangles (never splitting boundary edges -> zero T-junctions).
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(u, v) in &outer_uv {
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    const INTERIOR_SEGS: usize = 12;
+    let is_flat_bilinear = nurbs.degree_u == 1 && nurbs.degree_v == 1;
+    if !is_flat_bilinear && u_max - u_min > 1e-9 && v_max - v_min > 1e-9 {
+        let mut candidates = Vec::with_capacity((INTERIOR_SEGS - 1) * (INTERIOR_SEGS - 1));
+        for i in 1..INTERIOR_SEGS {
+            let u = u_min + (u_max - u_min) * (i as f64 / INTERIOR_SEGS as f64);
+            for j in 1..INTERIOR_SEGS {
+                let v = v_min + (v_max - v_min) * (j as f64 / INTERIOR_SEGS as f64);
+                candidates.push((u, v));
+            }
+        }
+        for (u, v) in candidates {
+            let mut hit = None;
+            for (ti, &[a, b, c]) in tris.iter().enumerate() {
+                let (pa, pb, pc) = (all_uv[a], all_uv[b], all_uv[c]);
+                let area2 = cross2d(pa, pb, pc);
+                if area2 <= 1e-12 {
+                    continue;
+                }
+                let l0 = cross2d(pb, pc, (u, v)) / area2;
+                let l1 = cross2d(pc, pa, (u, v)) / area2;
+                let l2 = cross2d(pa, pb, (u, v)) / area2;
+                if l0 > 1e-3 && l1 > 1e-3 && l2 > 1e-3 {
+                    hit = Some(ti);
+                    break;
+                }
+            }
+            if let Some(ti) = hit {
+                let p3 = nurbs.eval_point(u, v);
+                if !p3.is_finite() {
+                    continue;
+                }
+                let lid = all_uv.len();
+                all_uv.push((u, v));
+                all_vid.push(mesh.add_vert(p3));
+                let [a, b, c] = tris[ti];
+                tris[ti] = [a, b, lid];
+                tris.push([b, c, lid]);
+                tris.push([c, a, lid]);
+            }
+        }
+        // Lawson Delaunay edge-flip passes on non-boundary interior edges for well-shaped triangles.
+        // Use BTreeMap for deterministic edge visitation order across runs (#867).
+        for _ in 0..24 {
+            let mut edge_map: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+            for (ti, &tri) in tris.iter().enumerate() {
+                for k in 0..3 {
+                    let u = tri[k];
+                    let v = tri[(k + 1) % 3];
+                    let opp = tri[(k + 2) % 3];
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    edge_map.entry(key).or_default().push((ti, opp));
+                }
+            }
+            let mut flipped_any = false;
+            let mut touched = vec![false; tris.len()];
+            for ((u, v), inc) in edge_map {
+                if inc.len() != 2 || boundary_edges.contains_key(&(u, v)) {
+                    continue;
+                }
+                let (t0, d0) = inc[0];
+                let (t1, d1) = inc[1];
+                if touched[t0] || touched[t1] {
+                    continue;
+                }
+                let (pu, pv, p0, p1) = (all_uv[u], all_uv[v], all_uv[d0], all_uv[d1]);
+                // Keep CCW orientation on the two triangles: find which triangle has (u, v) vs (v, u).
+                let t0_has_uv = (0..3).any(|k| tris[t0][k] == u && tris[t0][(k + 1) % 3] == v);
+                let (a, b, c, d) = if t0_has_uv {
+                    (u, v, d0, d1)
+                } else {
+                    (v, u, d0, d1)
+                };
+                let (pa, pb, pc, pd) = (all_uv[a], all_uv[b], all_uv[c], all_uv[d]);
+                // Ensure quadrilateral (a, d, b, c) is strictly convex before considering a flip.
+                if cross2d(pc, pa, pd) <= 1e-12 || cross2d(pd, pb, pc) <= 1e-12 {
+                    continue;
+                }
+                // Delaunay incircle test: flip if d lies strictly inside circumcircle of (a, b, c).
+                let incircle = {
+                    let ax = pa.0 - pd.0;
+                    let ay = pa.1 - pd.1;
+                    let bx = pb.0 - pd.0;
+                    let by = pb.1 - pd.1;
+                    let cx = pc.0 - pd.0;
+                    let cy = pc.1 - pd.1;
+                    (ax * ax + ay * ay) * (bx * cy - cx * by)
+                        - (bx * bx + by * by) * (ax * cy - cx * ay)
+                        + (cx * cx + cy * cy) * (ax * by - bx * ay)
+                };
+                let _ = (pu, pv, p0, p1);
+                if incircle > 1e-12 {
+                    tris[t0] = [a, d, c];
+                    tris[t1] = [d, b, c];
+                    touched[t0] = true;
+                    touched[t1] = true;
+                    flipped_any = true;
+                }
+            }
+            if !flipped_any {
+                break;
+            }
+        }
+    }
+
+    // Preserve the exact STEP `EDGE_LOOP` boundary winding so shared edges cancel with adjacent
+    // faces regardless of the NURBS patch's (u, v) handedness.
+    let flip = orig_outer_uv_area < 0.0;
+
+    for [a, b, c] in tris {
+        let verts = if flip {
+            SmallVec::from_slice(&[all_vid[a], all_vid[c], all_vid[b]])
+        } else {
+            SmallVec::from_slice(&[all_vid[a], all_vid[b], all_vid[c]])
+        };
+        let fi = mesh.add_face(verts, op_id, Some("nurbs"));
+        mesh.faces[fi].mat_id = mat_id;
+    }
+    Ok(())
+}
+
 fn tessellate_planar_face(
     mesh: &mut PolyMesh,
     origin: Vec3,
@@ -1119,7 +1778,21 @@ fn tessellate_planar_face(
     let v = normal.cross(u).normalized();
     let proj = |p: Vec3| ((p - origin).dot(u), (p - origin).dot(v));
 
-    let outer_idx = loops.iter().position(|&(_, is_out)| is_out).unwrap_or(0);
+    let outer_idx = loops
+        .iter()
+        .position(|&(_, is_out)| is_out)
+        .unwrap_or_else(|| {
+            loops
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    let aa = signed_area_2d(&a.0.iter().map(|&p| proj(p)).collect::<Vec<_>>()).abs();
+                    let ab = signed_area_2d(&b.0.iter().map(|&p| proj(p)).collect::<Vec<_>>()).abs();
+                    aa.total_cmp(&ab)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
     let mut outer_2d: Vec<(f64, f64)> = loops[outer_idx].0.iter().map(|&p| proj(p)).collect();
     let mut outer_3d = loops[outer_idx].0.clone();
     if signed_area_2d(&outer_2d) < 0.0 {
@@ -1449,6 +2122,277 @@ fn stitch_holes_into_polygon(
     (stitched_2d, stitched_v)
 }
 
+/// Tessellate a `SURFACE_OF_LINEAR_EXTRUSION` face directly from its sampled STEP boundary loops
+/// so shared curve samples weld watertightly to adjacent end caps and side walls (#878).
+fn tessellate_linear_extrusion_face(
+    mesh: &mut PolyMesh,
+    dir: Vec3,
+    loops: &[(Vec<Vec3>, bool)],
+    mat_id: u16,
+    op_id: u32,
+) {
+    let ax = dir.normalized();
+    if ax.len_sq() < 0.5 || loops.is_empty() {
+        return;
+    }
+    let proj_perp = |p: Vec3| p - ax * p.dot(ax);
+
+    let emit_face = |mesh: &mut PolyMesh, indices: &[usize]| {
+        if indices.len() < 3 {
+            return;
+        }
+        let fi = mesh.add_face(SmallVec::from_slice(indices), op_id, Some("step_extrude"));
+        mesh.faces[fi].mat_id = mat_id;
+    };
+
+    // Case 1: Closed extruded profile (2 loops at distinct extrusion stations, e.g. seam-split loop).
+    if let [(a, _), (b, _)] = loops {
+        if a.len() >= 3 && b.len() >= 3 {
+            // Keep `a` in original STEP loop order; reverse `b` so both traverse the cross-section
+            // in the same direction, then align `b_rev[0]` to `a[0]` in the perpendicular plane.
+            let mut b_rev = b.clone();
+            b_rev.reverse();
+            let a0_perp = proj_perp(a[0]);
+            if let Some((start_b, _)) = b_rev.iter().enumerate().min_by(|(_, p), (_, q)| {
+                (proj_perp(**p) - a0_perp)
+                    .len_sq()
+                    .total_cmp(&(proj_perp(**q) - a0_perp).len_sq())
+            }) {
+                b_rev.rotate_left(start_b);
+            }
+            let va: Vec<usize> = a.iter().map(|&p| mesh.add_vert(p)).collect();
+            let vb: Vec<usize> = b_rev.iter().map(|&p| mesh.add_vert(p)).collect();
+            let sa = closed_transverse_arc_params(a, ax);
+            let sb = closed_transverse_arc_params(&b_rev, ax);
+            let (mut i, mut j) = (0usize, 0usize);
+            let (na, nb) = (va.len(), vb.len());
+            while i < na || j < nb {
+                let pa = if i < na { sa[i + 1] } else { f64::INFINITY };
+                let pb = if j < nb { sb[j + 1] } else { f64::INFINITY };
+                let ai = va[i % na];
+                let bj = vb[j % nb];
+                if (pa - pb).abs() < 1e-4 && i < na && j < nb {
+                    let ai1 = va[(i + 1) % na];
+                    let bj1 = vb[(j + 1) % nb];
+                    emit_face(mesh, &[ai, ai1, bj1, bj]);
+                    i += 1;
+                    j += 1;
+                } else if pa < pb && i < na {
+                    let ai1 = va[(i + 1) % na];
+                    emit_face(mesh, &[ai, ai1, bj]);
+                    i += 1;
+                } else if j < nb {
+                    let bj1 = vb[(j + 1) % nb];
+                    emit_face(mesh, &[ai, bj1, bj]);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            return;
+        }
+    }
+
+    // Case 2: Open extruded profile (1 loop consisting of 2 opposite profile chains joined by
+    // 2 ruling edges parallel to `ax`, e.g. an extruded Bézier arc in #878).
+    if let [(pts, _)] = loops {
+        let n = pts.len();
+        if n >= 4 {
+            let is_ruling: Vec<bool> = (0..n)
+                .map(|k| {
+                    let d = pts[(k + 1) % n] - pts[k];
+                    let len = d.len();
+                    if len <= 1e-9 {
+                        return false;
+                    }
+                    let dt = d.dot(ax).abs();
+                    let d_perp = (d - ax * d.dot(ax)).len();
+                    dt > 1e-7 && d_perp <= 1e-3 * len
+                })
+                .collect();
+
+            // Find maximal contiguous runs of ruling edges.
+            let mut ruling_runs: Vec<(usize, usize)> = Vec::new();
+            let first_non_ruling = is_ruling.iter().position(|&r| !r);
+            if let Some(base) = first_non_ruling {
+                let mut offset = 0usize;
+                while offset < n {
+                    let idx = (base + offset) % n;
+                    if is_ruling[idx] {
+                        let start = idx;
+                        let mut len = 0usize;
+                        while offset < n && is_ruling[(base + offset) % n] {
+                            len += 1;
+                            offset += 1;
+                        }
+                        ruling_runs.push((start, len));
+                    } else {
+                        offset += 1;
+                    }
+                }
+            }
+
+            if ruling_runs.len() == 2 && ruling_runs[0].1 == 1 && ruling_runs[1].1 == 1 {
+                let r0 = ruling_runs[0].0; // edge r0 -> (r0+1)%n
+                let r1 = ruling_runs[1].0; // edge r1 -> (r1+1)%n
+                let collect_chain = |start: usize, end: usize| -> Vec<Vec3> {
+                    let mut out = Vec::new();
+                    let mut cur = start;
+                    loop {
+                        out.push(pts[cur]);
+                        if cur == end {
+                            break;
+                        }
+                        cur = (cur + 1) % n;
+                    }
+                    out
+                };
+                // chain_a runs from (r1+1)%n -> ... -> r0 (exact loop order).
+                // chain_b runs from (r0+1)%n -> ... -> r1 (exact loop order).
+                let chain_a = collect_chain((r1 + 1) % n, r0);
+                let mut chain_b = collect_chain((r0 + 1) % n, r1);
+                chain_b.reverse(); // align chain_b[0] with chain_a[0] on ruling r1, end on r0.
+                if chain_a.len() >= 2 && chain_b.len() >= 2 {
+                    let va: Vec<usize> = chain_a.iter().map(|&p| mesh.add_vert(p)).collect();
+                    let vb: Vec<usize> = chain_b.iter().map(|&p| mesh.add_vert(p)).collect();
+                    let sa = open_transverse_arc_params(&chain_a, ax);
+                    let sb = open_transverse_arc_params(&chain_b, ax);
+                    let (mut i, mut j) = (0usize, 0usize);
+                    let (na, nb) = (va.len() - 1, vb.len() - 1);
+                    while i < na || j < nb {
+                        let pa = if i < na { sa[i + 1] } else { f64::INFINITY };
+                        let pb = if j < nb { sb[j + 1] } else { f64::INFINITY };
+                        if (pa - pb).abs() < 1e-4 && i < na && j < nb {
+                            emit_face(mesh, &[va[i], va[i + 1], vb[j + 1], vb[j]]);
+                            i += 1;
+                            j += 1;
+                        } else if pa < pb && i < na {
+                            emit_face(mesh, &[va[i], va[i + 1], vb[j]]);
+                            i += 1;
+                        } else if j < nb {
+                            emit_face(mesh, &[va[i], vb[j + 1], vb[j]]);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // Fallback: project loops into 2D (dominant transverse axis, extrusion axis) and ear-clip.
+    let all_pts: Vec<Vec3> = loops.iter().flat_map(|(l, _)| l.iter().copied()).collect();
+    if all_pts.len() < 3 {
+        return;
+    }
+    let u = {
+        let fb = if ax.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        ax.cross(fb).normalized()
+    };
+    let v = ax.cross(u).normalized();
+    // Pick transverse projection direction with largest span.
+    let span_u = all_pts
+        .iter()
+        .map(|p| p.dot(u))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), x| {
+            (mn.min(x), mx.max(x))
+        });
+    let span_v = all_pts
+        .iter()
+        .map(|p| p.dot(v))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), x| {
+            (mn.min(x), mx.max(x))
+        });
+    let s_ax = if (span_u.1 - span_u.0) >= (span_v.1 - span_v.0) {
+        u
+    } else {
+        v
+    };
+    let proj = |p: Vec3| (p.dot(s_ax), p.dot(ax));
+    let outer_idx = loops
+        .iter()
+        .position(|&(_, is_out)| is_out)
+        .unwrap_or(0);
+    let mut outer_2d: Vec<(f64, f64)> = loops[outer_idx].0.iter().map(|&p| proj(p)).collect();
+    let mut outer_3d = loops[outer_idx].0.clone();
+    let orig_area = signed_area_2d(&outer_2d);
+    if orig_area < 0.0 {
+        outer_2d.reverse();
+        outer_3d.reverse();
+    }
+    let outer_vids: Vec<usize> = outer_3d.iter().map(|&p| mesh.add_vert(p)).collect();
+    let mut holes: Vec<HoleLoop2D> = Vec::new();
+    for (li, (pts, _)) in loops.iter().enumerate() {
+        if li == outer_idx {
+            continue;
+        }
+        let mut h2: Vec<(f64, f64)> = pts.iter().map(|&p| proj(p)).collect();
+        let mut h3 = pts.clone();
+        if signed_area_2d(&h2) > 0.0 {
+            h2.reverse();
+            h3.reverse();
+        }
+        let hv: Vec<usize> = h3.iter().map(|&p| mesh.add_vert(p)).collect();
+        holes.push((h2, hv));
+    }
+    let (stitched_2d, stitched_v) = stitch_holes_into_polygon(outer_2d, outer_vids, holes);
+    let flip = orig_area < 0.0;
+    for [a, b, c] in ear_clip_simple(&stitched_2d, &stitched_v) {
+        if flip {
+            emit_face(mesh, &[a, c, b]);
+        } else {
+            emit_face(mesh, &[a, b, c]);
+        }
+    }
+}
+
+fn open_transverse_arc_params(pts: &[Vec3], ax: Vec3) -> Vec<f64> {
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0);
+    for w in pts.windows(2) {
+        let d = w[1] - w[0];
+        let perp = (d - ax * d.dot(ax)).len();
+        cum.push(cum.last().copied().unwrap_or(0.0) + perp);
+    }
+    let total = cum.last().copied().unwrap_or(0.0);
+    if total > 1e-12 {
+        for s in &mut cum {
+            *s /= total;
+        }
+    } else if pts.len() > 1 {
+        let denom = (pts.len() - 1) as f64;
+        for (i, s) in cum.iter_mut().enumerate() {
+            *s = i as f64 / denom;
+        }
+    }
+    cum
+}
+
+fn closed_transverse_arc_params(pts: &[Vec3], ax: Vec3) -> Vec<f64> {
+    let n = pts.len();
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0);
+    for i in 0..n {
+        let d = pts[(i + 1) % n] - pts[i];
+        let perp = (d - ax * d.dot(ax)).len();
+        cum.push(cum.last().copied().unwrap_or(0.0) + perp);
+    }
+    let total = cum.last().copied().unwrap_or(0.0);
+    if total > 1e-12 {
+        for s in &mut cum {
+            *s /= total;
+        }
+    } else if n > 0 {
+        let denom = n as f64;
+        for (i, s) in cum.iter_mut().enumerate() {
+            *s = i as f64 / denom;
+        }
+    }
+    cum
+}
+
 // Measure around the axis, keeping the original samples so adjacent faces
 // weld even when their local STEP frames and sampling densities differ.
 fn ordered_rim(points: &[Vec3], origin: Vec3, axis: Vec3) -> Option<Vec<(f64, Vec3)>> {
@@ -1632,6 +2576,637 @@ fn sphere_zone(
     Some(())
 }
 
+type UvLoop3d = (Vec<(f64, f64)>, Vec<Vec3>, bool);
+type RevolvedUvLoop = (Vec<(f64, f64)>, Vec<Vec3>, bool, f64);
+/// Mean height, unrolled `(angle, height)` points and 3D points of a loop around the axis.
+type WrapChain = (f64, Vec<(f64, f64)>, Vec<Vec3>);
+
+struct TrimmedUvInput {
+    all_uv: Vec<(f64, f64)>,
+    all_vid: Vec<usize>,
+    outer_uv: Vec<(f64, f64)>,
+    outer_lid: Vec<usize>,
+    holes: Vec<HoleLoop2D>,
+    locked_edges: BTreeSet<(usize, usize)>,
+    interior_candidates: Vec<(f64, f64)>,
+    flip_winding: bool,
+    sr: Option<SurfaceRef>,
+    mat_id: u16,
+    op_id: u32,
+    tag: &'static str,
+}
+
+/// Shared trimmed 2D-UV triangulator with visibility-verified hole stitching, interior point
+/// refinement (including interior non-locked diagonal splitting), and deterministic `BTreeMap`
+/// Lawson Delaunay edge flips (#855). Boundary and seam edges in `locked_edges` are never split
+/// or flipped, guaranteeing zero T-junctions against adjacent STEP faces.
+fn triangulate_uv_trimmed(
+    mesh: &mut PolyMesh,
+    mut inp: TrimmedUvInput,
+    eval_uv: impl Fn(f64, f64) -> Vec3,
+) -> bool {
+    let (stitched_uv, stitched_lid) = if inp.holes.is_empty() {
+        (inp.outer_uv, inp.outer_lid)
+    } else {
+        stitch_holes_into_polygon(inp.outer_uv, inp.outer_lid, inp.holes)
+    };
+    let mut tris = ear_clip_simple(&stitched_uv, &stitched_lid);
+    if tris.is_empty() {
+        return false;
+    }
+
+    for (u, v) in inp.interior_candidates {
+        let mut hit_interior = None;
+        let mut hit_edge: Option<(usize, usize, usize)> = None;
+        for (ti, &[a, b, c]) in tris.iter().enumerate() {
+            let (pa, pb, pc) = (inp.all_uv[a], inp.all_uv[b], inp.all_uv[c]);
+            let area2 = cross2d(pa, pb, pc);
+            if area2 <= 1e-12 {
+                continue;
+            }
+            let l0 = cross2d(pb, pc, (u, v)) / area2;
+            let l1 = cross2d(pc, pa, (u, v)) / area2;
+            let l2 = cross2d(pa, pb, (u, v)) / area2;
+            if l0 > 1e-3 && l1 > 1e-3 && l2 > 1e-3 {
+                hit_interior = Some(ti);
+                break;
+            }
+            if l0 >= -1e-6 && l1 >= -1e-6 && l2 >= -1e-6 {
+                let edge_pair = if l0 <= 1e-3 && l1 > 1e-3 && l2 > 1e-3 {
+                    Some((b, c))
+                } else if l1 <= 1e-3 && l0 > 1e-3 && l2 > 1e-3 {
+                    Some((c, a))
+                } else if l2 <= 1e-3 && l0 > 1e-3 && l1 > 1e-3 {
+                    Some((a, b))
+                } else {
+                    None
+                };
+                if let Some((eu, ev)) = edge_pair {
+                    let key = if eu < ev { (eu, ev) } else { (ev, eu) };
+                    if !inp.locked_edges.contains(&key) {
+                        hit_edge = Some((ti, eu, ev));
+                    }
+                }
+            }
+        }
+        if let Some(ti) = hit_interior {
+            let p3 = eval_uv(u, v);
+            if !p3.is_finite() {
+                continue;
+            }
+            let lid = inp.all_uv.len();
+            inp.all_uv.push((u, v));
+            inp.all_vid.push(mesh.add_vert(p3));
+            let [a, b, c] = tris[ti];
+            tris[ti] = [a, b, lid];
+            tris.push([b, c, lid]);
+            tris.push([c, a, lid]);
+        } else if let Some((t0, eu, ev)) = hit_edge {
+            let opp = tris.iter().enumerate().find_map(|(tj, &tri)| {
+                if tj == t0 {
+                    return None;
+                }
+                for k in 0..3 {
+                    if tri[k] == ev && tri[(k + 1) % 3] == eu {
+                        return Some((tj, tri[(k + 2) % 3]));
+                    }
+                }
+                None
+            });
+            if let Some((t1, d1)) = opp {
+                let d0 = tris[t0].iter().copied().find(|&w| w != eu && w != ev);
+                if let Some(d0) = d0 {
+                    let p3 = eval_uv(u, v);
+                    if !p3.is_finite() {
+                        continue;
+                    }
+                    let lid = inp.all_uv.len();
+                    inp.all_uv.push((u, v));
+                    inp.all_vid.push(mesh.add_vert(p3));
+                    tris[t0] = [eu, lid, d0];
+                    tris.push([lid, ev, d0]);
+                    tris[t1] = [ev, lid, d1];
+                    tris.push([lid, eu, d1]);
+                }
+            }
+        }
+    }
+
+    // Deterministic Lawson Delaunay edge flips on non-locked interior edges.
+    for _ in 0..256 {
+        let mut edge_map: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+        for (ti, &tri) in tris.iter().enumerate() {
+            for k in 0..3 {
+                let u = tri[k];
+                let v = tri[(k + 1) % 3];
+                let opp = tri[(k + 2) % 3];
+                let key = if u < v { (u, v) } else { (v, u) };
+                edge_map.entry(key).or_default().push((ti, opp));
+            }
+        }
+        let mut flipped_any = false;
+        let mut touched = vec![false; tris.len()];
+        for ((u, v), inc) in edge_map {
+            if inc.len() != 2 || inp.locked_edges.contains(&(u, v)) {
+                continue;
+            }
+            let (t0, d0) = inc[0];
+            let (t1, d1) = inc[1];
+            if touched[t0] || touched[t1] {
+                continue;
+            }
+            let t0_has_uv = (0..3).any(|k| tris[t0][k] == u && tris[t0][(k + 1) % 3] == v);
+            let (a, b, c, d) = if t0_has_uv {
+                (u, v, d0, d1)
+            } else {
+                (v, u, d0, d1)
+            };
+            let (pa, pb, pc, pd) = (inp.all_uv[a], inp.all_uv[b], inp.all_uv[c], inp.all_uv[d]);
+            if cross2d(pc, pa, pd) <= 1e-12 || cross2d(pd, pb, pc) <= 1e-12 {
+                continue;
+            }
+            let incircle = {
+                let ax = pa.0 - pd.0;
+                let ay = pa.1 - pd.1;
+                let bx = pb.0 - pd.0;
+                let by = pb.1 - pd.1;
+                let cx = pc.0 - pd.0;
+                let cy = pc.1 - pd.1;
+                (ax * ax + ay * ay) * (bx * cy - cx * by)
+                    - (bx * bx + by * by) * (ax * cy - cx * ay)
+                    + (cx * cx + cy * cy) * (ax * by - bx * ay)
+            };
+            if incircle > 1e-12 {
+                tris[t0] = [a, d, c];
+                tris[t1] = [d, b, c];
+                touched[t0] = true;
+                touched[t1] = true;
+                flipped_any = true;
+            }
+        }
+        if !flipped_any {
+            break;
+        }
+    }
+
+    let mut emitted = false;
+    for [a, b, c] in tris {
+        let (va, vb, vc) = (inp.all_vid[a], inp.all_vid[b], inp.all_vid[c]);
+        if va == vb || vb == vc || vc == va {
+            continue;
+        }
+        let verts = if inp.flip_winding {
+            SmallVec::from_slice(&[va, vc, vb])
+        } else {
+            SmallVec::from_slice(&[va, vb, vc])
+        };
+        let fi = mesh.add_face(verts, inp.op_id, Some(inp.tag));
+        mesh.faces[fi].surface = inp.sr;
+        mesh.faces[fi].mat_id = inp.mat_id;
+        emitted = true;
+    }
+    emitted
+}
+
+/// Unwrap a 3D loop continuously in polar angle around `(origin, ax, u, v)`.
+/// Returns `(angles, zs, net_winding)`.
+fn unwrap_revolved_loop(
+    pts: &[Vec3],
+    origin: Vec3,
+    ax: Vec3,
+    u: Vec3,
+    v: Vec3,
+) -> Option<(Vec<f64>, Vec<f64>, f64)> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let mut angles = Vec::with_capacity(pts.len());
+    let mut zs = Vec::with_capacity(pts.len());
+    let raw_ang = |p: Vec3| -> (f64, f64) {
+        let d = p - origin;
+        let z = d.dot(ax);
+        let a = d.dot(v).atan2(d.dot(u));
+        (a, z)
+    };
+    let wrap_delta = |mut da: f64| -> f64 {
+        while da > std::f64::consts::PI {
+            da -= std::f64::consts::TAU;
+        }
+        while da <= -std::f64::consts::PI {
+            da += std::f64::consts::TAU;
+        }
+        da
+    };
+    let (a0, z0) = raw_ang(pts[0]);
+    angles.push(a0);
+    zs.push(z0);
+    let mut cur = a0;
+    let mut prev_raw = a0;
+    for &p in &pts[1..] {
+        let (ra, z) = raw_ang(p);
+        cur += wrap_delta(ra - prev_raw);
+        prev_raw = ra;
+        angles.push(cur);
+        zs.push(z);
+    }
+    let close_cur = cur + wrap_delta(a0 - prev_raw);
+    let net_winding = close_cur - a0;
+    Some((angles, zs, net_winding))
+}
+
+/// General trimmed surface tessellator for cylinders and cones (#855):
+/// handles 2 loops winding once around the axis (plain or notched rims) + interior window/cross-hole
+/// loops (via seam-unwrapping with exact shared 3D seam vertices) as well as partial cylinder/cone
+/// patches (non-ring loops).
+/// Returns `false` if the trim configuration cannot be represented cleanly so the face is
+/// reported in `skipped_faces` rather than emitting an untrimmed full surface.
+fn tessellate_revolved_trimmed(
+    mesh: &mut PolyMesh,
+    origin: Vec3,
+    ax: Vec3,
+    r_scale: f64,
+    loops: &[(Vec<Vec3>, bool)],
+    band: &StepBand,
+    eval_az: impl Fn(f64, f64) -> Vec3,
+) -> bool {
+    if loops.is_empty() || !r_scale.is_finite() || r_scale <= 1e-9 {
+        return false;
+    }
+    let tau = std::f64::consts::TAU;
+    let u = {
+        let fb = if ax.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        ax.cross(fb).normalized()
+    };
+    let v = ax.cross(u).normalized();
+
+    // Loops that go once around the axis (`wraps`) versus loops that do not (`non_rims`).
+    let mut wraps: Vec<usize> = Vec::new();
+    let mut non_rims: Vec<(usize, Vec<f64>, Vec<f64>)> = Vec::new();
+    for (li, (pts, _)) in loops.iter().enumerate() {
+        let Some((angs, zs, winding)) = unwrap_revolved_loop(pts, origin, ax, u, v) else {
+            return false;
+        };
+        if winding.abs() > std::f64::consts::PI {
+            wraps.push(li);
+        } else if winding.abs() < 0.25 {
+            non_rims.push((li, angs, zs));
+        } else {
+            return false;
+        }
+    }
+
+    // Case 1: Two full-revolution loops + any interior hole loops (window, cross-hole, etc.).
+    // A wrapping loop need not be a rim: a notch through an end gives it axial edges (#916).
+    if wraps.len() == 2 {
+        // Run each loop towards increasing angle, and measure its mean height over one turn.
+        let chain = |li: usize| -> Option<WrapChain> {
+            let mut pts = loops[li].0.clone();
+            if unwrap_revolved_loop(&pts, origin, ax, u, v)?.2 < 0.0 {
+                pts.reverse();
+            }
+            let (angs, zs, winding) = unwrap_revolved_loop(&pts, origin, ax, u, v)?;
+            let n = angs.len();
+            let mut height = 0.0;
+            for i in 0..n {
+                let (next_a, next_z) = if i + 1 < n {
+                    (angs[i + 1], zs[i + 1])
+                } else {
+                    (angs[0] + winding, zs[0])
+                };
+                height += 0.5 * (zs[i] + next_z) * (next_a - angs[i]);
+            }
+            Some((height / tau, angs.into_iter().zip(zs).collect(), pts))
+        };
+        let (Some(first), Some(second)) = (chain(wraps[0]), chain(wraps[1])) else {
+            return false;
+        };
+        if (second.0 - first.0).abs() <= 1e-9 {
+            return false;
+        }
+        let ((_, lower_az, lower), (_, upper_az, upper)) = if second.0 > first.0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+
+        // Every boundary segment in the unrolled (arc length, height) plane. Only the angle curves
+        // the surface, so squash tall faces to keep the triangles below narrow in angle.
+        let (z_lo, z_hi) = lower_az
+            .iter()
+            .chain(&upper_az)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, z)| {
+                (lo.min(z), hi.max(z))
+            });
+        let squash = (r_scale * tau / 20.0 / ((z_hi - z_lo) / 8.0)).min(1.0);
+        let to_uv = |(a, z): (f64, f64)| (r_scale * a, squash * z);
+        let mut walls: Vec<((f64, f64), (f64, f64))> = Vec::new();
+        for az in [&lower_az, &upper_az] {
+            for i in 0..az.len() {
+                let next = if i + 1 < az.len() {
+                    az[i + 1]
+                } else {
+                    (az[0].0 + tau, az[0].1)
+                };
+                walls.push((to_uv(az[i]), to_uv(next)));
+            }
+        }
+        for (_, angs, zs) in &non_rims {
+            for i in 0..angs.len() {
+                let j = (i + 1) % angs.len();
+                walls.push((to_uv((angs[i], zs[i])), to_uv((angs[j], zs[j]))));
+            }
+        }
+
+        // The seam joins a vertex of each loop without crossing or touching the boundary
+        // (including its copies one turn away). Try the most nearly axial joins first.
+        const SEAM_TRIES: usize = 8;
+        let mut joins: Vec<(f64, usize, usize, f64)> = Vec::new();
+        for (i, &(a_low, _)) in lower_az.iter().enumerate() {
+            let mut near: Vec<(f64, usize, usize, f64)> = upper_az
+                .iter()
+                .enumerate()
+                .map(|(j, &(a_up, _))| {
+                    let shift = ((a_low - a_up) / tau).round() * tau;
+                    ((a_up + shift - a_low).abs(), i, j, shift)
+                })
+                .collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            joins.extend(near.into_iter().take(SEAM_TRIES));
+        }
+        joins.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let visible = |&&(_, i, j, shift): &&(f64, usize, usize, f64)| -> bool {
+            let from = to_uv(lower_az[i]);
+            let to = to_uv((upper_az[j].0 + shift, upper_az[j].1));
+            walls.iter().all(|&(c, d)| {
+                (-2..=2).all(|k| {
+                    let ds = r_scale * tau * f64::from(k);
+                    !segments_block_bridge_2d(from, to, (c.0 + ds, c.1), (d.0 + ds, d.1))
+                })
+            })
+        };
+        let Some(&(_, b_idx, t_idx, t_shift)) = joins.iter().find(visible) else {
+            return false;
+        };
+
+        let lower_vids: Vec<usize> = lower.iter().map(|&p| mesh.add_vert(p)).collect();
+        let upper_vids: Vec<usize> = upper.iter().map(|&p| mesh.add_vert(p)).collect();
+        let (a_b0, z_b0) = lower_az[b_idx];
+        let (a_t0, z_t0) = (upper_az[t_idx].0 + t_shift, upper_az[t_idx].1);
+
+        const SEAM_SEGS: usize = 6;
+        let mut seam_mid: Vec<(f64, f64, usize)> = Vec::with_capacity(SEAM_SEGS - 1);
+        for s in 1..SEAM_SEGS {
+            let frac = s as f64 / SEAM_SEGS as f64;
+            let a_s = a_b0 + (a_t0 - a_b0) * frac;
+            let z_s = z_b0 + (z_t0 - z_b0) * frac;
+            let p_s = eval_az(a_s, z_s);
+            seam_mid.push((a_s, z_s, mesh.add_vert(p_s)));
+        }
+
+        let mut all_uv: Vec<(f64, f64)> = Vec::new();
+        let mut all_vid: Vec<usize> = Vec::new();
+        let mut locked_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut push_outer = |a: f64, z: f64, vid: usize| -> usize {
+            let lid = all_uv.len();
+            all_uv.push(to_uv((a, z)));
+            all_vid.push(vid);
+            lid
+        };
+
+        // Lower loop left to right, seam up, upper loop right to left, seam down.
+        let mut outer_lid: Vec<usize> = Vec::new();
+        let n_low = lower_az.len();
+        for k in b_idx..=b_idx + n_low {
+            let turn = if k < n_low { 0.0 } else { tau };
+            let (a, z) = lower_az[k % n_low];
+            outer_lid.push(push_outer(a + turn, z, lower_vids[k % n_low]));
+        }
+        for &(a_s, z_s, svid) in &seam_mid {
+            outer_lid.push(push_outer(a_s + tau, z_s, svid));
+        }
+        let n_up = upper_az.len();
+        for k in (t_idx..=t_idx + n_up).rev() {
+            let turn = if k < n_up { 0.0 } else { tau };
+            let (a, z) = upper_az[k % n_up];
+            outer_lid.push(push_outer(a + turn + t_shift, z, upper_vids[k % n_up]));
+        }
+        for &(a_s, z_s, svid) in seam_mid.iter().rev() {
+            outer_lid.push(push_outer(a_s, z_s, svid));
+        }
+
+        let outer_uv: Vec<(f64, f64)> = outer_lid.iter().map(|&lid| all_uv[lid]).collect();
+        for i in 0..outer_lid.len() {
+            let a = outer_lid[i];
+            let b = outer_lid[(i + 1) % outer_lid.len()];
+            locked_edges.insert(if a < b { (a, b) } else { (b, a) });
+        }
+
+        // Move each hole by whole turns until it lies inside the unrolled outline.
+        let inside = |(x, y): (f64, f64)| -> bool {
+            let mut odd = false;
+            for (i, &(x0, y0)) in outer_uv.iter().enumerate() {
+                let (x1, y1) = outer_uv[(i + 1) % outer_uv.len()];
+                if (y0 > y) != (y1 > y) && x < x0 + (x1 - x0) * (y - y0) / (y1 - y0) {
+                    odd = !odd;
+                }
+            }
+            odd
+        };
+        let mut holes: Vec<HoleLoop2D> = Vec::with_capacity(non_rims.len());
+        for (li, angs, zs) in &non_rims {
+            let Some(shift) = (-3..=3)
+                .map(|k| f64::from(k) * tau)
+                .find(|&shift| inside(to_uv((angs[0] + shift, zs[0]))))
+            else {
+                return false;
+            };
+            let pts = &loops[*li].0;
+            let mut h_uv: Vec<(f64, f64)> = angs
+                .iter()
+                .zip(zs.iter())
+                .map(|(&a, &z)| to_uv((a + shift, z)))
+                .collect();
+            let mut h_pts = pts.clone();
+            if signed_area_2d(&h_uv) > 0.0 {
+                h_uv.reverse();
+                h_pts.reverse();
+            }
+            let mut h_lid = Vec::with_capacity(h_uv.len());
+            for (&uv, &p) in h_uv.iter().zip(h_pts.iter()) {
+                let lid = all_uv.len();
+                all_uv.push(uv);
+                all_vid.push(mesh.add_vert(p));
+                h_lid.push(lid);
+            }
+            for i in 0..h_lid.len() {
+                let a = h_lid[i];
+                let b = h_lid[(i + 1) % h_lid.len()];
+                locked_edges.insert(if a < b { (a, b) } else { (b, a) });
+            }
+            holes.push((h_uv, h_lid));
+        }
+        let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(s, z) in &outer_uv {
+            s_min = s_min.min(s);
+            s_max = s_max.max(s);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+        let mut interior_candidates = Vec::new();
+        const U_GRID: usize = 20;
+        const V_GRID: usize = 8;
+        for i in 1..U_GRID {
+            let s = s_min + (s_max - s_min) * (i as f64 / U_GRID as f64);
+            for j in 1..V_GRID {
+                let z = z_min + (z_max - z_min) * (j as f64 / V_GRID as f64);
+                interior_candidates.push((s, z));
+            }
+        }
+
+        return triangulate_uv_trimmed(
+            mesh,
+            TrimmedUvInput {
+                all_uv,
+                all_vid,
+                outer_uv,
+                outer_lid,
+                holes,
+                locked_edges,
+                interior_candidates,
+                flip_winding: !band.sr.same_sense,
+                sr: Some(band.sr),
+                mat_id: band.mat_id,
+                op_id: band.op_id,
+                tag: band.tag,
+            },
+            |s, z| eval_az(s / r_scale, z / squash),
+        );
+    }
+
+    // Case 2: Non-ring patch loops (partial cylinder/cone face, or window touching a rim).
+    if wraps.is_empty() && !non_rims.is_empty() {
+        let mut uv_loops: Vec<RevolvedUvLoop> = Vec::with_capacity(non_rims.len());
+        for (li, angs, zs) in &non_rims {
+            let mean_a = angs.iter().sum::<f64>() / angs.len() as f64;
+            let uvs: Vec<(f64, f64)> = angs
+                .iter()
+                .zip(zs.iter())
+                .map(|(&a, &z)| (r_scale * a, z))
+                .collect();
+            uv_loops.push((uvs, loops[*li].0.clone(), loops[*li].1, mean_a));
+        }
+        let outer_idx = uv_loops
+            .iter()
+            .position(|(_, _, is_out, _)| *is_out)
+            .unwrap_or_else(|| {
+                uv_loops
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| {
+                        signed_area_2d(&a.0)
+                            .abs()
+                            .total_cmp(&signed_area_2d(&b.0).abs())
+                    })
+                    .map_or(0, |(i, _)| i)
+            });
+        let ref_a = uv_loops[outer_idx].3;
+        for (li, (uvs, _, _, mean_a)) in uv_loops.iter_mut().enumerate() {
+            if li == outer_idx {
+                continue;
+            }
+            let k_shift = ((ref_a - *mean_a) / tau).round();
+            if k_shift != 0.0 {
+                let ds = r_scale * k_shift * tau;
+                for uv in uvs.iter_mut() {
+                    uv.0 += ds;
+                }
+            }
+        }
+        let mut outer_uv = uv_loops[outer_idx].0.clone();
+        let mut outer_3d = uv_loops[outer_idx].1.clone();
+        let orig_area = signed_area_2d(&outer_uv);
+        if orig_area.abs() <= 1e-12 {
+            return false;
+        }
+        if orig_area < 0.0 {
+            outer_uv.reverse();
+            outer_3d.reverse();
+        }
+        let mut all_uv = Vec::new();
+        let mut all_vid = Vec::new();
+        let mut locked_edges = BTreeSet::new();
+        let mut add_ring = |uvs: &[(f64, f64)], pts: &[Vec3]| -> Vec<usize> {
+            let mut lids = Vec::with_capacity(uvs.len());
+            for (&uv, &p) in uvs.iter().zip(pts.iter()) {
+                let lid = all_uv.len();
+                all_uv.push(uv);
+                all_vid.push(mesh.add_vert(p));
+                lids.push(lid);
+            }
+            for i in 0..lids.len() {
+                let a = lids[i];
+                let b = lids[(i + 1) % lids.len()];
+                locked_edges.insert(if a < b { (a, b) } else { (b, a) });
+            }
+            lids
+        };
+        let outer_lid = add_ring(&outer_uv, &outer_3d);
+        let mut holes = Vec::new();
+        for (li, (uvs, pts, _, _)) in uv_loops.iter().enumerate() {
+            if li == outer_idx {
+                continue;
+            }
+            let mut h_uv = uvs.clone();
+            let mut h_3d = pts.clone();
+            if signed_area_2d(&h_uv) > 0.0 {
+                h_uv.reverse();
+                h_3d.reverse();
+            }
+            let h_lid = add_ring(&h_uv, &h_3d);
+            holes.push((h_uv, h_lid));
+        }
+        let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(s, z) in &outer_uv {
+            s_min = s_min.min(s);
+            s_max = s_max.max(s);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+        let mut interior_candidates = Vec::new();
+        let u_steps = (((s_max - s_min) / (r_scale * tau) * 24.0).ceil() as usize).clamp(4, 24);
+        let v_steps = 8usize;
+        for i in 1..u_steps {
+            let s = s_min + (s_max - s_min) * (i as f64 / u_steps as f64);
+            for j in 1..v_steps {
+                let z = z_min + (z_max - z_min) * (j as f64 / v_steps as f64);
+                interior_candidates.push((s, z));
+            }
+        }
+        return triangulate_uv_trimmed(
+            mesh,
+            TrimmedUvInput {
+                all_uv,
+                all_vid,
+                outer_uv,
+                outer_lid,
+                holes,
+                locked_edges,
+                interior_candidates,
+                flip_winding: orig_area < 0.0,
+                sr: Some(band.sr),
+                mat_id: band.mat_id,
+                op_id: band.op_id,
+                tag: band.tag,
+            },
+            |s, z| eval_az(s / r_scale, z),
+        );
+    }
+
+    false
+}
+
 fn tessellate_cylinder_face(
     mesh: &mut PolyMesh,
     origin: Vec3,
@@ -1644,44 +3219,15 @@ fn tessellate_cylinder_face(
     if band.bridge(mesh, loops, origin, ax).is_some() {
         return;
     }
-    let all_pts: Vec<Vec3> = loops.iter().flat_map(|(l, _)| l.iter().copied()).collect();
-    if all_pts.is_empty() {
-        return;
-    }
     let u = {
         let fb = if ax.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
         ax.cross(fb).normalized()
     };
     let v = ax.cross(u).normalized();
-    let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut angles = Vec::with_capacity(all_pts.len());
-    for &p in &all_pts {
-        let d = p - origin;
-        let z = d.dot(ax);
-        z_min = z_min.min(z);
-        z_max = z_max.max(z);
-        angles.push(d.dot(v).atan2(d.dot(u)));
-    }
-    if z_max - z_min <= 1e-9 {
-        return;
-    }
-
-    let (a_start, sweep, is_full) = angular_span(&angles);
-    let segs = ((sweep / std::f64::consts::TAU * 24.0).ceil() as usize).clamp(6, 32);
-    let mut ring0 = Vec::with_capacity(segs + 1);
-    let mut ring1 = Vec::with_capacity(segs + 1);
-    let count = if is_full { segs } else { segs + 1 };
-    for i in 0..count {
-        let a = a_start + sweep * (i as f64 / segs as f64);
+    let _ = tessellate_revolved_trimmed(mesh, origin, ax, radius, loops, &band, |a, z| {
         let (sa, ca) = a.sin_cos();
-        let rad = u * (radius * ca) + v * (radius * sa);
-        ring0.push(mesh.add_vert(origin + ax * z_min + rad));
-        ring1.push(mesh.add_vert(origin + ax * z_max + rad));
-    }
-    for i in 0..segs {
-        let ni = if is_full { (i + 1) % segs } else { i + 1 };
-        band.face(mesh, &[ring0[i], ring0[ni], ring1[ni], ring1[i]]);
-    }
+        origin + ax * z + u * (radius * ca) + v * (radius * sa)
+    });
 }
 
 fn tessellate_cone_face(
@@ -1701,11 +3247,6 @@ fn tessellate_cone_face(
     if all_pts.is_empty() {
         return;
     }
-    let u = {
-        let fb = if ax.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-        ax.cross(fb).normalized()
-    };
-    let v = ax.cross(u).normalized();
     let tan_a = semi_angle.tan();
     let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
     for &p in &all_pts {
@@ -1733,33 +3274,18 @@ fn tessellate_cone_face(
                 return;
             }
         }
-        z_min = z_min.min(z_apex);
-        z_max = z_max.max(z_apex);
     }
-    if z_max - z_min <= 1e-9 {
-        return;
-    }
-    let r0 = (base_radius + z_min * tan_a).max(0.0);
-    let r1 = (base_radius + z_max * tan_a).max(0.0);
-    let segs = 24usize;
-    let ring0: Vec<usize> = (0..segs)
-        .map(|i| {
-            let a = std::f64::consts::TAU * (i as f64 / segs as f64);
-            let (sa, ca) = a.sin_cos();
-            mesh.add_vert(origin + ax * z_min + u * (r0 * ca) + v * (r0 * sa))
-        })
-        .collect();
-    let ring1: Vec<usize> = (0..segs)
-        .map(|i| {
-            let a = std::f64::consts::TAU * (i as f64 / segs as f64);
-            let (sa, ca) = a.sin_cos();
-            mesh.add_vert(origin + ax * z_max + u * (r1 * ca) + v * (r1 * sa))
-        })
-        .collect();
-    for i in 0..segs {
-        let ni = (i + 1) % segs;
-        band.face(mesh, &[ring0[i], ring0[ni], ring1[ni], ring1[i]]);
-    }
+    let u = {
+        let fb = if ax.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        ax.cross(fb).normalized()
+    };
+    let v = ax.cross(u).normalized();
+    let avg_r = (base_radius + 0.5 * (z_min + z_max) * tan_a).abs().max(1e-3);
+    let _ = tessellate_revolved_trimmed(mesh, origin, ax, avg_r, loops, &band, |a, z| {
+        let r = (base_radius + z * tan_a).max(0.0);
+        let (sa, ca) = a.sin_cos();
+        origin + ax * z + u * (r * ca) + v * (r * sa)
+    });
 }
 
 fn tessellate_sphere_face(
@@ -1771,52 +3297,208 @@ fn tessellate_sphere_face(
     loops: &[(Vec<Vec3>, bool)],
     band: StepBand,
 ) {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return;
+    }
+    if loops.is_empty() {
+        let z = axis.normalized();
+        let x = (ref_dir - z * ref_dir.dot(z)).normalized();
+        let y = z.cross(x).normalized();
+        let u_segs = 24usize;
+        let v_segs = 8usize;
+        let mut rings = Vec::with_capacity(v_segs + 1);
+        for j in 0..=v_segs {
+            let phi = -std::f64::consts::FRAC_PI_2
+                + std::f64::consts::PI * (j as f64 / v_segs as f64);
+            let (sp, cp) = phi.sin_cos();
+            let mut ring = Vec::with_capacity(u_segs);
+            for i in 0..u_segs {
+                let theta = std::f64::consts::TAU * (i as f64 / u_segs as f64);
+                let (st, ct) = theta.sin_cos();
+                let p = center + (x * (cp * ct) + y * (cp * st) + z * sp) * radius;
+                ring.push(mesh.add_vert(p));
+            }
+            rings.push(ring);
+        }
+        for j in 0..v_segs {
+            for i in 0..u_segs {
+                let ni = (i + 1) % u_segs;
+                band.face(
+                    mesh,
+                    &[rings[j][i], rings[j][ni], rings[j + 1][ni], rings[j + 1][i]],
+                );
+            }
+        }
+        return;
+    }
     if sphere_zone(mesh, &band, loops, center, radius).is_some() {
         return;
     }
-    let z = axis.normalized();
-    let x = (ref_dir - z * ref_dir.dot(z)).normalized();
-    let y = z.cross(x).normalized();
-    let (mut lat_min, mut lat_max) = (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-    if let Some((lp, _)) = loops.first() {
-        let avg_z: f64 =
-            lp.iter().map(|&p| (p - center).dot(z)).sum::<f64>() / lp.len().max(1) as f64;
-        if avg_z.abs() < 1e-4 * radius {
-            let mut sweep = 0.0;
-            for w in lp.windows(2) {
-                sweep += (w[0] - center).cross(w[1] - center).dot(z);
+
+    // Trimmed spherical cap / hemisphere / multi-arc spherical patch via conformal stereographic
+    // projection from the antipodal pole `-pole` (#855). Keeps all exact STEP boundary vertices
+    // so adjacent planar/cylindrical/conical faces weld with zero boundary edges.
+    let outer_idx = loops.iter().position(|&(_, is_out)| is_out).unwrap_or(0);
+    let outer_pts = &loops[outer_idx].0;
+    if outer_pts.len() < 3 {
+        return;
+    }
+    let c_vec = rim_center(outer_pts) - center;
+    let mut area_vec = Vec3::ZERO;
+    for i in 0..outer_pts.len() {
+        let a = outer_pts[i] - center;
+        let b = outer_pts[(i + 1) % outer_pts.len()] - center;
+        area_vec += a.cross(b);
+    }
+    let c_dir = if c_vec.len() > 1e-5 * radius {
+        c_vec.normalized()
+    } else if area_vec.len() > 1e-12 {
+        area_vec.normalized()
+    } else {
+        axis.normalized()
+    };
+    let raw_sweep = area_vec.dot(c_dir);
+    let mut pole = if (raw_sweep >= 0.0) == band.sr.same_sense {
+        c_dir
+    } else {
+        -c_dir
+    };
+    let min_dot = loops
+        .iter()
+        .flat_map(|(l, _)| l.iter())
+        .map(|&p| (p - center).normalized().dot(pole))
+        .fold(f64::INFINITY, f64::min);
+    if min_dot <= -0.995 {
+        let alt_min = loops
+            .iter()
+            .flat_map(|(l, _)| l.iter())
+            .map(|&p| (p - center).normalized().dot(-pole))
+            .fold(f64::INFINITY, f64::min);
+        if alt_min > -0.995 {
+            pole = -pole;
+        } else {
+            return;
+        }
+    }
+
+    let u = {
+        let fb = if pole.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        pole.cross(fb).normalized()
+    };
+    let v = pole.cross(u).normalized();
+    let stereo = |p: Vec3| -> (f64, f64) {
+        let d = (p - center).normalized();
+        let denom = (1.0 + d.dot(pole)).max(1e-6);
+        (d.dot(u) / denom, d.dot(v) / denom)
+    };
+    let inv_stereo = |x: f64, y: f64| -> Vec3 {
+        let r2 = x * x + y * y;
+        let inv = 1.0 / (1.0 + r2);
+        center + (u * (2.0 * x * inv) + v * (2.0 * y * inv) + pole * ((1.0 - r2) * inv)) * radius
+    };
+
+    let mut uv_loops: Vec<UvLoop3d> = Vec::with_capacity(loops.len());
+    for (pts, is_out) in loops {
+        let uvs: Vec<(f64, f64)> = pts.iter().map(|&p| stereo(p)).collect();
+        uv_loops.push((uvs, pts.clone(), *is_out));
+    }
+    let outer_idx = uv_loops
+        .iter()
+        .position(|(_, _, is_out)| *is_out)
+        .unwrap_or_else(|| {
+            uv_loops
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    signed_area_2d(&a.0)
+                        .abs()
+                        .total_cmp(&signed_area_2d(&b.0).abs())
+                })
+                .map_or(0, |(i, _)| i)
+        });
+    let mut outer_uv = uv_loops[outer_idx].0.clone();
+    let mut outer_3d = uv_loops[outer_idx].1.clone();
+    let orig_area = signed_area_2d(&outer_uv);
+    if orig_area.abs() <= 1e-12 {
+        return;
+    }
+    if orig_area < 0.0 {
+        outer_uv.reverse();
+        outer_3d.reverse();
+    }
+
+    let mut all_uv = Vec::new();
+    let mut all_vid = Vec::new();
+    let mut locked_edges = BTreeSet::new();
+    let mut add_ring = |uvs: &[(f64, f64)], pts: &[Vec3]| -> Vec<usize> {
+        let mut lids = Vec::with_capacity(uvs.len());
+        for (&uv, &p) in uvs.iter().zip(pts.iter()) {
+            let lid = all_uv.len();
+            all_uv.push(uv);
+            all_vid.push(mesh.add_vert(p));
+            lids.push(lid);
+        }
+        for i in 0..lids.len() {
+            let a = lids[i];
+            let b = lids[(i + 1) % lids.len()];
+            locked_edges.insert(if a < b { (a, b) } else { (b, a) });
+        }
+        lids
+    };
+    let outer_lid = add_ring(&outer_uv, &outer_3d);
+    let mut holes = Vec::new();
+    for (li, (uvs, pts, _)) in uv_loops.iter().enumerate() {
+        if li == outer_idx {
+            continue;
+        }
+        let mut h_uv = uvs.clone();
+        let mut h_3d = pts.clone();
+        if signed_area_2d(&h_uv) > 0.0 {
+            h_uv.reverse();
+            h_3d.reverse();
+        }
+        let h_lid = add_ring(&h_uv, &h_3d);
+        holes.push((h_uv, h_lid));
+    }
+
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(sx, sy) in &outer_uv {
+        u_min = u_min.min(sx);
+        u_max = u_max.max(sx);
+        v_min = v_min.min(sy);
+        v_max = v_max.max(sy);
+    }
+    let mut interior_candidates = vec![(0.0, 0.0)];
+    const GRID: usize = 10;
+    for i in 1..GRID {
+        let sx = u_min + (u_max - u_min) * (i as f64 / GRID as f64);
+        for j in 1..GRID {
+            let sy = v_min + (v_max - v_min) * (j as f64 / GRID as f64);
+            if sx.hypot(sy) > 1e-3 {
+                interior_candidates.push((sx, sy));
             }
-            if (sweep >= 0.0) == band.sr.same_sense {
-                lat_min = 0.0;
-            } else {
-                lat_max = 0.0;
-            }
         }
     }
-    let u_segs = 24usize;
-    let v_segs = 8usize;
-    let mut rings = Vec::with_capacity(v_segs + 1);
-    for j in 0..=v_segs {
-        let phi = lat_min + (lat_max - lat_min) * (j as f64 / v_segs as f64);
-        let (sp, cp) = phi.sin_cos();
-        let mut ring = Vec::with_capacity(u_segs);
-        for i in 0..u_segs {
-            let theta = std::f64::consts::TAU * (i as f64 / u_segs as f64);
-            let (st, ct) = theta.sin_cos();
-            let p = center + (x * (cp * ct) + y * (cp * st) + z * sp) * radius;
-            ring.push(mesh.add_vert(p));
-        }
-        rings.push(ring);
-    }
-    for j in 0..v_segs {
-        for i in 0..u_segs {
-            let ni = (i + 1) % u_segs;
-            band.face(
-                mesh,
-                &[rings[j][i], rings[j][ni], rings[j + 1][ni], rings[j + 1][i]],
-            );
-        }
-    }
+
+    let _ = triangulate_uv_trimmed(
+        mesh,
+        TrimmedUvInput {
+            all_uv,
+            all_vid,
+            outer_uv,
+            outer_lid,
+            holes,
+            locked_edges,
+            interior_candidates,
+            flip_winding: orig_area < 0.0,
+            sr: Some(band.sr),
+            mat_id: band.mat_id,
+            op_id: band.op_id,
+            tag: band.tag,
+        },
+        inv_stereo,
+    );
 }
 
 #[expect(
@@ -2135,6 +3817,87 @@ fn parse_ref_list(s: &str) -> Vec<usize> {
         .and_then(|x| x.strip_suffix(')'))
         .unwrap_or(s);
     inner.split(',').filter_map(parse_ref).collect()
+}
+
+/// Stream-deduplicate a STEP `#id` reference list while preserving first-seen order,
+/// preventing repeated references from amplifying work or memory (#911).
+fn parse_unique_ref_list(s: &str) -> Vec<usize> {
+    let inner = s
+        .trim()
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+        .unwrap_or(s);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in inner.split(',').filter_map(parse_ref) {
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Split a STEP Part 21 `COMPLEX` entity body `( REC1(...) REC2(...) ... )` into a map of
+/// uppercase record names to their inner argument strings.
+fn parse_complex_records(args: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let trimmed = args.trim();
+    let body = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = body[name_start..i].to_ascii_uppercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            continue;
+        }
+        let open = i;
+        i += 1;
+        let mut depth = 1usize;
+        let mut in_str = false;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'\'' => in_str = !in_str,
+                b'(' if !in_str => depth += 1,
+                b')' if !in_str => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        let close = i.saturating_sub(1);
+        if close > open {
+            out.insert(name, body[open + 1..close].trim().to_string());
+        }
+    }
+    out
+}
+
+fn parse_nested_f64_lists(s: &str) -> Vec<Vec<f64>> {
+    let inner = s
+        .trim()
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+        .unwrap_or(s);
+    split_top_level(inner)
+        .into_iter()
+        .map(parse_f64_list)
+        .collect()
 }
 
 fn parse_nested_ref_lists(s: &str) -> Vec<Vec<usize>> {

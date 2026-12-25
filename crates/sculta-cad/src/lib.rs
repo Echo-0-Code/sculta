@@ -27,8 +27,9 @@ pub use spatial::{
     NamedAnchor, ProbedSurfaceKind, SurfaceProbeResult,
 };
 pub use step_import::{
-    import_step_bytes, inspect_step_bytes, StepAssemblyNode, StepColor, StepDocumentSummary,
-    StepImportedScene, StepSolidSummary,
+    import_step_bytes, inspect_step_bytes, read_step_file_bounded, StepAssemblyNode, StepColor,
+    StepDocumentSummary, StepImportedScene, StepSolidSummary, MAX_STEP_BYTES, MAX_STEP_ENTITIES,
+    MAX_STEP_OUTPUT_FACES, MAX_STEP_OUTPUT_VERTS,
 };
 
 use sculta_core::import::import_mesh_bytes;
@@ -85,7 +86,11 @@ pub fn load_cad_path_with_roots(path: &Path, roots: &[PathBuf]) -> Result<Loaded
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = std::fs::read(path)?;
+    let bytes = if matches!(ext.as_str(), "step" | "stp") {
+        read_step_file_bounded(path)?
+    } else {
+        std::fs::read(path)?
+    };
     load_cad_bytes_with_roots(&bytes, &ext, roots)
 }
 
