@@ -11,6 +11,72 @@ use smallvec::smallvec;
 
 /// Largest number of grid cells a terrain may have (two triangles each).
 pub const MAX_TERRAIN_CELLS: usize = 250_000;
+/// Largest height map file, side and pixel count. The pixel limit is a 4097 x 4097 map.
+pub const MAX_HEIGHTMAP_BYTES: usize = 64 << 20;
+#[cfg(feature = "textures")]
+const MAX_HEIGHTMAP_SIDE: u32 = 8192;
+#[cfg(feature = "textures")]
+const MAX_HEIGHTMAP_PIXELS: u64 = 4097 * 4097;
+
+/// A grey image read as heights, 16 bits per pixel. The top row is the +Y edge of the terrain.
+pub struct HeightMap {
+    width: usize,
+    height: usize,
+    grey: Vec<u16>,
+}
+
+impl HeightMap {
+    /// Read a PNG (8 or 16 bit) or JPEG. Colour images are reduced to luminance, alpha is ignored
+    /// and pixel values are used as stored, without gamma conversion.
+    #[cfg(feature = "textures")]
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        use image::{ImageFormat, ImageReader};
+        let open = || {
+            let reader = ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .map_err(|e| e.to_string())?;
+            match reader.format() {
+                Some(ImageFormat::Png | ImageFormat::Jpeg) => Ok(reader),
+                _ => Err("not a PNG or JPEG image".to_string()),
+            }
+        };
+        let (w, h) = open()?.into_dimensions().map_err(|e| e.to_string())?;
+        if w.max(h) > MAX_HEIGHTMAP_SIDE || u64::from(w) * u64::from(h) > MAX_HEIGHTMAP_PIXELS {
+            return Err(format!(
+                "image is {w} x {h}; the limit is {MAX_HEIGHTMAP_SIDE} per side and {MAX_HEIGHTMAP_PIXELS} pixels"
+            ));
+        }
+        let image = open()?.decode().map_err(|e| e.to_string())?.into_luma16();
+        Ok(Self { width: w as usize, height: h as usize, grey: image.into_raw() })
+    }
+
+    #[cfg(not(feature = "textures"))]
+    pub fn decode(_bytes: &[u8]) -> Result<Self, String> {
+        Err("this build of Sculta cannot read images; use the native `sculta` CLI".into())
+    }
+
+    /// Value 0..1 at `u` (left to right) and `v` (top to bottom), both 0..1: a Catmull-Rom spline
+    /// through the pixels, continued in a straight line past the border pixels.
+    fn sample(&self, u: f64, v: f64) -> f64 {
+        let cubic = |p: [f64; 4], t: f64| {
+            p[1] + 0.5 * t * (p[2] - p[0]
+                + t * (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3]
+                    + t * (3.0 * (p[1] - p[2]) + p[3] - p[0])))
+        };
+        // The four values around position `s` of a row of `n`, read through `get`.
+        let around = |s: f64, n: usize, get: &dyn Fn(usize) -> f64| {
+            let i = (s.floor() as usize).min(n.saturating_sub(2));
+            let (a, b) = (get(i), get((i + 1).min(n - 1)));
+            let before = if i > 0 { get(i - 1) } else { 2.0 * a - b };
+            let after = if i + 2 < n { get(i + 2) } else { 2.0 * b - a };
+            cubic([before, a, b, after], s - i as f64)
+        };
+        let x = u.clamp(0.0, 1.0) * (self.width - 1) as f64;
+        let y = v.clamp(0.0, 1.0) * (self.height - 1) as f64;
+        let row = |j: usize| around(x, self.width, &|i| f64::from(self.grey[j * self.width + i]));
+        (around(y, self.height, &row) / f64::from(u16::MAX)).clamp(0.0, 1.0)
+    }
+}
 
 pub struct TerrainSpec {
     /// Extent along X and Y in model units, centred on the origin.
@@ -26,6 +92,35 @@ pub struct TerrainSpec {
     pub skirt: f64,
     /// Metres per model unit, so that UVs are in metres.
     pub uv_scale: f64,
+    /// A height map stretched over `size`, with the heights of black and white. Noise adds to it.
+    pub heightmap: Option<(HeightMap, (f64, f64))>,
+    /// Cells widen with distance from this (x, y) point.
+    pub anchor: Option<Anchor>,
+}
+
+/// A point near which the grid is finest, such as the spot under a camera.
+pub struct Anchor {
+    pub at: (f64, f64),
+    /// Distance from `at` at which a cell is twice as wide as it is there.
+    pub reach: f64,
+}
+
+/// Grid lines from `-len / 2` to `len / 2`: `n` cells whose width grows as `reach + |x - at|`.
+fn graded_lines(len: f64, n: usize, at: f64, reach: f64) -> Result<Vec<f64>, String> {
+    let warp = |x: f64| ((x - at).abs() / reach).ln_1p().copysign(x - at);
+    let (from, to) = (warp(-0.5 * len), warp(0.5 * len));
+    let mut lines: Vec<f64> = (0..=n)
+        .map(|i| {
+            let s = from + (to - from) * (i as f64 / n as f64);
+            at + (reach * s.abs().exp_m1()).copysign(s)
+        })
+        .collect();
+    lines[0] = -0.5 * len;
+    lines[n] = 0.5 * len;
+    if !lines.windows(2).all(|p| p[1] - p[0] > 1e-7 * len) {
+        return Err("terrain: cells collapse; use a larger reach or an anchor nearer the terrain".into());
+    }
+    Ok(lines)
 }
 
 fn noise_height(spec: &TerrainSpec, x: f64, y: f64) -> f64 {
@@ -64,14 +159,31 @@ pub fn make_terrain(spec: &TerrainSpec, op_id: u32) -> Result<PolyMesh, String> 
         return Err(format!("terrain: skirt must be >= 0 (got {})", spec.skirt));
     }
 
+    if spec.heightmap.as_ref().is_some_and(|(_, (a, b))| !(a.is_finite() && b.is_finite())) {
+        return Err("terrain: heights must be a finite (black, white) pair".into());
+    }
+    let (xs, ys) = match &spec.anchor {
+        Some(Anchor { at, reach }) => {
+            if !(at.0.is_finite() && at.1.is_finite() && reach.is_finite() && *reach > 0.0) {
+                return Err("terrain: anchor must be a finite (x, y) point and reach > 0".into());
+            }
+            (graded_lines(w, nx, at.0, *reach)?, graded_lines(d, ny, at.1, *reach)?)
+        }
+        None => (
+            (0..=nx).map(|i| w * (i as f64 / nx as f64 - 0.5)).collect(),
+            (0..=ny).map(|j| d * (j as f64 / ny as f64 - 0.5)).collect::<Vec<f64>>(),
+        ),
+    };
+
     let uv = spec.uv_scale;
     let mut m = PolyMesh::new();
     let mut low = f64::INFINITY;
-    for j in 0..=ny {
-        let y = d * (j as f64 / ny as f64 - 0.5);
-        for i in 0..=nx {
-            let x = w * (i as f64 / nx as f64 - 0.5);
-            let z = noise_height(spec, x, y);
+    for &y in &ys {
+        for &x in &xs {
+            let mut z = noise_height(spec, x, y);
+            if let Some((map, (black, white))) = &spec.heightmap {
+                z += black + (white - black) * map.sample(x / w + 0.5, 0.5 - y / d);
+            }
             if !z.is_finite() {
                 return Err("terrain: noise produced a non-finite height".into());
             }
@@ -93,6 +205,9 @@ pub fn make_terrain(spec: &TerrainSpec, op_id: u32) -> Result<PolyMesh, String> 
                     .collect();
                 let f = m.add_face(smallvec![tri[0], tri[1], tri[2]], op_id, Some("ground"));
                 m.faces[f].add_tag("top");
+                if spec.anchor.is_some() {
+                    m.faces[f].add_tag("graded");
+                }
                 m.faces[f].uvs = uvs;
             }
         }
@@ -167,7 +282,7 @@ fn reshape(
     mesh: &PolyMesh,
     op: &str,
     uv_scale: f64,
-    height: impl Fn(Vec3) -> f64,
+    height: impl Fn(usize, Vec3) -> f64,
 ) -> Result<PolyMesh, String> {
     let ground = ground_verts(mesh, op)?;
     let mut base_verts = vec![false; mesh.verts.len()];
@@ -182,8 +297,8 @@ fn reshape(
     let (old_low, old_base) = (lowest(mesh, &ground), lowest(mesh, &base_verts));
 
     let mut out = mesh.clone();
-    for (p, _) in out.verts.iter_mut().zip(&ground).filter(|(_, &used)| used) {
-        p.z = height(*p);
+    for (v, (p, _)) in out.verts.iter_mut().zip(&ground).enumerate().filter(|(_, (_, &used))| used) {
+        p.z = height(v, *p);
     }
     if old_base.is_finite() {
         let base = old_base.min(lowest(&out, &ground) - (old_low - old_base));
@@ -225,7 +340,8 @@ fn smoothstep(t: f64) -> f64 {
 
 /// Level the ground to `z` along a polyline. The surface is exactly `z` everywhere within
 /// `width / 2` of the path: vertices are levelled one triangle edge further out, so no triangle that
-/// reaches into the strip has a corner off the level. Beyond that it eases back over `falloff`.
+/// reaches into the strip has a corner off the level. That edge is the longest one on the ground,
+/// or on an anchored grid the longest one at the vertex. Beyond that it eases back over `falloff`.
 pub fn flatten(
     mesh: &PolyMesh,
     path: &[(f64, f64)],
@@ -241,14 +357,22 @@ pub fn flatten(
         return Err("flatten: width must be > 0, falloff >= 0 and z finite".into());
     }
     let mut edge = 0.0f64;
+    let mut at_vert = vec![0.0f64; mesh.verts.len()];
+    let mut graded = false;
     for f in mesh.faces.iter().filter(|f| f.has_tag("ground")) {
+        graded |= f.has_tag("graded");
+        let mut longest = 0.0f64;
         for k in 0..f.verts.len() {
             let (a, b) = (mesh.verts[f.verts[k]], mesh.verts[f.verts[(k + 1) % f.verts.len()]]);
-            edge = edge.max((b.x - a.x).hypot(b.y - a.y));
+            longest = longest.max((b.x - a.x).hypot(b.y - a.y));
         }
+        for &v in &f.verts {
+            at_vert[v] = at_vert[v].max(longest);
+        }
+        edge = edge.max(longest);
     }
-    let core = 0.5 * width + edge;
-    reshape(mesh, "flatten", uv_scale, |p| {
+    reshape(mesh, "flatten", uv_scale, |v, p| {
+        let core = 0.5 * width + if graded { at_vert[v] } else { edge };
         let past = distance_to_path(p, path) - core;
         if past <= 1e-9 {
             z
@@ -272,7 +396,7 @@ pub fn mound(
     if !(at.0.is_finite() && at.1.is_finite() && radius.is_finite() && radius > 0.0 && amount.is_finite()) {
         return Err("raise/dig: at and height must be finite and radius > 0".into());
     }
-    reshape(mesh, "raise/dig", uv_scale, |p| {
+    reshape(mesh, "raise/dig", uv_scale, |_, p| {
         let q = (p.x - at.0).hypot(p.y - at.1) / radius;
         if q >= 1.0 {
             p.z

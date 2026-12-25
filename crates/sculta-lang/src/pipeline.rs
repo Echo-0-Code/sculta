@@ -1139,7 +1139,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
-        "terrain" => &["size", "cells", "noise", "ridged", "seed", "skirt", "rot", "rotate", "at", "center", "z0"],
+        "terrain" => &["size", "cells", "noise", "ridged", "seed", "skirt", "heightmap", "heights", "anchor", "reach", "rot", "rotate", "at", "center", "z0"],
         "ground_z" => &["ground", "x", "y"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
@@ -4027,6 +4027,27 @@ impl<'a> Parser<'a> {
                     None => Vec::new(),
                 };
                 let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let heights = kw.get("heights").map(|v| point2(v, &ctx)).transpose()?;
+                let heightmap = match (kw.get("heightmap"), heights) {
+                    (Some(v), Some(heights)) => {
+                        let path = v.as_str(&ctx)?;
+                        let fail = |e: String| format!("{ctx}: heightmap '{path}': {e}");
+                        let bytes = self.scene.read_asset_bytes(path, sculta_core::terrain::MAX_HEIGHTMAP_BYTES)
+                            .map_err(|e| format!("{ctx}: heightmap: {e}"))?;
+                        Some((sculta_core::terrain::HeightMap::decode(&bytes).map_err(fail)?, heights))
+                    }
+                    (None, None) => None,
+                    _ => return Err(format!("{ctx}: heightmap=\"file.png\" and heights=(black, white) go together")),
+                };
+                let reach = kw.get("reach").map(|v| v.as_num(&ctx)).transpose()?;
+                let anchor = match kw.get("anchor") {
+                    Some(v) => Some(sculta_core::terrain::Anchor {
+                        at: point2(v, &ctx)?,
+                        reach: reach.unwrap_or(size.0.min(size.1) / 10.0),
+                    }),
+                    None if reach.is_some() => return Err(format!("{ctx}: reach needs anchor=(x, y)")),
+                    None => None,
+                };
                 let spec = sculta_core::terrain::TerrainSpec {
                     size,
                     cells: (
@@ -4038,6 +4059,8 @@ impl<'a> Parser<'a> {
                     seed: whole_count_named(seed, "seed", &ctx)? as u32,
                     skirt: kw.get("skirt").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0),
                     uv_scale: self.scene.unit.meters_per_unit(),
+                    heightmap,
+                    anchor,
                 };
                 sculta_core::terrain::make_terrain(&spec, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
