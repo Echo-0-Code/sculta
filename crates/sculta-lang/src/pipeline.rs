@@ -1068,6 +1068,7 @@ fn is_bare_selector_kw(id: &str) -> bool {
             | "right"
             | "sides"
             | "side"
+            | "normals"
             | "x"
             | "y"
             | "z"
@@ -1169,7 +1170,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
         "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments"],
         "shell" => &["t", "thickness", "wall", "open_top"],
-        "extrude" => &["faces", "dist", "d"],
+        "extrude" => &["faces", "dist", "d", "along"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
         "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "flat" => &[],
@@ -4817,8 +4818,14 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .ok_or(format!("{ctx}: missing dist"))?
                     .as_num(&ctx)?;
-                sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))
+                let out = match kw.get("along").map(|v| v.as_str(&ctx)).transpose()? {
+                    None => sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id),
+                    Some("normals") => {
+                        sculta_core::ops::extrude_faces_along_normals(&mesh, &sel, dist, op_id)
+                    }
+                    Some(other) => return Err(format!("{ctx}: along must be normals (got '{other}')")),
+                };
+                out.map_err(|e| format!("{ctx}: {e}"))
             }
             "inset" => {
                 let sel_s = kw
