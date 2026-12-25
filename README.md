@@ -33,6 +33,7 @@ Workspace crates (`Cargo.toml`, `members`):
 | `sculta-cine` | Shot renderer behind `sculta shot` |
 | `sculta-server` | Opt-in headless HTTP worker (`cargo build --release -p sculta-server`) |
 | `sculta-gamedev` | Opt-in game-asset compiler and MCP server |
+| `sculta-texture` | Opt-in cooker for tiling PBR textures from text recipes ([docs](docs/textures.md)) |
 | `sculta-print` | Opt-in 3D printing DFM addon |
 | `sculta-cad` | Opt-in CAD, NURBS and CNC addon |
 

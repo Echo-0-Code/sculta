@@ -1,9 +1,10 @@
 # Multi-stage minimal headless Sculta HTTP microservice (< 5 MB final scratch image)
-FROM rust:1.83-alpine AS builder
+FROM rust:1.95-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY vendor ./vendor
 COPY grammar ./grammar
 RUN RUSTFLAGS="--remap-path-prefix=/root=/home -C target-feature=+crt-static" \
     cargo build --locked --profile static-release -p sculta-server -p sculta-cli

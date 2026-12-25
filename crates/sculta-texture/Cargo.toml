@@ -1,0 +1,18 @@
+[package]
+name = "sculta-texture"
+version = "0.1.0"
+edition = "2021"
+description = "Opt-in headless cooker: tiling PBR texture sets from text recipes"
+# No Sculta code in here: the crate can be used on its own under these terms.
+license = "MIT OR Apache-2.0"
+# The vendored evaluator's minimum, not the workspace's.
+rust-version = "1.95"
+
+[dependencies]
+craft-material-graph = { path = "../../vendor/craft-material-graph" }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true
