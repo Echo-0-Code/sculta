@@ -77,7 +77,8 @@ To ease a whole track, write `{"ease": "smooth", "keys": [...]}`; that sets ever
 | Field | Meaning |
 |---|---|
 | `world.color` / `world.image` | sRGB colour, or an equirectangular PNG (Z up), times `strength`. Baked once into a cube map. A keyed `color` tints the baked sky each frame by its ratio to the first frame's colour (and the default ambient with it), so a sky can run from dawn to dusk. |
-| `world.image` as `.hdr` | A Radiance HDR panorama keeps its full brightness, sun included. |
+| `world.image` as `.hdr` | A Radiance HDR panorama (an HDRI) keeps its full brightness, sun included. |
+| `world.turn` | Degrees the image is turned about Z, to put its sun where the shot wants it (0). |
 | `world.daylight` | A clear sky worked out from the sun's place, with that sun as a light: `elevation` and `azimuth` in degrees (from +X towards +Y), `strength` (5, the sun's irradiance above the air), `dust` (1 is a clear day, 5 a hazy one), `ground` (linear colour below the horizon) and `"sun": false` for the sky alone. Low suns turn red by themselves. Works in every style; not together with `image`. |
 | `world.nebula[]` | Fractal-noise clouds added over it: linear `color` faded in across `ramp`. |
 | `world.stars` | `count` point stars, splatted sub-pixel each frame so they do not flicker. |
@@ -101,15 +102,16 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 
 | Field | Meaning |
 |---|---|
-| embedded images | Base colour and emissive images inside the `.glb` (PNG or JPEG, as Godot and Blender export them) are used as glTF defines: the base colour image times the material's colour, the emissive image times its emissive colour. Maps from `models[].textures` replace an embedded base colour where they exist; a shot `emissive` replaces the emissive image. |
+| embedded images | Base colour and emissive images inside the `.glb` (PNG or JPEG, as Godot and Blender export them) are used as glTF defines: the base colour image times the material's colour, the emissive image times its emissive colour. Maps from `models[].textures` replace an embedded base colour where they exist; a shot `emissive` replaces the emissive image. The [photoreal style](#photoreal-style) also uses the normal and metallic-roughness images; the other styles leave them out. |
 | `models[].textures` | PBR maps for the model's materials: `dir/pattern` with `{mat}` and `{channel}` (default `mesh_{mat}_{channel}.png`, TextureCraft's export names). `baseColor` (sRGB), `roughness`, `metallic` and `normal` (tangent space, +Y up) are read; `ambientOcclusion` too with `"ao": true`, and `emissive` with `"emissive": true` (see below). Sampled through the faces' UVs (`unwrap()`), with mip maps picked by distance. |
 | `models[].textures.emissive` | `true` reads `{channel}` = `emissive` (sRGB) as the glow of each material that has one, with or without a `baseColor` map. Off by default, so a `textures` folder that already holds such a file renders as before. The image, not the material's emissive colour, gives the colour (and replaces an image inside the `.glb`), times the material's emissive strength; `materials.NAME.emissive_strength` overrides that strength, and `materials.NAME.emissive` replaces the image. A `.glb` from `mat()` keeps a strength only if the material also has an `emissive` colour, so set it in the shot otherwise. A strength above 1 makes white texels bloom at the default `threshold`. `--changed` re-renders when the image changes. |
 | `texture_filter` | `"linear"` (the default) smooths textures; `"nearest"` shows every texel as a hard-edged square, for pixel art, like nearest filtering without mipmaps in Godot. It applies to every texture in the shot, embedded or from a folder. Mip maps are not used, so a texture seen from far away can shimmer: raise `samples`. `--nearest` sets it without editing the shot file. |
 | `materials.NAME` | Overrides `color`, `roughness`, `metallic` (and, for the [photoreal style](#photoreal-style), `transmission` and `ior`) for every material of that name. `color` may be keyed (leaves from green to autumn). |
 | `materials.NAME.alpha_mode` | How the base colour image's alpha is used, embedded or from a `textures` folder; by default the `.glb` material's `alphaMode`, else `"opaque"` (alpha ignored). `"mask"` cuts holes where it is below `alpha_cutoff` (default the file's `alphaCutoff`, else 0.5), and shadows take the same shape. `"blend"` mixes by it, drawn with the translucent materials; its shadow covers where it is at least half opaque. |
+| `materials.NAME.tiles[]` | Photo textures laid over the material at their real size, in every style; the model needs no UVs. `from` is a folder as downloaded from [ambientCG](https://ambientcg.com) or [Poly Haven](https://polyhaven.com/textures) (unzipped, PNG or JPEG): the colour, roughness, metalness, OpenGL normal, height (displacement), ambient occlusion and emission images are found by name, and any may be missing. `size` is the metres one tile covers (1), `bump` how deep the normal map looks (1), `depth` the metres between the highest and lowest point of the height image (0 = flat; plaster 0.003, rough concrete 0.02 to 0.05), `angle` a turn in degrees and `tint` a linear factor for the colour, which may be above 1. The images are projected along the part's axes, upright on walls. With several sets the colours multiply and the bumps add up, so a second one at another size hides the repeat, and a "leaking" set adds stains; roughness and metalness come from the first that has them, `depth` from the first that sets it, and occlusion multiplies. With `depth` the view shifts into the pits, and in the photoreal style ridges shade what is behind them; outlines stay straight. Occlusion dims light from the sky and from bounces, not from lamps, and gives way to `depth` in the photoreal style. An emission image multiplies the material's `emissive`, or `emissive_strength` (1) where no colour is set. The colours also multiply the material's own, so set `"color": [1, 1, 1]` to see them as photographed. |
 | `materials.NAME.procedural` | Two-tone fractal-noise `colors` and a noise `bump`, over the part's bounds scaled to 0..1 (`"space": "object"`, like Blender's Generated coordinates) or per metre (`"world"`). `displace` subdivides the part twice and pushes it out by noise up to that many metres, with smooth normals. `"pattern": "bands"` swaps the noise colours for stripes along `axis` (`x`/`y`/`z`), bent by `distortion`, matching Blender's Wave texture in Bands mode (same `scale` and Distortion in object space), e.g. a gas giant: `{"pattern": "bands", "scale": 1.6, "distortion": 9, "bump": 0, "colors": [[0.3,0.16,0.08],[0.75,0.55,0.36]]}`. |
 | `"pattern": "cells"` | Voronoi cells, `scale` across the part (or per metre in `world` space), for cracked mud or dry lakebeds. Each cell is its own mix of `colors`, shaded by the noise; the borders are `crack` coloured (linear, default a quarter of the first colour) over `crack_width` of a cell (0.05), and sink by `crack_depth` (0.6) in the bump. About four times the cost of `noise`; `crack_depth: 0` saves most of it. Example: `{"pattern": "cells", "space": "world", "scale": 1.2, "colors": [[0.22,0.15,0.09],[0.36,0.26,0.16]], "crack": [0.03,0.02,0.015]}`. |
-| `materials.NAME.wear` | Weathering over the colour, after textures and `procedural`, e.g. rust on painted steel: `{"color": [0.28,0.09,0.03], "streaks": 0.5, "grime": [0, 0.8], "roughness": 0.9}`. `streaks` (0..1, default 0) is how much of a steep face is covered by runs hanging from the top of the part, each reaching its own way down; `streak_scale` is runs per metre across (3). `grime` is `[full, none]` world heights: covered below the first, clean above the second, with a ragged edge. `roughness` is the worn roughness (default the material's), `strength` (0..1, default 1) how far `color` (linear) replaces the surface. Worn areas lose their metal look. Costs about as much as a `noise` pattern where it applies; opaque surfaces only. |
+| `materials.NAME.wear` | Weathering over the colour, after textures and `procedural`, e.g. rust on painted steel: `{"color": [0.28,0.09,0.03], "streaks": 0.5, "grime": [0, 0.8], "roughness": 0.9}`. `streaks` (0..1, default 0) is how much of a steep face is covered by runs hanging from the top of the part, each reaching its own way down; `streak_scale` is runs per metre across (3). `grime` is `[full, none]` world heights: covered below the first, clean above the second, with a ragged edge. `roughness` is the worn roughness (default the material's), `strength` (0..1, default 1) how far `color` (linear) replaces the surface. `corners` (metres, default 0 = none) gathers dirt where something else is that near: along seams, where walls meet the floor, in grooves; it works in the photoreal style only. Worn areas lose their metal look. Costs about as much as a `noise` pattern where it applies; opaque surfaces only. |
 | `decals` | Soft patches of colour projected onto the opaque surfaces, for oil stains, scorch marks and wet ground: `[{"pos": [2, -1, 0], "radius": [1.2, 0.8], "angle": 30, "color": [0.01,0.01,0.012], "alpha": 0.9, "roughness": 0.1}]`. Each projects along `dir` (default `[0, 0, -1]`, straight down) onto surfaces within `depth` metres of `pos` (0.5) that face it. `radius` is the two half-widths of an ellipse, turned by `angle` degrees about `dir`. `soft` (0.3) is the share of the radius the edge fades over, and `ragged` (0.25) how far noise pushes it in and out; `seed` picks the shape. `color` is linear, `alpha` the opacity at the centre, and `roughness` the surface's under the patch (default its own). Stains hide metal. They apply in order, after `wear`. |
 
 ## Bloom and view transform (step 4)
@@ -120,7 +122,7 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 
 Shading runs in linear HDR. `bloom` adds glow around values above `threshold` from a blurred half-resolution
 pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's default view transform, optional
-`punchy` look); `exposure` is in stops, constant or keyed. `white` is a white balance: the sRGB colour of light that should come out neutral, such as `[1, 0.94, 0.86]` for a low sun. Emissive materials (`emissive_strength` above 1) bloom.
+`punchy` look); `exposure` is in stops, constant or keyed. `white` is a white balance: the sRGB colour of light that should come out neutral, such as `[1, 0.94, 0.86]` for a low sun. `contrast` (1) deepens the shade and brightens the light about middle grey. Emissive materials (`emissive_strength` above 1) bloom.
 
 `flare` adds a lens flare from what is brighter than `threshold`: a horizontal, anamorphic-style streak and
 ghosts mirrored through the image centre. Every key is optional:
@@ -247,6 +249,26 @@ sculta shot examples/white_room/evening.json -o evening_%04d.png    # the same r
 | `haze` | Air that scatters light. `density` is the share lost per metre, constant or keyed (0.02 is a clean room, 0.1 a dusty one); `color` the share of it scattered on (0.98); `anisotropy` from 0 (evenly) towards 1 (mostly forwards, so beams shine when looking towards the light; default 0.5); `box` two opposite corners (default: the whole scene). |
 | `portals[]` | A rectangle over each window: `pos` its middle, `size` [width, height], `dir` the way light comes in. They only tell the renderer where to look for the sky, which takes much of the noise out of a room; they do not change how bright it is. |
 
+### Photo textures and an HDRI
+
+![Concrete stairs in the sun, seen through an opening in a wall](assets/shot-concrete-stairs.jpg)
+
+`examples/concrete_stairs` is lit by nothing but an HDRI and one warm lamp, and every large surface is a set from ambientCG.
+The textures are not in the repository; the script downloads them (90 MB, all CC0).
+
+```bash
+sh examples/concrete_stairs/fetch_textures.sh
+sculta eval --strict --scene --out examples/concrete_stairs/stairs.glb examples/concrete_stairs/stairs.sculta
+sculta shot examples/concrete_stairs/shot.json -o stairs_%04d.png   # add --draft for a quick look
+```
+
+```json
+"world": {"image": "textures/kloofendal_43d_clear_puresky.hdr", "turn": 18.6},
+"materials": {"wall": {"color": [1, 1, 1], "tiles": [
+  {"from": "textures/Concrete006", "size": 4.2, "depth": 0.045, "tint": [0.74, 0.75, 0.77]},
+  {"from": "textures/Concrete028", "size": 2.3, "tint": [7.1, 7.7, 8.4]}]}}
+```
+
 What gives light:
 
 - **Sky**: `world.daylight`, a `.hdr` picture, or a plain colour. `world.ambient` and `ao` are ignored, as real bounces take their place.
@@ -261,7 +283,7 @@ Good to know:
 
 - Colours should leave room for the light: real white paint is about 0.91 in sRGB, not 1.
 - Interiors are dark next to daylight. Raise `post.exposure`, use `"view": "agx"`, and set `post.white` to the colour of the light.
-- It is far slower than the rasteriser. The room above, 1280x720 with 64 paths and haze, takes about 50 seconds on 4 cores (16 with `--draft`).
+- It is far slower than the rasteriser. The room above, 1280x720 with 64 paths and haze, takes about a minute on 4 cores (20 seconds with `--draft`).
 - Each frame is filtered by itself, so moving shots need more `samples` than stills to stay calm.
 - `stars`, `fog` and translucent sprites are laid over the finished picture; they are not lit by bounces.
 

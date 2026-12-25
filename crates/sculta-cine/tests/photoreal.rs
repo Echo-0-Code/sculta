@@ -244,3 +244,26 @@ fn the_style_is_opt_in_and_threads_do_not_change_the_picture() {
     assert_ne!(render_rgb(&on, &s, 1), render_rgb(&off, &s, 1));
     assert!(linear_to_srgb(0.5) > 0.7);
 }
+
+#[test]
+fn dirt_gathers_in_corners_and_nowhere_else() {
+    // A block on a wide floor, from straight above.
+    let render = |dirt: bool| {
+        let mut s = scene([1.0; 3], vec![("floor", floor(8.0)), ("block", make_box(1.0, 1.0, 2.0, 0))]);
+        if dirt {
+            s.mats[0].wear = Some(serde_json::from_str(r#"{"color": [0, 0, 0], "corners": 1}"#).expect("wear parses"));
+        }
+        render_rgb(&shot("[0, -0.01, 12]", RAW), &s, 1)
+    };
+    let (clean, dirty) = (render(false), render(true));
+    // Of the light at `x` metres along the middle row, how much is left.
+    let left = |x: f32| {
+        let at = |img: &[u8]| {
+            let i = 3 * (12 * 32 + (16.0 + x * 32.0 / 12.0 * 60.0 / 36.0) as usize);
+            srgb_to_linear(f32::from(img[i]) / 255.0)
+        };
+        at(&dirty) / at(&clean)
+    };
+    assert!(left(0.8) < 0.8, "{}", left(0.8));
+    assert!((left(2.0) - 1.0).abs() < 0.02, "{}", left(2.0));
+}

@@ -402,14 +402,36 @@ pub(crate) struct Found {
     pub direct: V3,
     pub bounced: V3,
     pub rest: V3,
+    /// For the first two, where that light comes from: the sum of its directions, each as
+    /// long as its brightness when met head-on. Times the normal it gives the light back.
+    pub lean: [V3; 2],
+    /// The part of the first two that ridges in the surface's own texture keep out.
+    pub hidden: [V3; 2],
+}
+
+/// Light aimed for from a point.
+#[derive(Default)]
+struct Aimed {
+    /// Sent on in the two ways asked for, and where the first comes from, see [`Found::lean`].
+    first: V3,
+    second: V3,
+    lean: V3,
+    /// The part of `first` that the texture's ridges keep out; `second` is without it.
+    hidden: V3,
+}
+
+/// `l`, as long as a light of brightness one from there has it in [`Found::lean`].
+fn lean(n: V3, l: V3) -> V3 {
+    scale(l, 1.0 / dot(n, l).max(0.05))
 }
 
 /// The first surface a path shows, for the filter: its colour if light on it is kept
-/// apart, its normal and one over its depth.
+/// apart, its normal, that without bumps, and one over its depth.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct First {
     pub base: Option<V3>,
     pub n: V3,
+    pub smooth: V3,
     pub inv_z: f32,
 }
 
@@ -421,6 +443,10 @@ struct Walk {
     through: V3,
     /// That share's split over [`Found::bounced`] and [`Found::rest`].
     split: (V3, V3),
+    /// The way it left the first surface, as [`lean`] has it.
+    lead: V3,
+    /// Share that the first surface's own texture keeps out.
+    hidden: f32,
     /// The last bounce: where, how likely it was to go this way, and the chance it had of
     /// aiming at any one light. Density 0 after a mirror-like turn: no aiming was done.
     from: V3,
@@ -445,6 +471,8 @@ impl Walk {
             d,
             through,
             split: ([0.0; 3], [1.0; 3]),
+            lead: [0.0; 3],
+            hidden: 0.0,
             from: o,
             density: 0.0,
             aimed: 1.0,
@@ -464,8 +492,11 @@ impl Walk {
         if self.bounces > 0 && clamp > 0.0 && top > clamp {
             l = scale(l, clamp / top);
         }
-        self.found.bounced = add(self.found.bounced, mul(l, self.split.0));
-        self.found.rest = add(self.found.rest, mul(l, self.split.1));
+        let bounced = mul(l, self.split.0);
+        self.found.bounced = add(self.found.bounced, bounced);
+        self.found.lean[1] = add(self.found.lean[1], scale(self.lead, sum(bounced) / 3.0));
+        self.found.hidden[1] = add(self.found.hidden[1], scale(bounced, self.hidden));
+        self.found.rest = add(self.found.rest, scale(mul(l, self.split.1), 1.0 - self.hidden));
     }
 
     /// Now and then end a path that brings little; the others make up for it.
@@ -677,9 +708,12 @@ impl<'a> World<'a> {
     }
 
     /// Light aimed for from a point: `send` gives, per direction, the two shares that go on
-    /// and the density with which the path would have gone there by itself.
-    fn aim_all(&self, s: usize, o: V3, all: bool, dice: &mut Dice, mut send: impl FnMut(V3) -> (V3, V3, f32)) -> (V3, V3) {
-        let mut out = ([0.0; 3], [0.0; 3]);
+    /// and the density with which the path would have gone there by itself. The surface faces `n`
+    /// and `hides` tells which share its texture keeps out of light from a direction, given
+    /// whether that is a lamp.
+    #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
+    fn aim_all(&self, s: usize, o: V3, n: V3, all: bool, dice: &mut Dice, hides: impl Fn(V3, bool) -> f32, mut send: impl FnMut(V3) -> (V3, V3, f32)) -> Aimed {
+        let mut out = Aimed::default();
         if self.aims == 0 {
             return out;
         }
@@ -698,7 +732,15 @@ impl<'a> World<'a> {
             let aimed = aim.density / times;
             let w = if aim.density > 0.0 { aimed / (aimed + density) } else { 1.0 };
             let l = scale(mul(aim.light, self.clear(s, o, &aim)), w * times);
-            out = (add(out.0, mul(a, l)), add(out.1, mul(b, l)));
+            if sum(l) <= 0.0 {
+                continue;
+            }
+            let first = mul(a, l);
+            out.first = add(out.first, first);
+            out.lean = add(out.lean, scale(lean(n, aim.d), sum(first) / 3.0));
+            let shut = hides(aim.d, aim.density <= 0.0);
+            out.hidden = add(out.hidden, scale(first, shut));
+            out.second = add(out.second, scale(mul(b, l), 1.0 - shut));
         }
         out
     }
@@ -724,11 +766,11 @@ impl<'a> World<'a> {
         let all = w.bounces == 0;
         let d = w.d;
         let known = self.cache.as_ref().filter(|_| all || w.least_rough >= SOFT).and_then(|c| c.haze(w.o, d, haze.g));
-        let (l, _) = self.aim_all(s, w.o, all, dice, |l| {
+        let lit = self.aim_all(s, w.o, d, all, dice, |_, _| 0.0, |l| {
             let p = phase(dot(d, l), haze.g);
             ([p; 3], [0.0; 3], if known.is_some() { 0.0 } else { p })
         });
-        w.add(l, self.set.clamp);
+        w.add(lit.first, self.set.clamp);
         if let Some(l) = known {
             w.known = Some(l);
             return false;
@@ -803,7 +845,7 @@ impl<'a> World<'a> {
             if w.bounces > self.set.bounces {
                 return;
             }
-            let (_, mut n, surf) = self.r.spot(&from, &self.subs[s], &self.look, pi, ti, h.b, h.b, w.d);
+            let (_, mut n, mut surf) = self.r.spot(&from, &self.subs[s], &self.look, pi, ti, h.b, h.b, w.d);
             if dot(n, face) < 0.0 {
                 n = scale(n, -1.0);
             }
@@ -820,12 +862,17 @@ impl<'a> World<'a> {
                 }
                 continue;
             }
+            if let Some(dirt) = m.wear.as_ref().filter(|d| d.corners > 0.0 && w.bounces == 0) {
+                self.soil(s, dirt, p, add(p, scale(face, nudge)), face, &mut surf, dice);
+            }
             let skin = Skin::new(&surf, m.ior, n, face, v, w.least_rough);
             let start = w.bounces == 0;
             // Behind a reflection in glass the filter knows the glass, not this surface.
             let shown = start && w.first.is_none();
             if shown {
-                w.first = Some(First { base: Some(skin.base), n, inv_z: 1.0 / dot(sub(p, view.eye), view.fwd).max(1e-6) });
+                let flat = self.r.unbumped(&self.subs[s], pi, ti, h.b);
+                let smooth = if dot(flat, face) < 0.0 { scale(flat, -1.0) } else { flat };
+                w.first = Some(First { base: Some(skin.base), n, smooth, inv_z: 1.0 / dot(sub(p, view.eye), view.fwd).max(1e-6) });
             }
             let o = add(p, scale(face, nudge));
             if let Some(trail) = w.trail.as_mut().filter(|_| !start) {
@@ -834,11 +881,11 @@ impl<'a> World<'a> {
             if let Some(cache) = self.cache.as_ref().filter(|c| w.least_rough >= SOFT && len(sub(p, w.from)) > c.width(p)) {
                 let ([a, b], c) = (dice.two(), dice.one());
                 if let Some(known) = cache.surface(p, face, [a - 0.5, b - 0.5, c - 0.5]) {
-                    let (diffuse, shine) = self.aim_all(s, o, false, dice, |l| {
+                    let lit = self.aim_all(s, o, n, false, dice, |_, _| 0.0, |l| {
                         let (a, b, _) = skin.send(l);
                         (a, b, 0.0)
                     });
-                    w.add(add(mul(add(diffuse, mul(skin.under, known)), skin.base), shine), clamp);
+                    w.add(add(mul(add(lit.first, mul(skin.under, known)), skin.base), lit.second), clamp);
                     // What it mirrors is not in the cache: now and then, look.
                     let keep = most(skin.mirrored).min(1.0);
                     if dice.one() >= keep {
@@ -856,13 +903,24 @@ impl<'a> World<'a> {
                     continue;
                 }
             }
-            let (diffuse, shine) = self.aim_all(s, o, start, dice, |l| skin.send(l));
+            let pit = if shown && w.trail.is_none() { self.r.pit(view, &self.subs[s], pi, ti, h.b, w.d) } else { None };
+            // An occlusion image tells how much of its surroundings a spot sees, not which way:
+            // it dims light from all around, and lamps not at all.
+            let shut = if shown { 1.0 - surf.ao.clamp(0.0, 1.0) } else { 0.0 };
+            let hides = |l: V3, lamp: bool| match &pit {
+                Some((pit, xp)) if pit.hides(xp.undo_dir(l)) => 1.0,
+                _ if lamp => 0.0,
+                _ => shut,
+            };
+            let lit = self.aim_all(s, o, n, start, dice, hides, |l| skin.send(l));
             // On the first surface diffuse light is kept apart from the colour under it.
             if shown {
-                w.found.direct = add(w.found.direct, mul(w.through, diffuse));
-                w.found.rest = add(w.found.rest, mul(w.through, shine));
+                w.found.direct = add(w.found.direct, mul(w.through, lit.first));
+                w.found.hidden[0] = add(w.found.hidden[0], mul(w.through, lit.hidden));
+                w.found.rest = add(w.found.rest, mul(w.through, lit.second));
+                w.found.lean[0] = add(w.found.lean[0], scale(lit.lean, sum(w.through) / 3.0));
             } else {
-                w.add(add(mul(diffuse, skin.base), shine), clamp);
+                w.add(add(mul(lit.first, skin.base), lit.second), clamp);
             }
             let which = dice.one();
             let l = skin.pick(which, dice.two());
@@ -873,6 +931,8 @@ impl<'a> World<'a> {
             let all = add(mul(diffuse, skin.base), shine);
             if shown {
                 w.split = (share(diffuse, all), share(shine, all));
+                w.lead = lean(n, l);
+                w.hidden = hides(l, false);
             }
             w.through = mul(w.through, scale(all, 1.0 / density));
             (w.o, w.d, w.from, w.density, w.aimed, w.blind) = (o, l, p, density, self.aimed(start), false);
@@ -884,6 +944,28 @@ impl<'a> World<'a> {
                 return;
             }
         }
+    }
+
+    /// Dirt at `p` as far as there is something close by, looked for from `o`.
+    #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
+    fn soil(&self, s: usize, dirt: &crate::shot::Wear, p: V3, o: V3, face: V3, surf: &mut light::Surface, dice: &mut Dice) {
+        const LOOKS: usize = 4;
+        let ([a, b], (t, u)) = (dice.two(), basis(face));
+        let close: f32 = (0..LOOKS)
+            .map(|k| {
+                let off = k as f32 / LOOKS as f32;
+                let [x, y] = disc([(a + off).fract(), (b + off).fract()]);
+                let d = add(add(scale(t, x), scale(u, y)), scale(face, (1.0 - x * x - y * y).max(1e-6).sqrt()));
+                self.trees[s].closest(o, d, dirt.corners).map_or(0.0, |h| 1.0 - h.t / dirt.corners)
+            })
+            .sum::<f32>()
+            / LOOKS as f32;
+        // Up to half of what is around a spot in a corner is close by. Noise breaks up the edge.
+        let patchy = 0.4 + 1.2 * crate::sky::fbm(scale(p, 0.8 / dirt.corners), 4, 17);
+        let c = (2.5 * close * patchy).min(1.0) * dirt.strength;
+        surf.base = lerp(surf.base, dirt.color, c);
+        surf.roughness += (dirt.roughness.unwrap_or(surf.roughness) - surf.roughness) * c;
+        surf.metallic *= 1.0 - c;
     }
 
     /// Mirror or bend a path at a clear surface. Returns whether it goes on.
@@ -929,7 +1011,7 @@ impl<'a> World<'a> {
             // Aiming never finds light this way, so what is found counts in full.
             w.density = 0.0;
             if w.bounces == 0 && w.first.is_none() {
-                w.first = Some(First { base: None, n, inv_z: 1.0 / dot(sub(p, view.eye), view.fwd).max(1e-6) });
+                w.first = Some(First { base: None, n, smooth: n, inv_z: 1.0 / dot(sub(p, view.eye), view.fwd).max(1e-6) });
             }
         }
         w.o = add(p, scale(face, if back { nudge } else { -nudge }));

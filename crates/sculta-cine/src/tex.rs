@@ -194,6 +194,10 @@ pub struct PbrMaps {
     /// Tangent-space normal map (OpenGL convention, +Y up).
     pub normal: Option<Mipped>,
     pub ao: Option<Mipped>,
+    /// How high the surface stands, from 0 to 1.
+    pub height: Option<Mipped>,
+    /// Light given off.
+    pub glow: Option<Mipped>,
     /// Base colour alpha, kept only for `MASK` and `BLEND` materials; `base` is
     /// then premultiplied by it.
     pub alpha: Option<Mipped>,
@@ -242,6 +246,8 @@ impl PbrMaps {
             metallic: read("metallic", true)?,
             normal: read("normal", true)?,
             ao: if with_ao { read("ambientOcclusion", true)? } else { None },
+            height: None,
+            glow: None,
             packed: None,
             hash: 0,
             tinted: false,
@@ -251,15 +257,7 @@ impl PbrMaps {
             h.u64(crate::keys::file_hash(&path(ch)));
         }
         maps.hash = h.finish();
-        maps.packed = Packed::new(&maps);
-        if maps.packed.is_some() {
-            // The packed chain holds it all now; keep only the sizes.
-            for m in [&mut maps.base, &mut maps.roughness, &mut maps.metallic, &mut maps.normal, &mut maps.ao].into_iter().flatten() {
-                for l in &mut m.levels {
-                    l.px = Vec::new();
-                }
-            }
-        }
+        maps.pack();
         Ok(Some(maps))
     }
 
@@ -271,6 +269,75 @@ impl PbrMaps {
         maps.hash = h.finish();
         maps.packed = Packed::new(&maps);
         Ok(maps)
+    }
+
+    /// A glTF's normal image with its scale, and its metallic-roughness image (roughness in
+    /// green, metalness in blue) with the factors for the two.
+    pub(crate) fn relief(normal: Option<(&[u8], f32)>, mr: Option<(&[u8], f32, f32)>) -> Result<PbrMaps, String> {
+        let mut maps = PbrMaps::default();
+        let mut h = crate::keys::Fnv::default();
+        if let Some((bytes, scale)) = normal {
+            let mut img = crate::sky::decode_image(bytes, true)?;
+            for c in &mut img.px {
+                (c[0], c[1]) = (0.5 + scale * (c[0] - 0.5), 0.5 + scale * (c[1] - 0.5));
+            }
+            maps.normal = Some(Mipped::new(img));
+            h.bytes(bytes).floats(&[scale]);
+        }
+        if let Some((bytes, rough, metal)) = mr {
+            let img = crate::sky::decode_image(bytes, true)?;
+            let one = |k: usize, factor: f32| Mipped::new(Image { w: img.w, h: img.h, px: img.px.iter().map(|c| [c[k] * factor; 3]).collect() });
+            (maps.roughness, maps.metallic) = (Some(one(1, rough)), Some(one(2, metal)));
+            h.bytes(bytes).floats(&[rough, metal]);
+        }
+        maps.hash = h.finish();
+        Ok(maps)
+    }
+
+    /// The images in a folder downloaded from ambientCG or Poly Haven, told apart by name.
+    pub fn folder(dir: &Path) -> Result<PbrMaps, String> {
+        let fail = |e: String| format!("{}: {e}", dir.display());
+        let mut files: Vec<_> = std::fs::read_dir(dir).map_err(|e| fail(e.to_string()))?.flatten().map(|f| f.path()).collect();
+        files.sort();
+        let mut h = crate::keys::Fnv::default();
+        let mut read = |marks: &[&str], linear: bool| -> Result<Option<Mipped>, String> {
+            let named = |p: &&std::path::PathBuf| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+                [".png", ".jpg", ".jpeg"].iter().any(|e| name.ends_with(e)) && marks.iter().any(|m| name.contains(m))
+            };
+            let Some(path) = files.iter().find(named) else { return Ok(None) };
+            let bytes = std::fs::read(path).map_err(|e| fail(e.to_string()))?;
+            h.bytes(&bytes);
+            Ok(Some(Mipped::new(crate::sky::decode_image(&bytes, linear).map_err(fail)?)))
+        };
+        let mut maps = PbrMaps {
+            base: read(&["_color.", "_diff_", "_diffuse", "_albedo", "_basecolor"], false)?,
+            roughness: read(&["_rough"], true)?,
+            metallic: read(&["_metal"], true)?,
+            normal: read(&["_normalgl", "_nor_gl"], true)?,
+            ao: read(&["_ambientocclusion", "_ao_", "_ao."], true)?,
+            glow: read(&["_emission", "_emissive", "_emit"], false)?,
+            height: read(&["_displacement", "_disp_"], true)?,
+            ..Default::default()
+        };
+        if maps.base.is_none() && maps.roughness.is_none() && maps.normal.is_none() {
+            return Err(fail("no images named like `*_Color.jpg`, `*_Roughness.jpg` or `*_NormalGL.jpg`".into()));
+        }
+        maps.hash = h.finish();
+        maps.pack();
+        Ok(maps)
+    }
+
+    /// Put all maps in one chain where their sizes allow, keeping only the sizes of each.
+    fn pack(&mut self) {
+        self.packed = Packed::new(self);
+        if self.packed.is_some() {
+            for m in [&mut self.base, &mut self.roughness, &mut self.metallic, &mut self.normal, &mut self.ao].into_iter().flatten() {
+                for l in &mut m.levels {
+                    l.px = Vec::new();
+                }
+            }
+        }
     }
 
     /// This embedded map again with its alpha, or `None` if it has none to keep.
@@ -310,7 +377,7 @@ impl PbrMaps {
     }
 
     pub fn width(&self) -> usize {
-        self.base.as_ref().map_or(1, Mipped::width)
+        [&self.base, &self.normal, &self.roughness].into_iter().flatten().next().map_or(1, Mipped::width)
     }
 }
 

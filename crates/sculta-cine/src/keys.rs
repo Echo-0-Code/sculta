@@ -197,6 +197,12 @@ pub(crate) fn mat_hash(m: &crate::Mat) -> u64 {
     if m.alpha_mode != crate::AlphaMode::Opaque {
         h.text(&format!("{:?}", m.alpha_mode));
     }
+    if let Some(r) = &m.relief {
+        h.u64(r.hash);
+    }
+    for (t, maps) in &m.tiles {
+        h.text(&format!("{t:?}")).u64(maps.hash);
+    }
     if m.transmission > 0.0 || m.ior != 1.5 {
         h.floats(&[m.transmission, m.ior]);
     }

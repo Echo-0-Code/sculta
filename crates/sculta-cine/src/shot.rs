@@ -199,6 +199,9 @@ pub struct World {
     /// or a Radiance `.hdr`, whose sun and lamps keep their true brightness.
     #[serde(default)]
     pub image: Option<String>,
+    /// Degrees the image is turned about Z, from +X towards +Y.
+    #[serde(default)]
+    pub turn: f32,
     /// Multiplies the colour or image.
     #[serde(default = "one")]
     pub strength: f32,
@@ -572,6 +575,35 @@ pub struct MatOverride {
     /// Weathering laid over the colour: streaks and grime.
     #[serde(default)]
     pub wear: Option<Wear>,
+    /// Photo textures tiled over the surface; the first is the bottom one.
+    #[serde(default)]
+    pub tiles: Vec<Tile>,
+}
+
+/// A set of photo textures laid over a surface at its real size, projected along the
+/// axes of the part, so the model needs no UVs. Colours multiply what is underneath;
+/// roughness and metalness come from the lowest set that has them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tile {
+    /// Folder with the images, named as ambientCG and Poly Haven do.
+    pub from: std::path::PathBuf,
+    /// Metres one tile covers.
+    #[serde(default = "one")]
+    pub size: f32,
+    /// How deep the normal map looks, 1 as photographed.
+    #[serde(default = "one")]
+    pub bump: f32,
+    /// Metres from the highest to the lowest point of the height image: the view moves into
+    /// its pits and, in the photoreal style, its ridges cast shadows (0 = flat).
+    #[serde(default)]
+    pub depth: f32,
+    /// Turn on the surface, degrees.
+    #[serde(default)]
+    pub angle: f32,
+    /// Linear factor for the colour image; may be above 1.
+    #[serde(default = "white")]
+    pub tint: V3,
 }
 
 /// Weathering over a material's colour, after its textures and procedural:
@@ -592,6 +624,10 @@ pub struct Wear {
     /// nothing above the second, with a ragged edge between.
     #[serde(default)]
     pub grime: Option<[f32; 2]>,
+    /// Dirt gathers where something else is nearer than this, in metres: along seams, in
+    /// corners and grooves (photoreal style; 0 = none).
+    #[serde(default)]
+    pub corners: f32,
     /// Roughness where worn (default: the material's own).
     #[serde(default)]
     pub roughness: Option<f32>,
@@ -1214,9 +1250,12 @@ impl Shot {
                     return Err(format!("material {name}: crack_width must be in 0..=0.5 and crack_depth at least 0"));
                 }
             }
+            if m.tiles.iter().any(|t| t.size <= 0.0 || t.bump < 0.0 || !(0.0..=t.size).contains(&t.depth) || t.tint.iter().any(|&c| c < 0.0)) {
+                return Err(format!("material {name}: tiles need a size above 0, a depth from 0 to that size, and bump and tint of 0 or more"));
+            }
             if let Some(w) = &m.wear {
-                if !(0.0..=1.0).contains(&w.streaks) || !(0.0..=1.0).contains(&w.strength) || w.streak_scale <= 0.0 {
-                    return Err(format!("material {name}: wear streaks and strength must be in 0..=1 and streak_scale above 0"));
+                if !(0.0..=1.0).contains(&w.streaks) || !(0.0..=1.0).contains(&w.strength) || w.streak_scale <= 0.0 || w.corners < 0.0 {
+                    return Err(format!("material {name}: wear streaks and strength must be in 0..=1, streak_scale above 0 and corners 0 or more"));
                 }
                 if w.grime.is_some_and(|[full, none]| full >= none) {
                     return Err(format!("material {name}: wear grime is [full, none] heights with full below none"));
@@ -1301,6 +1340,9 @@ impl Shot {
         }
         if !["linear", "nearest"].contains(&self.texture_filter.as_str()) {
             return Err(format!("texture_filter `{}`: expected linear or nearest", self.texture_filter));
+        }
+        if !(0.1..=4.0).contains(&self.post.contrast) {
+            return Err("post.contrast must be in 0.1..=4".into());
         }
         if !["standard", "agx"].contains(&self.post.view.as_str()) || !["none", "punchy"].contains(&self.post.look.as_str()) {
             return Err("post.view is standard or agx; post.look is none or punchy".into());
@@ -1404,6 +1446,9 @@ pub struct Post {
     /// photographer sets it for a warm lamp or a low sun.
     #[serde(default)]
     pub white: Option<V3>,
+    /// Contrast about middle grey: 1 leaves the picture alone, above it shade deepens and lights glare.
+    #[serde(default = "one")]
+    pub contrast: f32,
     #[serde(default)]
     pub bloom: Option<Bloom>,
     /// Darkening towards the corners: 0 (none) to 1 (black corners), constant or keyed.
@@ -1433,6 +1478,7 @@ impl Default for Post {
             look: look_none(),
             exposure: zero(),
             white: None,
+            contrast: 1.0,
             bloom: None,
             flare: None,
             vignette: zero(),

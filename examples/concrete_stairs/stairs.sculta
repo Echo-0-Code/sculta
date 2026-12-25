@@ -1,0 +1,94 @@
+# Outdoor concrete stairs seen through an opening, for photo textures and an HDRI in the
+# photoreal style of `sculta shot`.
+#   sh examples/concrete_stairs/fetch_textures.sh
+#   sculta eval --strict --scene --out examples/concrete_stairs/stairs.glb examples/concrete_stairs/stairs.sculta
+#   sculta shot examples/concrete_stairs/shot.json -o stairs_%04d.png
+# Metres. The stairs go down towards -x, the camera looks along +y; z = 0 is the landing.
+
+wy = 5.96       # near face of the wall with the opening
+wt = 0.29       # its thickness
+fy = 8.10       # near face of the wall behind
+tread = 0.277
+riser = 0.143
+n = 19
+grid = 0.47     # paving
+
+# Shapes drawn as (x, z) and stood up between two depths.
+def upright(pts, y0, y1) = extrude2d(pts, -y1, -y0) | rot(90, 0, 0)
+
+# ---- Wall with the opening: a parapet, a sloping top and round corners ----
+slope = 18.62
+_left = [(-3.071 + 0.684*cos((270 - i*(270 - 90 - slope)/20)*pi/180), 1.589 + 0.684*sin((270 - i*(270 - 90 - slope)/20)*pi/180)) for i in range(21)]
+_right = [(0.89 + 0.65*cos((90 + slope)*(1 - i/16)*pi/180), 2.96 + 0.65*sin((90 + slope)*(1 - i/16)*pi/180)) for i in range(17)]
+_hole = [(1.54, -0.02), (0.253, -0.02), (0.253, 0.905)] + _left + _right
+_slab = upright([(-8, -4), (3.6, -4), (3.6, 5.6), (-8, 5.6)], wy, wy + wt)
+_slits = union([box(4.3, 0.24, 0.026, at=(-5.9, wy, 1.49)), box(2.2, 0.24, 0.026, at=(2.62, wy, 2.944))])
+front_wall = _slab | cut(upright(_hole, wy - 0.2, wy + wt + 0.2)) | cut(_slits) | mat("wall", color=(0.7, 0.7, 0.7), roughness=0.9)
+
+# ---- Underside of the flight above ----
+_flat = upright([(-9, 2.945), (-2.757, 2.945), (-2.757, 3.3), (-9, 3.3)], 0.6, wy - 0.014)
+_rise = upright([(-2.742, 2.955), (3.6, 4.963), (3.6, 5.4), (-2.742, 3.4)], 0.6, wy - 0.014)
+soffit = _flat | add(_rise) | mat("soffit", color=(0.5, 0.5, 0.5), roughness=0.95)
+
+# ---- Wall behind: cast panels with joints and tie holes ----
+px = 0.875
+pz = 0.88
+_joints = union([box(0.013, 0.06, 5, at=(0.006 + px*i, fy, 2)) for i in range(-9, 5)] + [box(14, 0.06, 0.013, at=(-2, fy, 0.732 + pz*k)) for k in range(4)])
+_ties = [(0.006 + px*i + dx, fy, 0.732 + pz*k + dz) for i in range(-6, 3) for k in range(-1, 4) for dx in [0.18, 0.69] for dz in [0.16, 0.65]]
+_gone = box(6, 1, 3, at=(-7.42, fy, 3.62))
+back_wall = box(12, 0.012, 4.05, at=(-2.0, fy + 0.006, 1.825)) | cut(_gone) | cut(_joints) | cut(cyl(0.021, 0.06, segs=20, axis=y), at=_ties) | mat("panels", color=(0.7, 0.7, 0.7), roughness=0.8)
+back_core = box(12, 0.24, 4.05, at=(-2.0, fy + 0.1322, 1.825)) | cut(_gone) | mat("mortar", color=(0.2, 0.2, 0.21), roughness=1)
+back_rise = box(6.0, 0.24, 0.5, at=(-4.4, fy + 0.1322, 4.1)) | mat("mortar", color=(0.2, 0.2, 0.21), roughness=1)
+
+# ---- Paving: slabs with worn edges over dark joints ----
+_slab1 = box(grid - 0.009, grid - 0.009, 0.05) | bevel(top_rim, 0.005)
+def slab(i, j) = _slab1 | move(0.02 + grid*(i + 0.5), -0.615 + grid*(j + 0.5), -0.025 + 0.0015*rand(i*31 + j, 7))
+def slabs(m) = union([slab(3*a + (m + j) % 3, j) for a in range(3) for j in range(14)]) | mat("paving_" + m, color=(0.4, 0.4, 0.4), roughness=0.85)
+paving_a = slabs(0)
+paving_b = slabs(1)
+paving_c = slabs(2)
+_out = box(grid - 0.007, grid - 0.007, 0.05) | bevel(top_rim, 0.004)
+paving_out = union([_out | move(0.02 + grid*(i + 0.5), 5.965 + grid*(j + 0.5), -0.013) for i in range(-1, 8) for j in range(5)]) | mat("paving_out", color=(0.4, 0.4, 0.4), roughness=0.85)
+bed = box(4.0, 9.4, 0.3, at=(2.03, 3.6, -0.165)) | mat("joint", color=(0.24, 0.24, 0.22), roughness=1)
+
+# ---- Steps: a row of slabs each, with a painted nosing ----
+def step(k) = union([box(tread - 0.004, 0.601, 0.4, at=(-tread*(k - 0.5), -1.2 + 0.61*(j + 0.5) + 0.37*rand(k, 3), -riser*k - 0.2)) | bevel(top_rim, 0.004) for j in range(-1, 12)]) | intersect(box(1, wy + 1.0, 1, at=(-tread*(k - 0.5), (wy - 1.0)/2 - 0.003, -riser*k))) | mat("step_" + (k % 3), color=(0.4, 0.4, 0.4), roughness=0.85)
+steps_a = union([step(3*a + 1) for a in range(6)])
+steps_b = union([step(3*a + 2) for a in range(6)])
+steps_c = union([step(3*a + 3) for a in range(6)])
+_strip = box(0.046, wy + 1.0 - 0.01, 0.022) | bevel(top_rim, 0.005)
+nosing = union([_strip | move(-tread*k + 0.022, (wy - 1.0)/2 - 0.006, -riser*k - 0.007) for k in range(n)]) | mat("yellow", color=(0.7, 0.55, 0.05), roughness=0.8)
+under = upright([(0.02, -0.2), (0.02, -4), (-tread*n, -4), (-tread*n, -riser*n - 0.2)], -1, wy - 0.01) | mat("joint", color=(0.24, 0.24, 0.22), roughness=1)
+
+# ---- Behind the camera and beside it: closed, so that the light comes in from the left ----
+side_wall = box(0.5, 14.4, 16, at=(3.8, -0.85, 3.6)) | add(box(16.0, 0.3, 16, at=(-4.1, -1.6, 3.6))) | mat("wall", color=(0.7, 0.7, 0.7), roughness=0.9)
+facade = box(14, 0.3, 12, at=(-21, -9, 2)) | mat("facade", color=(0.68, 0.66, 0.63), roughness=0.9)
+plaza = box(34, 16, 0.3, at=(-16, 0.5, -riser*n - 0.32)) | mat("plaza", color=(0.22, 0.22, 0.23), roughness=0.9)
+
+# ---- Air conditioner on its shelf ----
+ay = 7.72
+_body = box(0.866, 0.33, 1.17, at=(0.68, ay + 0.165, 3.272)) | bevel(all, 0.012) | cut(box(0.545, 0.1, 1.06, at=(0.547, ay, 3.272))) | cut(box(0.075, 0.02, 0.014, at=(1.035, ay, 3.37)))
+_plate = box(0.1, 0.006, 0.14, at=(0.9, ay - 0.002, 2.93)) | mat("label", color=(0.85, 0.86, 0.86), roughness=0.4)
+ac_body = _body | mat("cream", color=(0.80, 0.77, 0.69), roughness=0.45)
+ac_label = _plate
+ac_core = box(0.543, 0.02, 1.058, at=(0.547, ay + 0.039, 3.272)) | mat("core", color=(0.05, 0.05, 0.06), roughness=0.8)
+ac_fins = union([box(0.004, 0.012, 1.05, at=(0.285 + 0.018*i, ay + 0.024, 3.272)) for i in range(30)]) | mat("fin", color=(0.2, 0.21, 0.23), roughness=0.6)
+ac_grille = union([cyl(0.0065, 0.552, segs=8, axis=x, at=(0.547, ay + 0.004, 2.80 + 0.0725*i)) for i in range(14)] + [cyl(0.004, 1.06, segs=8, at=(0.36 + 0.187*i, ay + 0.012, 3.272)) for i in range(3)]) | mat("wire", color=(0.75, 0.77, 0.78), roughness=0.4)
+ac_mark = union([cyl(0.017, 0.006, segs=24, axis=y, at=(0.955 + 0.02*i, ay - 0.002, 3.755 - 0.03*(i % 2))) for i in range(3)]) | mat("red", color=(0.8, 0.06, 0.07), roughness=0.4)
+ac_shelf = union([box(1.05, 0.42, 0.03, at=(0.7, ay + 0.18, 2.625)), box(1.05, 0.03, 0.09, at=(0.7, ay - 0.02, 2.58)), box(0.05, 0.36, 0.05, at=(0.4, ay + 0.2, 2.56)), box(0.05, 0.36, 0.05, at=(0.95, ay + 0.2, 2.56))]) | mat("iron", color=(0.22, 0.22, 0.23), metallic=0.6, roughness=0.6)
+
+# ---- Pipes, cables, switch and lamp on the wall behind ----
+def run(pts, r) = tube(pts, r=r)
+drain = run([(0.71, 7.95, 2.6), (0.71, 7.98, 2.5), (0.668, fy - 0.05, 2.4), (0.668, fy - 0.05, 1.5), (0.668, fy - 0.05, 0.02)], 0.017) | mat("grey_pipe", color=(0.56, 0.58, 0.6), roughness=0.5)
+drain_clips = union([box(0.055, 0.075, 0.02, at=(0.668, fy - 0.035, z)) for z in [0.35, 0.8, 1.25, 1.7, 2.15]]) | mat("grey_pipe", color=(0.56, 0.58, 0.6), roughness=0.5)
+cables = union([run([(1.05, fy - 0.03 - 0.02*i, 2.68 + 0.012*i), (1.25, fy - 0.02 - 0.014*i, 2.74 - 0.03*i), (1.45, fy - 0.02, 2.69 - 0.016*i), (2.6, fy - 0.018, 2.70 - 0.018*i)], 0.0085) for i in range(3)]) | mat("rubber", color=(0.12, 0.12, 0.13), roughness=0.5)
+cable_thin = run([(1.285, fy - 0.02, 3.11), (1.24, fy - 0.02, 2.95), (1.3, fy - 0.015, 2.90), (2.6, fy - 0.012, 2.90)], 0.006) | mat("rubber", color=(0.12, 0.12, 0.13), roughness=0.5)
+switch = box(0.105, 0.06, 0.115, at=(1.287, fy - 0.03, 3.15)) | bevel(all, 0.008) | mat("switch_yellow", color=(0.85, 0.6, 0.08), roughness=0.4)
+knob = cyl(0.027, 0.03, axis=y, at=(1.287, fy - 0.07, 3.15)) | mat("rubber", color=(0.12, 0.12, 0.13), roughness=0.5)
+lamp = box(0.125, 0.09, 0.325, at=(-1.695, fy - 0.045, 2.33)) | bevel(all, 0.008) | cut(box(0.075, 0.03, 0.24, at=(-1.695, fy - 0.09, 2.33))) | mat("lamp_black", color=(0.09, 0.1, 0.1), roughness=0.6)
+
+# ---- Leaves over the wall and at the left end of the opening ----
+_leaf = sheet([[(0, 0, 0), (0, 0, 0.001)], [(0.03, -0.022, 0.006), (0.03, 0.022, 0.006)], [(0.07, -0.024, 0.004), (0.07, 0.024, 0.004)], [(0.12, -0.001, -0.02), (0.12, 0.001, -0.02)]], t=0.0012)
+def leaf(i, x, z, rx, rz) = _leaf | scale(1.5, 1.8, 1.5) | rot(70*rand(i, 1) - 35, 80*rand(i, 2) - 10, 360*rand(i, 3)) | move(x + rx*(rand(i, 4) - 0.5), 8.0 + 0.5*rand(i, 5), z + rz*(rand(i, 6) - 0.5))
+leaves_top = union([leaf(i, 0.75, 3.98, 0.8, 0.35) for i in range(90)]) | mat("leaf", color=(0.30, 0.52, 0.10), roughness=0.5, double_sided=true)
+leaves_left = union([leaf(i + 200, -4.75, 2.42, 0.75, 0.6) for i in range(130)]) | mat("leaf", color=(0.30, 0.52, 0.10), roughness=0.5, double_sided=true)

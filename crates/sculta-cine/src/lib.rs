@@ -16,6 +16,7 @@ pub mod keys;
 pub mod math;
 pub mod particles;
 mod path;
+mod pit;
 pub mod photoreal;
 pub mod post;
 pub mod ps1;
@@ -52,6 +53,10 @@ pub struct Mat {
     pub double_sided: bool,
     pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
     pub procedural: Option<shot::Procedural>,
+    /// The model's own normal and metallic-roughness images (photoreal style).
+    pub relief: Option<std::sync::Arc<tex::PbrMaps>>,
+    /// Photo textures tiled over the surface, bottom one first.
+    pub tiles: Vec<(shot::Tile, std::sync::Arc<tex::PbrMaps>)>,
     pub fade: Option<shot::Fade>,
     pub wear: Option<shot::Wear>,
     pub alpha_mode: AlphaMode,
@@ -223,6 +228,8 @@ impl Scene {
                 double_sided: m.double_sided,
                 maps,
                 procedural: None,
+                tiles: Vec::new(),
+                relief: None,
                 fade: None,
                 wear: None,
                 alpha_mode: AlphaMode::Opaque,
@@ -243,6 +250,8 @@ impl Scene {
                 double_sided: false,
                 maps: None,
                 procedural: None,
+                tiles: Vec::new(),
+                relief: None,
                 fade: None,
                 wear: None,
                 alpha_mode: AlphaMode::Opaque,
@@ -451,6 +460,16 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
         }
         set_alpha_modes(&mut scene.mats[first_mat..], shot, &path)?;
+        if shot.real.is_some() {
+            let fail = |e: String| format!("{}: {e}", path.display());
+            let bytes = std::fs::read(&path).map_err(|e| fail(e.to_string()))?;
+            for (name, maps) in skin::relief(&bytes).map_err(fail)? {
+                let maps = std::sync::Arc::new(maps);
+                for mat in scene.mats[first_mat..].iter_mut().filter(|m| m.name == name) {
+                    mat.relief = Some(std::sync::Arc::clone(&maps));
+                }
+            }
+        }
         if let Some(t) = &m.textures {
             let dir = root.join(&t.dir);
             for (mi, mat) in scene.mats.iter().enumerate().skip(first_mat) {
@@ -485,6 +504,7 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         // Folder maps win over images inside the glTF; without any, those stay.
         if maps.is_some() {
             for &mi in users {
+                scene.mats[mi].relief = None;
                 scene.mats[mi].maps = maps.clone();
             }
         }
@@ -504,6 +524,11 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         }
     }
     keep_embedded_alpha(&mut scene.mats)?;
+    let mut folders: Vec<_> = shot.materials.values().flat_map(|m| m.tiles.iter().map(|t| root.join(&t.from))).collect();
+    folders.sort();
+    folders.dedup();
+    let sets = par_map(&folders, |dir| tex::PbrMaps::folder(dir).map(std::sync::Arc::new));
+    let sets = folders.into_iter().zip(sets).map(|(d, s)| Ok((d, s?))).collect::<Result<std::collections::HashMap<_, _>, String>>()?;
     for (mi, mat) in scene.mats.iter_mut().enumerate() {
         // Without an image to cut, a mask keeps or drops the whole material.
         if let AlphaMode::Mask(cutoff) = mat.alpha_mode {
@@ -520,6 +545,7 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
                 mat.metallic = v;
             }
             mat.procedural = o.procedural.clone();
+            mat.tiles = o.tiles.iter().map(|t| (t.clone(), std::sync::Arc::clone(&sets[&root.join(&t.from)]))).collect();
             mat.fade = o.fade.clone();
             mat.wear = o.wear.clone();
             if let Some(a) = o.alpha {
@@ -527,6 +553,10 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
             mat.transmission = o.transmission.unwrap_or(mat.transmission);
             mat.ior = o.ior.unwrap_or(mat.ior);
+            // An image of glowing spots shows without a colour being set for it.
+            if mat.emissive == [0.0; 3] && mat.tiles.iter().any(|t| t.1.glow.is_some()) {
+                mat.emissive = [o.emissive_strength.unwrap_or(1.0); 3];
+            }
             if let Some(e) = o.emissive {
                 mat.emissive = scale(e, o.emissive_strength.unwrap_or(1.0));
                 mat.emissive_map = None;
@@ -1580,6 +1610,27 @@ impl<'a> Renderer<'a> {
         (a, d, dot(n, v) < GRAZING)
     }
 
+    /// The normal of triangle `ti` of part `pi` at a point, smoothed but without any bumps.
+    fn unbumped(&self, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
+        let (n, k) = (&s.part(self.scene, pi).nrm, 3 * ti);
+        norm(s.xf[pi].dir(add(add(scale(n[k], 1.0 - b1 - b2), scale(n[k + 1], b1)), scale(n[k + 2], b2))))
+    }
+
+    /// The depth of the material's textures where such a ray meets triangle `ti` of part `pi`,
+    /// if they have any.
+    fn pit(&self, view: &View, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> Option<(pit::Pit<'_>, Xform)> {
+        let (part, xp) = (s.part(self.scene, pi), s.xf[pi]);
+        let tiles = &self.scene.mats[part.tri_mat[ti] as usize].tiles;
+        if tiles.iter().all(|t| t.0.depth <= 0.0) {
+            return None;
+        }
+        let k = 3 * ti;
+        let mix = |v: &[V3]| add(add(scale(v[k], 1.0 - b1 - b2), scale(v[k + 1], b1)), scale(v[k + 2], b2));
+        let (lp, ln) = (mix(&part.pos), mix(&part.nrm));
+        let spread = math::len(sub(xp.point(lp), view.eye)) / view.focal / dot(norm(xp.dir(ln)), ray).abs().max(0.25);
+        Some((pit::Pit::new(tiles, scale(lp, xp.scale), ln, xp.undo_dir(ray), spread)?, xp))
+    }
+
     /// What a ray (unit direction `ray`, from `view`'s eye) finds on triangle `ti` of part
     /// `pi`: the point, its normal on the ray's side, and the material there with its
     /// textures, vertex colours, procedural pattern, wear and decals.
@@ -1590,7 +1641,8 @@ impl<'a> Renderer<'a> {
         let b0 = 1.0 - b1 - b2;
         let k = 3 * ti;
         let lerp3 = |a: V3, b: V3, c: V3| add(add(scale(a, b0), scale(b, b1)), scale(c, b2));
-        let mut n = norm(xp.dir(lerp3(part.nrm[k], part.nrm[k + 1], part.nrm[k + 2])));
+        let ln = lerp3(part.nrm[k], part.nrm[k + 1], part.nrm[k + 2]);
+        let mut n = norm(xp.dir(ln));
         let lp = lerp3(part.pos[k], part.pos[k + 1], part.pos[k + 2]);
         let p = xp.point(lp);
         let v = scale(ray, -1.0);
@@ -1600,7 +1652,7 @@ impl<'a> Renderer<'a> {
         let mi = part.tri_mat[ti] as usize;
         let m = &self.scene.mats[mi];
         let mut surf = light::Surface { base: look.base[mi], metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
-        if let Some(maps) = &m.maps {
+        for maps in [&m.maps, &m.relief].into_iter().flatten() {
             let uv0 = part.uv[k];
             let (u1, u2) = (part.uv[k + 1], part.uv[k + 2]);
             let t0 = 1.0 - t1 - t2;
@@ -1629,6 +1681,14 @@ impl<'a> Renderer<'a> {
                 n = norm(add(add(scale(tt, tn[0]), scale(bt, tn[1])), scale(n, tn[2].max(0.05))));
             }
         }
+        if !m.tiles.is_empty() {
+            let spread = math::len(sub(p, view.eye)) * inv_f / dot(n, v).max(0.25);
+            let mut at = scale(lp, xp.scale);
+            if let Some(pit) = pit::Pit::new(&m.tiles, at, ln, xp.undo_dir(ray), spread) {
+                at = pit.at;
+            }
+            n = self.tile(&m.tiles, at, ln, xp, spread, n, &mut surf);
+        }
         if !part.col.is_empty() {
             surf.base = math::mul(surf.base, lerp3(part.col[k], part.col[k + 1], part.col[k + 2]));
         }
@@ -1653,6 +1713,56 @@ impl<'a> Renderer<'a> {
         (p, n, surf)
     }
 
+    /// Lay `tiles` over `surf` at `lp` (metres, along the part's axes) where the surface
+    /// faces `ln`, a pixel `spread` metres wide there. Returns the normal `n`, bumped.
+    #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
+    fn tile(&self, tiles: &[(shot::Tile, std::sync::Arc<tex::PbrMaps>)], lp: V3, ln: V3, xp: &Xform, spread: f32, n: V3, surf: &mut light::Surface) -> V3 {
+        let face = sides(ln);
+        let mut tilt = [0.0; 3];
+        let (mut roughness, mut metallic) = (None, None);
+        for (t, maps) in tiles {
+            let lod = (spread * maps.width() as f32 / t.size).max(1e-6).log2();
+            let (mut base, mut rough, mut metal, mut ao) = ([0.0; 3], None, None, 0.0);
+            for (axis, w) in face.into_iter().enumerate().filter(|f| f.1 > 0.0) {
+                let (across, up) = t.frame(axis, ln[axis]);
+                let uv = [dot(lp, across) / t.size, dot(lp, up) / t.size];
+                let got = if self.nearest() { maps.nearest(uv) } else { maps.sample(uv, lod) };
+                base = add(base, scale(got.base.unwrap_or([1.0; 3]), w));
+                rough = got.roughness.map(|r| rough.unwrap_or(0.0) + w * r);
+                metal = got.metallic.map(|m| metal.unwrap_or(0.0) + w * m);
+                ao += w * got.ao.unwrap_or(1.0);
+                if let Some(c) = got.normal {
+                    let steep = w * t.bump / (2.0 * c[2] - 1.0).max(0.1);
+                    tilt = add(tilt, add(scale(across, steep * (2.0 * c[0] - 1.0)), scale(up, steep * (2.0 * c[1] - 1.0))));
+                }
+            }
+            surf.base = math::mul(surf.base, math::mul(base, t.tint));
+            // Paths find for themselves what a depth image keeps out.
+            if t.depth <= 0.0 || maps.height.is_none() || self.shot.real.is_none() {
+                surf.ao *= ao;
+            }
+            (roughness, metallic) = (roughness.or(rough), metallic.or(metal));
+        }
+        (surf.roughness, surf.metallic) = (roughness.unwrap_or(surf.roughness), metallic.unwrap_or(surf.metallic));
+        let tilt = xp.dir(tilt);
+        norm(add(n, sub(tilt, scale(n, dot(n, tilt)))))
+    }
+
+    /// What the images of glowing spots among `tiles` show there, as [`Renderer::tile`] lays them.
+    fn tile_glow(&self, tiles: &[(shot::Tile, std::sync::Arc<tex::PbrMaps>)], lp: V3, ln: V3, spread: f32) -> V3 {
+        let mut all = [1.0; 3];
+        for (t, map) in tiles.iter().filter_map(|(t, maps)| Some((t, maps.glow.as_ref()?))) {
+            let lod = (spread * map.width() as f32 / t.size).max(1e-6).log2();
+            let mut glow = [0.0; 3];
+            for (axis, w) in sides(ln).into_iter().enumerate().filter(|f| f.1 > 0.0) {
+                let (across, up) = t.frame(axis, ln[axis]);
+                glow = add(glow, scale(self.texel(map, [dot(lp, across) / t.size, dot(lp, up) / t.size], lod), w));
+            }
+            all = math::mul(all, glow);
+        }
+        all
+    }
+
     /// Whether textures show hard-edged texels (`texture_filter`).
     fn nearest(&self) -> bool {
         self.shot.texture_filter == "nearest"
@@ -1668,12 +1778,23 @@ impl<'a> Renderer<'a> {
     fn emission(&self, view: &View, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
         let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let m = &self.scene.mats[part.tri_mat[ti] as usize];
-        let Some(em) = &m.emissive_map else { return m.emissive };
         let k = 3 * ti;
+        let mut glow = m.emissive;
+        if glow != [0.0; 3] && m.tiles.iter().any(|t| t.1.glow.is_some()) {
+            let w = [1.0 - b1 - b2, b1, b2];
+            let mix = |v: &[V3]| add(add(scale(v[k], w[0]), scale(v[k + 1], w[1])), scale(v[k + 2], w[2]));
+            let (lp, ln) = (mix(&part.pos), mix(&part.nrm));
+            let to = sub(xp.point(lp), view.eye);
+            let spread = math::len(to) / view.focal / dot(norm(xp.dir(ln)), norm(to)).abs().max(0.25);
+            let at = scale(lp, xp.scale);
+            let at = pit::Pit::new(&m.tiles, at, ln, xp.undo_dir(norm(to)), spread).map_or(at, |pit| pit.at);
+            glow = math::mul(glow, self.tile_glow(&m.tiles, at, ln, spread));
+        }
+        let Some(em) = &m.emissive_map else { return glow };
         let uv = mix_uv([part.uv[k], part.uv[k + 1], part.uv[k + 2]], [1.0 - b1 - b2, b1, b2]);
         let p = xp.point(add(add(scale(part.pos[k], 1.0 - b1 - b2), scale(part.pos[k + 1], b1)), scale(part.pos[k + 2], b2)));
         let texels = part.uv_density[ti] * em.0.width() as f32 * math::len(sub(p, view.eye)) / view.focal;
-        math::mul(m.emissive, self.texel(&em.0, uv, texels.max(1e-6).log2()))
+        math::mul(glow, self.texel(&em.0, uv, texels.max(1e-6).log2()))
     }
 
     /// Colour `t`'s rows: the sky, or each pixel's surface, reused from earlier
@@ -2134,6 +2255,14 @@ fn scatter(p: V3, lights: &[light::FrameLight]) -> V3 {
         e = add(e, scale(rgb, vis * 0.5 / std::f32::consts::PI));
     }
     e
+}
+
+/// How much of a texture projected along each axis shows on a surface facing `n`: only one,
+/// except where it faces between two.
+fn sides(n: V3) -> V3 {
+    let face = norm(n).map(|c| c.powi(8));
+    let face = face.map(|c| if c < 0.02 * (face[0] + face[1] + face[2]) { 0.0 } else { c });
+    scale(face, 1.0 / (face[0] + face[1] + face[2]))
 }
 
 /// How much wear covers a point, 0..=1: streaks hanging from the top of the

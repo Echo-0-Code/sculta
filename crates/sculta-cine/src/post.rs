@@ -240,6 +240,12 @@ pub fn to_display(c: V3, post: &Post, exposure: f32) -> V3 {
             c[k] *= grey / white[k];
         }
     }
+    if post.contrast != 1.0 {
+        // About middle grey, which stays; hues stay, too.
+        let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let k = (luma.max(1e-6) / 0.18).powf(post.contrast - 1.0);
+        c = c.map(|x| x * k);
+    }
     match post.view.as_str() {
         "agx" => agx(c, post.look == "punchy"),
         _ => c,

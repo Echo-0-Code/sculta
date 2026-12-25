@@ -432,6 +432,8 @@ impl Sky {
         let base = world.color.as_ref().map_or(fallback, |c| c.at(f0).map(srgb_to_linear));
         let hdr = world.image.as_ref().is_some_and(|p| p.to_ascii_lowercase().ends_with(".hdr"));
         let img = world.image.as_ref().map(|p| if hdr { read_hdr(&root.join(p)) } else { read_png(&root.join(p), false) }).transpose()?;
+        let (sin, cos) = world.turn.to_radians().sin_cos();
+        let turned = |d: V3| if world.turn == 0.0 { d } else { [d[0] * cos + d[1] * sin, d[1] * cos - d[0] * sin, d[2]] };
         let mut sky = if img.is_none() && world.nebula.is_empty() && world.daylight.is_none() {
             Sky::flat(scale(base, world.strength))
         } else {
@@ -449,10 +451,10 @@ impl Sky {
                                     // Averaged over the texel, so a sun a few pixels wide keeps its light.
                                     const N: usize = 4;
                                     let step = |k: usize| ((k as f32 + 0.5) / N as f32 - 0.5) * 2.0 / FACE as f32;
-                                    let sum = (0..N * N).fold([0.0; 3], |s, k| add(s, sample_equirect(im, face_dir(face, u + step(k % N), v + step(k / N)))));
+                                    let sum = (0..N * N).fold([0.0; 3], |s, k| add(s, sample_equirect(im, turned(face_dir(face, u + step(k % N), v + step(k / N))))));
                                     scale(sum, 1.0 / (N * N) as f32)
                                 }
-                                (Some(im), _) => sample_equirect(im, d),
+                                (Some(im), _) => sample_equirect(im, turned(d)),
                                 (None, Some(day)) => daylight(day, d),
                                 (None, None) => base,
                             };
