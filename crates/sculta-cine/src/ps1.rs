@@ -63,7 +63,7 @@ pub fn parse(text: &str, force: bool) -> Result<Shot, String> {
     match shot.style.as_deref() {
         None if !force => return Ok(shot),
         None | Some("ps1") => {}
-        Some(other) => return Err(format!("style `{other}`: expected ps1")),
+        Some(other) => return Err(format!("the file asks for style `{other}`, not `ps1`")),
     }
     let file: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if file.get("samples").is_none() {

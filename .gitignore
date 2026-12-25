@@ -21,6 +21,12 @@ bench/results/complex_abc/meshes/
 *.tgz
 node_modules/
 
+# Built from the .sculta file beside it
+examples/white_room/*.glb
+examples/concrete_stairs/*.glb
+# Downloaded by the script beside it
+examples/concrete_stairs/textures/
+
 # Local working research, audit, and roadmap notes
 notes/
 

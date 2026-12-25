@@ -39,5 +39,5 @@ Items below come from open work visible in this repository on 2026-12-21. Eviden
 
 To keep Sculta's modeling kernel fast and tiny, these are planned as separate companion apps/addons that consume Sculta's `.glb` output rather than living in core:
 
-- **Headless PBR / EEVEE-style renderer** (a dedicated headless rendering app inspired by Blender's renderer and EEVEE).
+- **Headless PBR renderer.** In this fork: `sculta shot` rasterises by default and path traces with `"style": "photoreal"` (`crates/sculta-cine`, see [`docs/shot.md`](docs/shot.md#photoreal-style)); the modeling kernel is untouched.
 - **Animation retargeting.** In this fork: `retarget(...)` moves a clip between humanoid skeletons (`crates/sculta-core/src/retarget.rs`), beside rigging, skinning and shape keys (`rig.rs`, `rig_export.rs`, `rig_morph.rs`). Game map baking exists in `crates/sculta-gamedev` (`src/bake.rs`, `src/light.rs`). See [`CONTRIBUTING.md`](CONTRIBUTING.md), rule 4.

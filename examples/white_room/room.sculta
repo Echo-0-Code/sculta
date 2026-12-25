@@ -1,0 +1,91 @@
+# A white room with one tall window, for the photoreal style of `sculta shot`.
+#   sculta eval --strict --scene --out examples/white_room/room.glb examples/white_room/room.sculta
+#   sculta shot examples/white_room/day.json -o day_%04d.png
+# Inside: x 0..6, y 0..5, z 0..3 metres. The window is in the wall at x = 6.
+
+W = 6.0
+D = 5.0
+H = 3.0
+wall = 0.3
+# Window: middle and size along y, and from sill to top.
+wy = 3.5
+ww = 1.3
+z0w = 0.5
+hw = 2.1
+zc = z0w + hw / 2
+
+# ---- Shell ----
+walls = box(W + 2*wall, D + 2*wall, H + 0.4, at=(W/2, D/2, H/2))
+  | cut(box(W, D, H, at=(W/2, D/2, H/2)))
+  | cut(box(1.0, ww, hw, at=(W + wall/2, wy, zc)))
+  | mat("plaster", color=(0.915, 0.915, 0.905), roughness=0.85)
+
+_skirt = union([box(W, 0.018, 0.12, at=(W/2, D - 0.009, 0.075)), box(0.018, D, 0.12, at=(0.009, D/2, 0.075)), box(0.018, D, 0.12, at=(W - 0.009, D/2, 0.075)), box(W, 0.018, 0.12, at=(W/2, 0.009, 0.075))])
+skirting = _skirt | mat("paint", color=(0.95, 0.95, 0.94), roughness=0.35)
+
+# ---- Floor: rows of planks along x, each row its own part so the grain runs with it ----
+_room = box(W, D, 1, at=(W/2, D/2, 0))
+def plank(i, j) = box(1.997, 0.197, 0.015, at=(1.0 + 2.0*j - 0.66*(i % 3), 0.1 + 0.2*i, 0.0075)) | bevel(top_rim, 0.0025) | mat("oak_" + ((i*7 + j*3) % 5), color=(0.72, 0.56, 0.4), roughness=0.3)
+def row(i) = union([plank(i, j) for j in range(4)]) | intersect(_room)
+row_0 = row(0)
+row_1 = row(1)
+row_2 = row(2)
+row_3 = row(3)
+row_4 = row(4)
+row_5 = row(5)
+row_6 = row(6)
+row_7 = row(7)
+row_8 = row(8)
+row_9 = row(9)
+row_10 = row(10)
+row_11 = row(11)
+row_12 = row(12)
+row_13 = row(13)
+row_14 = row(14)
+row_15 = row(15)
+row_16 = row(16)
+row_17 = row(17)
+row_18 = row(18)
+row_19 = row(19)
+row_20 = row(20)
+row_21 = row(21)
+row_22 = row(22)
+row_23 = row(23)
+row_24 = row(24)
+
+# ---- Window ----
+fx = W + 0.12
+_frame = box(0.07, ww, hw, at=(fx, wy, zc)) | cut(box(0.2, ww - 0.12, hw - 0.12, at=(fx, wy, zc)))
+_bars = union([box(0.06, 0.1, hw - 0.1, at=(fx, wy, zc)), box(0.06, ww - 0.1, 0.09, at=(fx, wy, zc - hw/6)), box(0.06, ww - 0.1, 0.09, at=(fx, wy, zc + hw/6))])
+window_frame = _frame | add(_bars) | mat("paint", color=(0.95, 0.95, 0.94), roughness=0.35)
+pane = box(0.006, ww - 0.11, hw - 0.11, at=(fx, wy, zc)) | mat("window_glass", color=(0.98, 0.99, 0.985), roughness=0.0, transmission=1.0, ior=1.5)
+sill = box(0.34, ww + 0.16, 0.035, at=(W + 0.03, wy, z0w - 0.0175)) | bevel(all, 0.006, segs=2) | mat("paint", color=(0.95, 0.95, 0.94), roughness=0.35)
+
+# ---- Lounge chair ----
+def pad(sx, sy, sz, r) = box(sx, sy, sz) | bevel(all, r, segs=5) | smooth(angle=40)
+_seat = pad(0.74, 0.70, 0.20, 0.06) | move(0, 0.02, 0.36)
+_back = pad(0.74, 0.18, 0.62, 0.07) | rot(-14, 0, 0) | move(0, 0.38, 0.62)
+_arm = pad(0.13, 0.80, 0.42, 0.05)
+def seat_down(m) = m | rot(0, 0, 40) | move(2.45, 3.75, 0.015)
+chair_seat = seat_down(_seat) | mat("wool", color=(0.86, 0.36, 0.14), roughness=0.95)
+chair_back = seat_down(_back) | mat("wool", color=(0.86, 0.36, 0.14), roughness=0.95)
+chair_arms = seat_down(union([_arm | move(-0.44, 0.04, 0.40), _arm | move(0.44, 0.04, 0.40)])) | mat("wool", color=(0.86, 0.36, 0.14), roughness=0.95)
+chair_legs = seat_down(union([cyl(0.018, 0.2, z0=0, at=(x*0.42, 0.04 + y*0.32, 0)) for x in [-1, 1] for y in [-1, 1]])) | mat("steel", color=(0.8, 0.8, 0.82), metallic=1.0, roughness=0.25)
+
+rug = cyl(1.25, 0.014, segs=96, z0=0.0151, at=(2.75, 3.4, 0)) | mat("rug", color=(0.86, 0.84, 0.79), roughness=1.0)
+
+# ---- Side table with a glass vase ----
+tx = 1.45
+ty = 4.2
+table = revolve([(0.0, 0.0), (0.17, 0.0), (0.17, 0.012), (0.02, 0.03), (0.02, 0.44), (0.25, 0.45), (0.255, 0.46), (0.25, 0.475), (0.0, 0.475)], segs=96) | smooth(angle=35) | move(tx, ty, 0.03) | mat("table", color=(0.93, 0.93, 0.92), roughness=0.3)
+vase = revolve([(0.0, 0.0), (0.05, 0.0), (0.085, 0.05), (0.095, 0.11), (0.07, 0.19), (0.038, 0.25), (0.045, 0.29), (0.039, 0.29), (0.032, 0.25), (0.063, 0.19), (0.087, 0.11), (0.077, 0.055), (0.045, 0.012), (0.0, 0.012)], segs=96) | smooth(angle=50) | move(tx, ty, 0.5052) | mat("vase_glass", color=(0.78, 0.95, 0.93), roughness=0.0, transmission=1.0, ior=1.5)
+
+# ---- Plinth with a chrome ball ----
+plinth = box(0.42, 0.42, 0.75, at=(4.55, 4.55, 0.39)) | bevel(all, 0.006, segs=2) | mat("paint", color=(0.95, 0.95, 0.94), roughness=0.35)
+ball = sphere(0.2, segs=96) | smooth(angle=60) | move(4.55, 4.55, 0.965) | mat("chrome", color=(0.93, 0.93, 0.94), metallic=1.0, roughness=0.02)
+
+# ---- Floor lamp ----
+lx = 5.35
+ly = 1.45
+lamp_stand = union([cyl(0.14, 0.02, segs=64, z0=0.0152), cyl(0.011, 1.5, segs=24, z0=0.03)]) | move(lx, ly, 0) | mat("brass", color=(0.86, 0.68, 0.38), metallic=1.0, roughness=0.22)
+lamp_globe = sphere(0.15, segs=64) | smooth(angle=60) | move(lx, ly, 1.67) | mat("globe", color=(0.95, 0.94, 0.92), roughness=0.3)

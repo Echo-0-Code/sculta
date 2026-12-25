@@ -8,7 +8,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut range = None;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut timings = false;
-    let (mut changed, mut draft, mut nearest, mut ps1) = (false, false, false, false);
+    let (mut changed, mut draft, mut nearest) = (false, false, false);
+    let mut style = None;
     let mut compare = None;
     let mut audio = None;
     let mut i = 0;
@@ -35,7 +36,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--changed" => changed = true,
             "--draft" => draft = true,
             "--nearest" => nearest = true,
-            "--ps1" => ps1 = true,
+            "--ps1" | "--photoreal" => {
+                let s = &args[i][2..];
+                if style.is_some_and(|old| old != s) {
+                    return Err("--ps1 and --photoreal do not go together".into());
+                }
+                style = Some(s);
+            }
             "--compare" => {
                 compare = Some(value(i)?);
                 i += 1;
@@ -46,16 +53,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let shot_path = shot_path.ok_or(
-        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--ps1] [--timings] [--audio MIX.wav] [--compare REF_%04d.png]",
+        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--ps1|--photoreal] [--timings] [--audio MIX.wav] [--compare REF_%04d.png]",
     )?;
     let out = out.ok_or("--out PATTERN is required, e.g. -o frames/f_%04d.png")?;
     let t0 = Instant::now();
-    let (mut shot, root) = sculta_cine::read_shot_styled(Path::new(&shot_path), ps1)?;
+    let (mut shot, root) = sculta_cine::read_shot_styled(Path::new(&shot_path), style)?;
     if draft {
-        // Quick look checks: two sub-frames and coarse shadows.
+        // Quick look checks: two sub-frames and coarse shadows, or few paths.
         shot.samples = shot.samples.min(2);
         shot.shadows.size = shot.shadows.size.min(1024);
         shot.shadows.local_size = shot.shadows.local_size.min(512);
+        if let Some(real) = &mut shot.real {
+            real.samples = real.samples.min(16);
+        }
     }
     if nearest {
         shot.texture_filter = "nearest".into();

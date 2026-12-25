@@ -5,13 +5,19 @@
 //! per pixel, the nearest triangle and its barycentrics, then shades what is
 //! visible, sharing colours between sub-frames (`reuse`). Frames render in
 //! parallel; with more threads than frames, each frame is split into bands.
+//! The photoreal style path traces the same scene instead (`path`).
 
 pub mod atmos;
 mod decal;
+mod cache;
+mod denoise;
 pub mod light;
 pub mod keys;
 pub mod math;
 pub mod particles;
+mod path;
+mod pit;
+pub mod photoreal;
 pub mod post;
 pub mod ps1;
 mod reuse;
@@ -21,6 +27,7 @@ pub mod speech;
 pub mod sky;
 pub mod tex;
 pub mod timing;
+mod trace;
 
 use math::{add, cross, dot, norm, scale, sub, Xform, V3};
 use sculta_core::mesh::PolyMesh;
@@ -46,9 +53,17 @@ pub struct Mat {
     pub double_sided: bool,
     pub maps: Option<std::sync::Arc<tex::PbrMaps>>,
     pub procedural: Option<shot::Procedural>,
+    /// The model's own normal and metallic-roughness images (photoreal style).
+    pub relief: Option<std::sync::Arc<tex::PbrMaps>>,
+    /// Photo textures tiled over the surface, bottom one first.
+    pub tiles: Vec<(shot::Tile, std::sync::Arc<tex::PbrMaps>)>,
     pub fade: Option<shot::Fade>,
     pub wear: Option<shot::Wear>,
     pub alpha_mode: AlphaMode,
+    /// Share of light that goes through rather than being scattered back: glass (photoreal style).
+    pub transmission: f32,
+    /// Index of refraction (photoreal style).
+    pub ior: f32,
 }
 
 /// How a material uses its base colour image's alpha (glTF `alphaMode`).
@@ -213,9 +228,13 @@ impl Scene {
                 double_sided: m.double_sided,
                 maps,
                 procedural: None,
+                tiles: Vec::new(),
+                relief: None,
                 fade: None,
                 wear: None,
                 alpha_mode: AlphaMode::Opaque,
+                transmission: m.transmission.clamp(0.0, 1.0),
+                ior: m.ior.max(1.0),
             });
         }
         if mesh.materials.is_empty() {
@@ -231,9 +250,13 @@ impl Scene {
                 double_sided: false,
                 maps: None,
                 procedural: None,
+                tiles: Vec::new(),
+                relief: None,
                 fade: None,
                 wear: None,
                 alpha_mode: AlphaMode::Opaque,
+                transmission: 0.0,
+                ior: 1.5,
             });
         }
         let nmat = mesh.materials.len().max(1) as u32;
@@ -437,6 +460,16 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             }
         }
         set_alpha_modes(&mut scene.mats[first_mat..], shot, &path)?;
+        if shot.real.is_some() {
+            let fail = |e: String| format!("{}: {e}", path.display());
+            let bytes = std::fs::read(&path).map_err(|e| fail(e.to_string()))?;
+            for (name, maps) in skin::relief(&bytes).map_err(fail)? {
+                let maps = std::sync::Arc::new(maps);
+                for mat in scene.mats[first_mat..].iter_mut().filter(|m| m.name == name) {
+                    mat.relief = Some(std::sync::Arc::clone(&maps));
+                }
+            }
+        }
         if let Some(t) = &m.textures {
             let dir = root.join(&t.dir);
             for (mi, mat) in scene.mats.iter().enumerate().skip(first_mat) {
@@ -471,6 +504,7 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         // Folder maps win over images inside the glTF; without any, those stay.
         if maps.is_some() {
             for &mi in users {
+                scene.mats[mi].relief = None;
                 scene.mats[mi].maps = maps.clone();
             }
         }
@@ -490,6 +524,11 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         }
     }
     keep_embedded_alpha(&mut scene.mats)?;
+    let mut folders: Vec<_> = shot.materials.values().flat_map(|m| m.tiles.iter().map(|t| root.join(&t.from))).collect();
+    folders.sort();
+    folders.dedup();
+    let sets = par_map(&folders, |dir| tex::PbrMaps::folder(dir).map(std::sync::Arc::new));
+    let sets = folders.into_iter().zip(sets).map(|(d, s)| Ok((d, s?))).collect::<Result<std::collections::HashMap<_, _>, String>>()?;
     for (mi, mat) in scene.mats.iter_mut().enumerate() {
         // Without an image to cut, a mask keeps or drops the whole material.
         if let AlphaMode::Mask(cutoff) = mat.alpha_mode {
@@ -506,10 +545,17 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
                 mat.metallic = v;
             }
             mat.procedural = o.procedural.clone();
+            mat.tiles = o.tiles.iter().map(|t| (t.clone(), std::sync::Arc::clone(&sets[&root.join(&t.from)]))).collect();
             mat.fade = o.fade.clone();
             mat.wear = o.wear.clone();
             if let Some(a) = o.alpha {
                 mat.alpha = a;
+            }
+            mat.transmission = o.transmission.unwrap_or(mat.transmission);
+            mat.ior = o.ior.unwrap_or(mat.ior);
+            // An image of glowing spots shows without a colour being set for it.
+            if mat.emissive == [0.0; 3] && mat.tiles.iter().any(|t| t.1.glow.is_some()) {
+                mat.emissive = [o.emissive_strength.unwrap_or(1.0); 3];
             }
             if let Some(e) = o.emissive {
                 mat.emissive = scale(e, o.emissive_strength.unwrap_or(1.0));
@@ -1132,6 +1178,10 @@ impl<'a> Renderer<'a> {
     /// Render frame `f` into `t.rgb` (8-bit sRGB) on `threads` threads: `samples`
     /// jittered sub-frames spread over the shutter, averaged in HDR.
     fn render_into(&self, f: i32, threads: usize, t: &mut Canvas) -> Result<(), String> {
+        if let Some(real) = &self.shot.real {
+            self.trace_into(real, f, threads, t);
+            return Ok(());
+        }
         let frame = self.prepare(f, threads, t)?;
         let (w, h) = (t.w, t.h);
         let margin = if self.shot.ao.is_some() { atmos::reach_px(h).ceil() as usize + 2 } else { 0 };
@@ -1210,7 +1260,7 @@ impl<'a> Renderer<'a> {
             }
             self.shade(view, &mid, s, frame, t);
             t.time.lap(Stage::Shade, &mut clock);
-            self.splat_stars(view, frame, t);
+            self.splat_stars(view, &frame.stars, &frame.look, t);
             t.time.lap(Stage::Stars, &mut clock);
             self.translucent_pass(view, s, &frame.lights, &frame.look, t);
             particle_pass(view, &s.puffs, &frame.lights, &frame.look, t);
@@ -1553,13 +1603,46 @@ impl<'a> Renderer<'a> {
     /// Ambient and direct light at a point of triangle `ti` of part `pi`, emission left out,
     /// and whether the surface is seen side-on there (where Fresnel swings fastest).
     #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], [t1, t2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
-        let (look, inv_f) = (&frame.look, 1.0 / view.focal);
+    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, bary: [f32; 2], textured_at: [f32; 2], ray: V3) -> (V3, V3, bool) {
+        let (p, n, surf) = self.spot(view, s, &frame.look, pi, ti, bary, textured_at, ray);
+        let v = scale(ray, -1.0);
+        let (a, d) = light::shade(&surf, p, n, v, &frame.lights, frame.look.ambient);
+        (a, d, dot(n, v) < GRAZING)
+    }
+
+    /// The normal of triangle `ti` of part `pi` at a point, smoothed but without any bumps.
+    fn unbumped(&self, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
+        let (n, k) = (&s.part(self.scene, pi).nrm, 3 * ti);
+        norm(s.xf[pi].dir(add(add(scale(n[k], 1.0 - b1 - b2), scale(n[k + 1], b1)), scale(n[k + 2], b2))))
+    }
+
+    /// The depth of the material's textures where such a ray meets triangle `ti` of part `pi`,
+    /// if they have any.
+    fn pit(&self, view: &View, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2], ray: V3) -> Option<(pit::Pit<'_>, Xform)> {
+        let (part, xp) = (s.part(self.scene, pi), s.xf[pi]);
+        let tiles = &self.scene.mats[part.tri_mat[ti] as usize].tiles;
+        if tiles.iter().all(|t| t.0.depth <= 0.0) {
+            return None;
+        }
+        let k = 3 * ti;
+        let mix = |v: &[V3]| add(add(scale(v[k], 1.0 - b1 - b2), scale(v[k + 1], b1)), scale(v[k + 2], b2));
+        let (lp, ln) = (mix(&part.pos), mix(&part.nrm));
+        let spread = math::len(sub(xp.point(lp), view.eye)) / view.focal / dot(norm(xp.dir(ln)), ray).abs().max(0.25);
+        Some((pit::Pit::new(tiles, scale(lp, xp.scale), ln, xp.undo_dir(ray), spread)?, xp))
+    }
+
+    /// What a ray (unit direction `ray`, from `view`'s eye) finds on triangle `ti` of part
+    /// `pi`: the point, its normal on the ray's side, and the material there with its
+    /// textures, vertex colours, procedural pattern, wear and decals.
+    #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
+    fn spot(&self, view: &View, s: &Sub, look: &Look, pi: usize, ti: usize, [b1, b2]: [f32; 2], [t1, t2]: [f32; 2], ray: V3) -> (V3, V3, light::Surface) {
+        let inv_f = 1.0 / view.focal;
         let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let b0 = 1.0 - b1 - b2;
         let k = 3 * ti;
         let lerp3 = |a: V3, b: V3, c: V3| add(add(scale(a, b0), scale(b, b1)), scale(c, b2));
-        let mut n = norm(xp.dir(lerp3(part.nrm[k], part.nrm[k + 1], part.nrm[k + 2])));
+        let ln = lerp3(part.nrm[k], part.nrm[k + 1], part.nrm[k + 2]);
+        let mut n = norm(xp.dir(ln));
         let lp = lerp3(part.pos[k], part.pos[k + 1], part.pos[k + 2]);
         let p = xp.point(lp);
         let v = scale(ray, -1.0);
@@ -1569,7 +1652,7 @@ impl<'a> Renderer<'a> {
         let mi = part.tri_mat[ti] as usize;
         let m = &self.scene.mats[mi];
         let mut surf = light::Surface { base: look.base[mi], metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
-        if let Some(maps) = &m.maps {
+        for maps in [&m.maps, &m.relief].into_iter().flatten() {
             let uv0 = part.uv[k];
             let (u1, u2) = (part.uv[k + 1], part.uv[k + 2]);
             let t0 = 1.0 - t1 - t2;
@@ -1598,6 +1681,14 @@ impl<'a> Renderer<'a> {
                 n = norm(add(add(scale(tt, tn[0]), scale(bt, tn[1])), scale(n, tn[2].max(0.05))));
             }
         }
+        if !m.tiles.is_empty() {
+            let spread = math::len(sub(p, view.eye)) * inv_f / dot(n, v).max(0.25);
+            let mut at = scale(lp, xp.scale);
+            if let Some(pit) = pit::Pit::new(&m.tiles, at, ln, xp.undo_dir(ray), spread) {
+                at = pit.at;
+            }
+            n = self.tile(&m.tiles, at, ln, xp, spread, n, &mut surf);
+        }
         if !part.col.is_empty() {
             surf.base = math::mul(surf.base, lerp3(part.col[k], part.col[k + 1], part.col[k + 2]));
         }
@@ -1619,8 +1710,59 @@ impl<'a> Renderer<'a> {
         if !self.decals.is_empty() {
             decal::apply(&self.decals, &self.shot.decals, p, n, &mut surf);
         }
-        let (a, d) = light::shade(&surf, p, n, v, &frame.lights, look.ambient);
-        (a, d, dot(n, v) < GRAZING)
+        (p, n, surf)
+    }
+
+    /// Lay `tiles` over `surf` at `lp` (metres, along the part's axes) where the surface
+    /// faces `ln`, a pixel `spread` metres wide there. Returns the normal `n`, bumped.
+    #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
+    fn tile(&self, tiles: &[(shot::Tile, std::sync::Arc<tex::PbrMaps>)], lp: V3, ln: V3, xp: &Xform, spread: f32, n: V3, surf: &mut light::Surface) -> V3 {
+        let face = sides(ln);
+        let mut tilt = [0.0; 3];
+        let (mut roughness, mut metallic) = (None, None);
+        for (t, maps) in tiles {
+            let lod = (spread * maps.width() as f32 / t.size).max(1e-6).log2();
+            let (mut base, mut rough, mut metal, mut ao) = ([0.0; 3], None, None, 0.0);
+            for (axis, w) in face.into_iter().enumerate().filter(|f| f.1 > 0.0) {
+                let (across, up) = t.frame(axis, ln[axis]);
+                let uv = [dot(lp, across) / t.size, dot(lp, up) / t.size];
+                let got = if self.nearest() { maps.nearest(uv) } else { maps.sample(uv, lod) };
+                base = add(base, scale(got.base.unwrap_or([1.0; 3]), w));
+                rough = got.roughness.map(|r| rough.unwrap_or(0.0) + w * r);
+                metal = got.metallic.map(|m| metal.unwrap_or(0.0) + w * m);
+                ao += w * got.ao.unwrap_or(1.0);
+                if let Some(c) = got.normal {
+                    let steep = w * t.bump / (2.0 * c[2] - 1.0).max(0.1);
+                    tilt = add(tilt, add(scale(across, steep * (2.0 * c[0] - 1.0)), scale(up, steep * (2.0 * c[1] - 1.0))));
+                }
+            }
+            let grey = [dot(base, [0.2126, 0.7152, 0.0722]); 3];
+            let base = math::lerp(grey, base, t.saturation);
+            surf.base = math::mul(surf.base, math::mul(base, t.tint));
+            // Paths find for themselves what a depth image keeps out.
+            if t.depth <= 0.0 || maps.height.is_none() || self.shot.real.is_none() {
+                surf.ao *= ao;
+            }
+            (roughness, metallic) = (roughness.or(rough), metallic.or(metal));
+        }
+        (surf.roughness, surf.metallic) = (roughness.unwrap_or(surf.roughness), metallic.unwrap_or(surf.metallic));
+        let tilt = xp.dir(tilt);
+        norm(add(n, sub(tilt, scale(n, dot(n, tilt)))))
+    }
+
+    /// What the images of glowing spots among `tiles` show there, as [`Renderer::tile`] lays them.
+    fn tile_glow(&self, tiles: &[(shot::Tile, std::sync::Arc<tex::PbrMaps>)], lp: V3, ln: V3, spread: f32) -> V3 {
+        let mut all = [1.0; 3];
+        for (t, map) in tiles.iter().filter_map(|(t, maps)| Some((t, maps.glow.as_ref()?))) {
+            let lod = (spread * map.width() as f32 / t.size).max(1e-6).log2();
+            let mut glow = [0.0; 3];
+            for (axis, w) in sides(ln).into_iter().enumerate().filter(|f| f.1 > 0.0) {
+                let (across, up) = t.frame(axis, ln[axis]);
+                glow = add(glow, scale(self.texel(map, [dot(lp, across) / t.size, dot(lp, up) / t.size], lod), w));
+            }
+            all = math::mul(all, glow);
+        }
+        all
     }
 
     /// Whether textures show hard-edged texels (`texture_filter`).
@@ -1638,12 +1780,23 @@ impl<'a> Renderer<'a> {
     fn emission(&self, view: &View, s: &Sub, pi: usize, ti: usize, [b1, b2]: [f32; 2]) -> V3 {
         let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let m = &self.scene.mats[part.tri_mat[ti] as usize];
-        let Some(em) = &m.emissive_map else { return m.emissive };
         let k = 3 * ti;
+        let mut glow = m.emissive;
+        if glow != [0.0; 3] && m.tiles.iter().any(|t| t.1.glow.is_some()) {
+            let w = [1.0 - b1 - b2, b1, b2];
+            let mix = |v: &[V3]| add(add(scale(v[k], w[0]), scale(v[k + 1], w[1])), scale(v[k + 2], w[2]));
+            let (lp, ln) = (mix(&part.pos), mix(&part.nrm));
+            let to = sub(xp.point(lp), view.eye);
+            let spread = math::len(to) / view.focal / dot(norm(xp.dir(ln)), norm(to)).abs().max(0.25);
+            let at = scale(lp, xp.scale);
+            let at = pit::Pit::new(&m.tiles, at, ln, xp.undo_dir(norm(to)), spread).map_or(at, |pit| pit.at);
+            glow = math::mul(glow, self.tile_glow(&m.tiles, at, ln, spread));
+        }
+        let Some(em) = &m.emissive_map else { return glow };
         let uv = mix_uv([part.uv[k], part.uv[k + 1], part.uv[k + 2]], [1.0 - b1 - b2, b1, b2]);
         let p = xp.point(add(add(scale(part.pos[k], 1.0 - b1 - b2), scale(part.pos[k + 1], b1)), scale(part.pos[k + 2], b2)));
         let texels = part.uv_density[ti] * em.0.width() as f32 * math::len(sub(p, view.eye)) / view.focal;
-        math::mul(m.emissive, self.texel(&em.0, uv, texels.max(1e-6).log2()))
+        math::mul(glow, self.texel(&em.0, uv, texels.max(1e-6).log2()))
     }
 
     /// Colour `t`'s rows: the sky, or each pixel's surface, reused from earlier
@@ -1744,12 +1897,12 @@ impl<'a> Renderer<'a> {
     }
 
     /// Splat each star as a point, over the background only.
-    fn splat_stars(&self, view: &View, frame: &Frame, t: &mut Target) {
+    fn splat_stars(&self, view: &View, stars: &[(V3, f32)], look: &Look, t: &mut Target) {
         // `t` may be a band: a star on its edge still gives it the rows it covers.
         // Frame rows, so rounding matches a whole-frame render.
         let (cx, cy, top) = (view.cx, view.cy + t.top as f32, t.top as isize);
         let last_row = (self.shot.height - 1) as f32;
-        for &(d, b) in &frame.stars {
+        for &(d, b) in stars {
             let z = dot(d, view.fwd);
             if z <= 0.0 {
                 continue;
@@ -1765,7 +1918,7 @@ impl<'a> Renderer<'a> {
             if y0 < -1 || y0 >= t.h as isize {
                 continue;
             }
-            let b = b * frame.look.fog.as_ref().map_or(1.0, |g| g.transmittance(view.eye, d, g.sky_distance));
+            let b = b * look.fog.as_ref().map_or(1.0, |g| g.transmittance(view.eye, d, g.sky_distance));
             for (dx, dy, w) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
                 let y = y0 + dy;
                 if y < 0 || y >= t.h as isize {
@@ -2106,6 +2259,14 @@ fn scatter(p: V3, lights: &[light::FrameLight]) -> V3 {
     e
 }
 
+/// How much of a texture projected along each axis shows on a surface facing `n`: only one,
+/// except where it faces between two.
+fn sides(n: V3) -> V3 {
+    let face = norm(n).map(|c| c.powi(8));
+    let face = face.map(|c| if c < 0.02 * (face[0] + face[1] + face[2]) { 0.0 } else { c });
+    scale(face, 1.0 / (face[0] + face[1] + face[2]))
+}
+
 /// How much wear covers a point, 0..=1: streaks hanging from the top of the
 /// part down its steep faces (from the part-space point `lp`, so they stay on
 /// a moving part) and grime below a world height (from the world point `p`).
@@ -2128,6 +2289,11 @@ fn wear_cover(w: &shot::Wear, part: &Part, lp: V3, p: V3, n: V3) -> f32 {
     if let Some([full, none]) = w.grime {
         // The edge wanders by up to half the band either way.
         let span = none - full;
+        if span < 0.0 {
+            // From the top down: runs of dirt, thinning out as they go.
+            let runs = (sky::fbm([lp[0] * 9.0, lp[1] * 9.0, lp[2] * 0.7], 4, 24) - 0.5) * 2.5 * span;
+            return cover.max(math::smoothstep(none, full, p[2] + runs)) * w.strength;
+        }
         if p[2] < full - 0.5 * span {
             return w.strength;
         }
@@ -2369,13 +2535,31 @@ pub fn compare_png(a: &Path, b: &Path) -> Result<Diff, String> {
 
 /// Parse a shot file; returns it with the directory its paths are relative to.
 pub fn read_shot(path: &Path) -> Result<(Shot, PathBuf), String> {
-    read_shot_styled(path, false)
+    read_shot_styled(path, None)
 }
 
-/// As [`read_shot`]; `ps1` turns the PS1 look on whether or not the file asks for it.
-pub fn read_shot_styled(path: &Path, ps1: bool) -> Result<(Shot, PathBuf), String> {
+/// Parse a shot file's text and set its style up; `style` (`ps1` or `photoreal`) turns
+/// that one on whether or not the file asks for it.
+pub fn parse_shot(text: &str, style: Option<&str>) -> Result<Shot, String> {
+    if style == Some("ps1") {
+        return ps1::parse(text, true);
+    }
+    let mut shot: Shot = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    match (style, shot.style.as_deref()) {
+        (Some("photoreal"), None | Some("photoreal")) | (None, Some("photoreal")) => photoreal::set_up(&mut shot)?,
+        (Some(a), Some(b)) => return Err(format!("the file asks for style `{b}`, not `{a}`")),
+        (Some(other), None) => return Err(format!("style `{other}`: expected ps1 or photoreal")),
+        (None, None) => {}
+        (None, Some("ps1")) => return ps1::parse(text, false),
+        (None, Some(other)) => return Err(format!("style `{other}`: expected ps1 or photoreal")),
+    }
+    Ok(shot)
+}
+
+/// As [`read_shot`], with the style [`parse_shot`] is to turn on.
+pub fn read_shot_styled(path: &Path, style: Option<&str>) -> Result<(Shot, PathBuf), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let shot = ps1::parse(&text, ps1).map_err(|e| format!("shot {}: {e}", path.display()))?;
+    let shot = parse_shot(&text, style).map_err(|e| format!("shot {}: {e}", path.display()))?;
     shot.validate()?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let root = shot.root.as_ref().map_or(dir.clone(), |r| dir.join(r));

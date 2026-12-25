@@ -728,9 +728,12 @@ fn wear_streaks_walls_and_grimes_the_ground() {
     assert_eq!(red(&streaks, floor()), 0, "and so does the floor");
     assert!(red(&grime, floor()) > 500, "grime covers the low floor");
     assert_eq!(red(&grime, top()), 0, "but not the box top, above it");
-    let bad: Shot = serde_json::from_str(&CORNER.replacen('{', r#"{"materials": {"default": {"wear": {"color": [0, 0, 0], "grime": [1, 0]}}},"#, 1))
+    let hanging = render(r#"{"color": [0.3, 0.08, 0.02], "grime": [0, -0.6]}"#);
+    assert!(red(&hanging, top()) > 50, "turned round, grime comes from the top");
+    assert_eq!(red(&hanging, floor()), 0, "and does not reach the floor");
+    let bad: Shot = serde_json::from_str(&CORNER.replacen('{', r#"{"materials": {"default": {"wear": {"color": [0, 0, 0], "grime": [1, 1]}}},"#, 1))
         .expect("shot parses");
-    assert!(bad.validate().is_err(), "grime heights must rise");
+    assert!(bad.validate().is_err(), "grime heights must differ");
 }
 
 #[test]

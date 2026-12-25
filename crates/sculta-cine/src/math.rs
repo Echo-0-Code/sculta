@@ -75,6 +75,12 @@ impl Xform {
         [dot(self.rot[0], v), dot(self.rot[1], v), dot(self.rot[2], v)]
     }
 
+    /// [`Xform::dir`] undone.
+    #[inline]
+    pub fn undo_dir(&self, v: V3) -> V3 {
+        add(add(scale(self.rot[0], v[0]), scale(self.rot[1], v[1])), scale(self.rot[2], v[2]))
+    }
+
     #[inline]
     pub fn point(&self, p: V3) -> V3 {
         add(scale(self.dir(p), self.scale), self.t)
