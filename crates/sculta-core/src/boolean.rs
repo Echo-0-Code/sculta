@@ -1625,7 +1625,7 @@ impl<'a> PreparedCsgA<'a> {
                 merged_mats.push(crate::mesh::Material::default());
             }
             for bm in &b.materials {
-                if let Some(pos) = merged_mats.iter().position(|m| m == bm) {
+                if let Some(pos) = merged_mats.iter_mut().position(|m| m.merge(bm)) {
                     b_mat_remap.push(pos as u16);
                 } else {
                     let idx = merged_mats.len() as u16;

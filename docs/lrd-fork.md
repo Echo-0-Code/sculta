@@ -82,7 +82,7 @@ Facts:
 
 - `LICENSE` is the GNU GPL version 3 text. It is byte-identical to upstream: `git diff origin/main upstream/main -- LICENSE` is empty.
 - `Cargo.toml:26` sets `license = "GPL-3.0-or-later"` for the workspace. Crates use `license.workspace = true` (for example `crates/sculta-core/Cargo.toml:6`, `crates/sculta-cine/Cargo.toml:6`). Some crates set the same value directly: `crates/sculta-cad/Cargo.toml:5`, `crates/sculta-gamedev/Cargo.toml:6`, `crates/sculta-print/Cargo.toml:6`.
-- `vendor/texturecraft` holds five crates of `storytold/texturecraft`, MIT OR Apache-2.0, used by `layer()` and by `sculta-gamedev bake-maps`. `crates/sculta-core/src/layer_presets.rs` has tables copied from it.
+- `vendor/texturecraft` holds five crates of `storytold/texturecraft`, MIT OR Apache-2.0, used by `layer()` and by `sculta-gamedev bake-maps`. `crates/sculta-core/src/layer_presets.rs` and `lettering.rs` are copied from it. The font of `lettering()` is Hack, from the `epaint_default_fonts` crate.
 - `crates/sculta-texture` and the library it uses, `vendor/craft-material-graph` (from `storytold/craft-libs`), are MIT OR Apache-2.0. Keep Sculta's own code out of the first, or it becomes GPL. Keep `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE` in the second.
 - `README.md:314-316` states "GNU General Public License v3.0 or later (`GPL-3.0-or-later`)".
 - Contributors include authors other than `David McHale`, who accounts for 171 of 841 commits (see the authorship counts above). Keep `LICENSE`, the licence line in `Cargo.toml` and `README.md`, and upstream credit in place.

@@ -255,6 +255,11 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "blend" => Some("blend([a, b, ...], k=0.05, voxel_size=) | a | blend(b_or_list, k=, voxel_size=)"),
         "offset" => Some("offset(d, clip=mesh, round=0, voxel_size=)"),
         "paint" => Some("paint(\"dot|oval|ring|stroke|arc|polygon\", at=(x,y,z)|[...], dir=(0,1,0), size=d|(w,h), width=, points=[(u,v),...], mat=\"name\", color=(r,g,b), up=(0,0,1), rot=0, depth=0)"),
+        "layer" => Some("layer(name, color=(r,g,b), metallic=0, roughness=0.5, opacity=1, texture=, tile=, atlas=1024, mat=)"),
+        "mask" => Some("mask(name, invert=false, amount=1, scale=1, seed=0)"),
+        "decal" => Some("decal(\"logo.png\", at=(x,y,z), dir=(0,1,0), up=(0,0,1), rot=0, size=d|(w,h), depth=, anchor=, atlas=)"),
+        "lettering" => Some("lettering(\"TEXT\", at=(x,y,z), dir=(0,1,0), up=(0,0,1), rot=0, size=0.1, font=, color=(r,g,b), atlas=)"),
+        "line" => Some("line([(x,y,z),...], width=0.01, smooth=false, color=(r,g,b), atlas=)"),
         "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),
         _ => None,
     }
@@ -290,6 +295,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `crate = box(1) | bevel(all, 0.03) | unwrap() | layer(\"steel\") | layer(\"paint\", color=(0.55,0.08,0.05), roughness=0.45) | mask(\"edge_wear\", invert=true) | layer(\"dirt\", color=(0.12,0.09,0.06), roughness=0.9) | mask(\"dirt_cavities\")`\n\
              - `layer(name, color=, metallic=0, roughness=0.5, opacity=1, texture=, tile=, atlas=1024, mat=)` lies over the part's material and the layers before it. Known without a colour: steel, iron, copper, brass, gold_polished, chrome, rust, wood_oak, marble, rubber, plastic_matte, snow, moss, ... (an unknown name lists all); `texture=\"rust\"` works as in mat()\n\
              - `mask(name, invert=false, amount=1, scale=1, seed=0)` shows the layer before it only there. Edges: edge_wear edge_chipped edges_soft edges_sharp edge_scratches. Hollows: dirt_cavities dust_cavities rust_cavities occluded. Facing up: dust_top snow_top moss_top sun_faded. Low down: ground_dirt moss_ground. Running down: rust_leaks water_stains dirt_streaks. Anywhere: paint_chips scratches grunge fingerprints. exposed, thin_areas\n\
+             - Pictures, text and stripes in the texture, no new faces: `| decal(\"logo.png\", at=(0,-0.5,0), size=0.4)`, `| lettering(\"FRAGILE\", at=(0,-0.5,0.3), size=0.1, font=\"stencil.ttf\")` (size = height of a capital), `| line([(x,y,z),...], width=0.03, color=, smooth=true)`, `| paint(\"ring\", ..., texture=true)`. `dir=(0,1,0)` is the way you look at the surface: front; right side (-1,0,0), top (0,0,-1). A mask() after one wears it off\n\
              - The part needs `unwrap()`, after the last cut or add. Edges need a bevel or a sharp angle to wear\n\
              - Parts with the same mat() name and layers share one atlas; other names get their own. `atlas=512` for small props. Takes seconds a part\n\
              - Z is up. `sculta render` shows only a plain colour: check with `sculta shot` on the GLB. Native builds only"

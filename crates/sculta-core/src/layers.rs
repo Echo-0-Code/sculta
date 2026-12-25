@@ -4,6 +4,7 @@
 
 pub use crate::layer_presets::{MASKS, MATERIALS};
 use crate::export::linear_to_srgb;
+use crate::marks::Mark;
 use crate::mesh::{Material, PolyMesh};
 use std::sync::Arc;
 
@@ -30,6 +31,8 @@ pub struct Layer {
     pub opacity: f32,
     pub maps: Option<LayerMaps>,
     pub mask: Option<LayerMask>,
+    /// Covers only this, instead of everything.
+    pub mark: Option<Mark>,
 }
 
 /// Images that repeat over the surface, without UVs.
@@ -75,6 +78,7 @@ impl Layer {
                 nearest: tex[0].as_ref().is_some_and(|t| t.sampler[0] == 9728),
             }),
             mask: None,
+            mark: None,
         }
     }
 
@@ -82,7 +86,7 @@ impl Layer {
     pub fn preset(name: &str) -> Option<Self> {
         let (_, color, metallic, roughness) = *MATERIALS.iter().find(|m| m.0 == name)?;
         let color = color.map(linear_to_srgb);
-        Some(Self { name: name.to_string(), color, metallic, roughness, opacity: 1.0, maps: None, mask: None })
+        Some(Self { name: name.to_string(), color, metallic, roughness, opacity: 1.0, maps: None, mask: None, mark: None })
     }
 }
 
@@ -100,13 +104,7 @@ impl PolyMesh {
             return Err(format!("there is no material '{}'", only.unwrap_or_default()));
         }
         for mat in self.layerable(only) {
-            let mut stack = match mat.layers.take() {
-                Some(stack) => Arc::unwrap_or_clone(stack),
-                None => LayerStack { layers: vec![Layer::of(mat, &mat.name)], size: DEFAULT_ATLAS, done: 0 },
-            };
-            stack.layers.push(layer.clone());
-            stack.size = size.unwrap_or(stack.size);
-            mat.set_layers(stack);
+            mat.push_layer(layer, size);
         }
         Ok(())
     }
@@ -126,7 +124,7 @@ impl PolyMesh {
         if masked {
             Ok(())
         } else {
-            Err("there is no layer to mask: put mask() right after its layer(), one for each".to_string())
+            Err("there is no layer to mask: put mask() right after its layer() or decal(), one for each".to_string())
         }
     }
 }
@@ -144,9 +142,9 @@ pub(crate) fn rgb_png(rgb: &[u8], size: u32) -> Result<Arc<[u8]>, String> {
 
 impl Material {
     /// Until its images are made, a layered material looks like its topmost layer that covers all.
-    fn set_layers(&mut self, mut stack: LayerStack) {
+    pub(crate) fn set_layers(&mut self, mut stack: LayerStack) {
         stack.done = 0;
-        if let Some(l) = stack.layers.iter().rev().find(|l| l.mask.is_none() && l.maps.is_none()).or(stack.layers.first()) {
+        if let Some(l) = stack.layers.iter().rev().find(|l| l.mask.is_none() && l.maps.is_none() && l.mark.is_none()).or(stack.layers.first()) {
             self.color = [l.color[0], l.color[1], l.color[2], self.color[3]];
             (self.metallic, self.roughness) = (l.metallic, l.roughness);
         }

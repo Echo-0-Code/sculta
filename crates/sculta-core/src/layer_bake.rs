@@ -18,6 +18,7 @@ use texturecraft_texel::DilationMap;
 
 const CHANNELS: [Channel; 5] =
     [Channel::BaseColor, Channel::AmbientOcclusion, Channel::Roughness, Channel::Metallic, Channel::Normal];
+const MARK_CHANNELS: [Channel; 3] = [Channel::BaseColor, Channel::Roughness, Channel::Metallic];
 /// Texels between the charts of two parts.
 const PADDING: u32 = 16;
 /// Smooth, and never past the border: charts may touch it, and a repeating image would mix the
@@ -88,7 +89,8 @@ impl Scene {
             let images = match kept(&stack) {
                 Some(images) => images,
                 None => {
-                    let images = compose(&stack, &mesh).map_err(fail)?;
+                    let (images, said) = compose(&stack, &mesh).map_err(fail)?;
+                    notes.extend(said.into_iter().map(fail));
                     keep(&stack, &images);
                     images
                 }
@@ -245,8 +247,10 @@ fn pack(group: &Group) -> Vec<Arc<PolyMesh>> {
     packed.collect()
 }
 
-fn compose(stack: &LayerStack, mesh: &Mesh) -> Result<Images, String> {
+fn compose(stack: &LayerStack, mesh: &Mesh) -> Result<(Images, Vec<String>), String> {
     let size = stack.size;
+    let gbuf = UvGBuffer::try_new(mesh, 0, size, size).map_err(|e| e.to_string())?;
+    let mut notes = Vec::new();
     let bounds = mesh.bounds();
     let radius = ((bounds.1 - bounds.0).length() * 0.5).max(1e-6);
 
@@ -260,16 +264,40 @@ fn compose(stack: &LayerStack, mesh: &Mesh) -> Result<Images, String> {
     let mut has_normal = false;
     for (n, layer) in stack.layers.iter().enumerate() {
         let id = project.alloc_id();
-        let kind = tc::LayerKind::Fill(fill(n, layer, radius, &mut images)?);
-        let mut made = tc::Layer::new(id, layer.name.as_str(), kind, &CHANNELS);
+        let mut what = fill(n, layer, radius, &mut images)?;
+        // A mark is colour on the surface that is there, and keeps its bumps.
+        let channels = if layer.mark.is_some() { &MARK_CHANNELS[..] } else { &CHANNELS[..] };
+        let mut cover = None;
+        if let Some(mark) = &layer.mark {
+            let drawn = crate::mark_bake::draw(layer, mark, mesh, &gbuf)?;
+            notes.extend(drawn.notes);
+            let mut add = |what: &str, texels: Vec<[f32; 4]>| {
+                let name = format!("{n}_{what}");
+                images.insert(name.clone(), Arc::new(ImageRes::new(size, size, texels, false)));
+                Source::image(name)
+            };
+            cover = Some(add("cover", drawn.cover.iter().map(|c| [*c, *c, *c, 1.0]).collect()));
+            let tint = layer.color.map(srgb_to_linear);
+            let color = drawn.color.iter().map(|c| [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], 1.0]);
+            what.sources.insert(Channel::BaseColor, add("color", color.collect()));
+            what.sources.retain(|c, _| MARK_CHANNELS.contains(c));
+            (what.projection, what.sampling.filtering) = (Projection::default(), tc::Filtering::Nearest);
+        }
+        let mut made = tc::Layer::new(id, layer.name.as_str(), tc::LayerKind::Fill(what), channels);
         made.channels.values_mut().for_each(|c| c.opacity = layer.opacity);
         has_normal |= layer.maps.as_ref().is_some_and(|m| m.normal.is_some());
         made.mask = mask(layer, &mut project, &mut wanted)?;
+        if let Some(source) = cover {
+            let sampling = tc::Sampling { filtering: tc::Filtering::Nearest, ..Default::default() };
+            let kind = EffectKind::Fill { source, projection: Projection::default(), sampling };
+            let blend = if made.mask.is_some() { tc::BlendMode::Multiply } else { tc::BlendMode::Normal };
+            let effect = tc::Effect { blend, ..tc::Effect::new(project.alloc_id(), kind) };
+            made.mask.get_or_insert_with(|| tc::Mask::new(tc::MaskBackground::Black)).effects.push(effect);
+        }
         project.insert_layer(0, made, None, false).map_err(|e| e.to_string())?;
     }
 
     let baked = bake_maps(mesh, size, &wanted)?;
-    let gbuf = UvGBuffer::try_new(mesh, 0, size, size).map_err(|e| e.to_string())?;
     let mut out = Composite::new(&CHANNELS, size);
     let inputs = Inputs {
         project: &project,
@@ -297,14 +325,15 @@ fn compose(stack: &LayerStack, mesh: &Mesh) -> Result<Images, String> {
     };
     let read = |c: Channel, x: u32, y: u32| out.value(c, x, y);
     let shade = |x: u32, y: u32| baked.scalar(BakedMap::AmbientOcclusion, x, y, (size, size)).unwrap_or(1.0);
-    Ok(Images {
+    let made = Images {
         base_color: png(&|x, y| read(Channel::BaseColor, x, y).map(crate::export::linear_to_srgb))?,
         orm: png(&|x, y| {
             let ao = read(Channel::AmbientOcclusion, x, y)[0] * shade(x, y);
             [ao, read(Channel::Roughness, x, y)[0], read(Channel::Metallic, x, y)[0]]
         })?,
         normal: has_normal.then(|| png(&|x, y| read(Channel::Normal, x, y))).transpose()?,
-    })
+    };
+    Ok((made, notes))
 }
 
 /// The layer's values, and its images projected from three sides.
