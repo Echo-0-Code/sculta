@@ -13,7 +13,12 @@ sculta-hellforge joints skeleton.gltf > gun.sculta
 sculta-hellforge export gun.sculta --skeleton skeleton.gltf --out gun.glb --body boss
 ```
 
-`export` prints a JSON report: joints, added joints, moved joints, and the triangles per mesh.
+`export` prints a JSON report: joints, added joints, moved joints, and the triangles per mesh, and what the checks found.
+
+```bash
+# Only the checks, without a skeleton
+sculta-hellforge check gun.sculta
+```
 
 ## The script
 
@@ -91,6 +96,20 @@ The name of a material picks the zone. An ending after `_` makes a material of i
 - Gaps between islands are filled with the nearest surface.
 - `textures` in the report has the share of each zone and the spread of the wear mask (1, 5, 50, 95 and 99 %).
 - The same script gives the same textures.
+
+## The checks
+
+`check` prints them, and `export` has them under `checks` in its report. They look at all parts where the script puts them, and take well under a second for a gun. A finding does not stop the export, since it can be meant: a bolt may float in its port.
+
+| Entry | Finds |
+|---|---|
+| `loose` | Pieces that touch nothing of the largest group (by surface). Up to 0.2 mm counts as touching, and so does lying inside another piece. A piece is a connected group of faces, so a loose screw in a part with many screws is found too |
+| `back_faces` | Parts with faces seen from behind: a hole, or a face turned the wrong way. 30,000 rays from all sides; `rays` is how many met the model, and per part how many met a back face first |
+| `flicker` | Pairs of parts with faces up to 0.25 mm apart that look the same way. They fight for the same pixels in the game. `area_mm2` is how much of it shows; hidden faces and spots under 1 mm² are left out |
+
+- `at` is one place of the finding, in the units and axes of the script.
+- Moving parts are only checked at rest.
+- To cure flicker, move one of the two faces by more than 0.25 mm, or cut it away.
 
 ## Tests
 

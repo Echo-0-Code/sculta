@@ -30,6 +30,7 @@ fn export_writes_the_model_and_prints_a_report() {
     assert_eq!(report["joints"], 2);
     assert_eq!(report["meshes"][0]["node"], "body");
     assert_eq!(report["meshes"][0]["triangles"], 12);
+    assert_eq!(report["checks"]["loose"], serde_json::json!([]));
     assert!(std::fs::read(dir.join("gun.glb")).expect("model").starts_with(b"glTF"));
 }
 
@@ -48,6 +49,17 @@ fn textures_are_written_next_to_the_model() {
 }
 
 #[test]
+fn check_needs_no_skeleton_and_prints_what_it_finds() {
+    let dir = folder("check");
+    std::fs::write(dir.join("gun.sculta"), format!("{MODEL}knob = box(0.01, 0.01, 0.01, at=(0, 0, 0.2))\n")).expect("script");
+    let out = hellforge(&["check", &dir.join("gun.sculta").display().to_string()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let found: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+    assert_eq!(found["loose"][0]["parts"][0], "knob");
+    assert_eq!(found["flicker"], serde_json::json!([]));
+}
+
+#[test]
 fn joints_prints_bone_lines() {
     let dir = folder("joints");
     let out = hellforge(&["joints", &dir.join("joints.gltf").display().to_string()]);
@@ -57,7 +69,7 @@ fn joints_prints_bone_lines() {
 
 #[test]
 fn wrong_use_exits_with_2_and_a_failed_export_with_1() {
-    for args in [&[][..], &["export"], &["joints", "a", "--axes", "x-up"], &["export", "a", "--colour"], &["joints", "a", "--body"]] {
+    for args in [&[][..], &["export"], &["joints", "a", "--axes", "x-up"], &["export", "a", "--colour"], &["joints", "a", "--body"], &["check"], &["check", "a", "--axes", "z-up"]] {
         assert_eq!(hellforge(args).status.code(), Some(2), "{args:?}");
     }
     let out = hellforge(&["joints", "no-such-file.gltf"]);

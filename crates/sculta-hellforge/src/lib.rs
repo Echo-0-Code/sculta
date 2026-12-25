@@ -8,6 +8,7 @@
 
 mod atlas;
 mod bake;
+mod check;
 mod copies;
 mod export;
 mod glb;
@@ -18,5 +19,6 @@ mod tree;
 mod wear;
 
 pub use bake::{TextureReport, Textures, ZoneReport};
+pub use check::{check, BackFace, BackFaces, Checks, Flicker, Loose};
 pub use export::{export, AtlasReport, Export, MeshReport, Moved, Options, Report};
 pub use skeleton::{Axes, Joint, Skeleton};

@@ -3,7 +3,7 @@
 //! Exit codes: `0` success, `1` the export failed, `2` wrong use.
 
 use sculta_core::Scene;
-use sculta_hellforge::{export, Axes, Options, Skeleton};
+use sculta_hellforge::{check, export, Axes, Options, Skeleton};
 use sculta_lang::{eval_script_typed, Dialect};
 use std::process::ExitCode;
 
@@ -19,6 +19,8 @@ USAGE:
                             wear), <file>_zones_0.png, <file>_zones_1.png and <file>_lut_rows.json
       --root <joint>        First joint to read (default: `root` in a .gltf, every node in a .glb)
       --axes z-up|y-up      Axes of the skeleton file (default: z-up for a .gltf, y-up for a .glb)
+  sculta-hellforge check <model.sculta>
+      Look for loose parts, faces seen from behind and faces that flicker; export does it too
   sculta-hellforge joints <file.gltf|glb> [--root <joint>] [--axes z-up|y-up]
       Print a bone(...) line per joint, to start a script from
 ";
@@ -43,6 +45,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first().map(|(first, rest)| (first.as_str(), rest)) {
         Some(("export", rest)) => parse(rest, true).and_then(run_export),
+        Some(("check", rest)) => run_check(rest),
         Some(("joints", rest)) => parse(rest, false).and_then(run_joints),
         Some(("help" | "--help" | "-h", _)) => {
             print!("{HELP}");
@@ -107,6 +110,26 @@ fn skeleton(path: &str, args: &Args) -> Result<Skeleton, Stop> {
     Skeleton::read(&read(path)?, args.root.as_deref(), args.axes).map_err(Stop::Failed)
 }
 
+/// The model that a script makes.
+fn scene(path: &str) -> Result<Scene, Stop> {
+    let script = String::from_utf8(read(path)?).map_err(|_| Stop::Failed(format!("{path} is not UTF-8 text")))?;
+    let mut scene = Scene::new();
+    eval_script_typed(&mut scene, Dialect::Pipe, &script).map_err(|e| Stop::Failed(format!("{path}: {e}")))?;
+    Ok(scene)
+}
+
+fn print_json(report: &impl serde::Serialize) -> Result<(), Stop> {
+    println!("{}", serde_json::to_string_pretty(report).map_err(|e| Stop::Failed(e.to_string()))?);
+    Ok(())
+}
+
+fn run_check(args: &[String]) -> Result<(), Stop> {
+    match args {
+        [input] if !input.starts_with('-') => print_json(&check(&scene(input)?)),
+        _ => Err(Stop::Usage("check needs one script".into())),
+    }
+}
+
 fn run_joints(args: Args) -> Result<(), Stop> {
     let file = args.input.as_deref().ok_or_else(|| Stop::Usage("joints needs a skeleton file".into()))?;
     print!("{}", skeleton(file, &args)?.bone_lines());
@@ -118,9 +141,7 @@ fn run_export(args: Args) -> Result<(), Stop> {
         return Err(Stop::Usage("export needs a script, --skeleton and --out".into()));
     };
     let joints = skeleton(joints, &args)?;
-    let script = String::from_utf8(read(input)?).map_err(|_| Stop::Failed(format!("{input} is not UTF-8 text")))?;
-    let mut scene = Scene::new();
-    eval_script_typed(&mut scene, Dialect::Pipe, &script).map_err(|e| Stop::Failed(format!("{input}: {e}")))?;
+    let scene = scene(input)?;
     let done = export(&scene, &joints, &args.options).map_err(Stop::Failed)?;
     write(out, &done.glb)?;
     if let Some(textures) = &done.textures {
@@ -130,7 +151,5 @@ fn run_export(args: Args) -> Result<(), Stop> {
         write(&format!("{stem}_zones_1.png"), &textures.zones[1])?;
         write(&format!("{stem}_lut_rows.json"), textures.lut_rows.as_bytes())?;
     }
-    let report = serde_json::to_string_pretty(&done.report).map_err(|e| Stop::Failed(e.to_string()))?;
-    println!("{report}");
-    Ok(())
+    print_json(&done.report)
 }
