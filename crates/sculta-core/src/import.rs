@@ -951,9 +951,9 @@ pub(crate) fn read_glb_geometry(
         }
         let flip_winding = mat4_det3(&world_m) < 0.0;
         for prim in prims {
-            // TRIANGLES (default) or TRIANGLE_STRIP.
+            // TRIANGLES (default), TRIANGLE_STRIP or TRIANGLE_FAN.
             let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
-            if !matches!(mode, 4 | 5) {
+            if !matches!(mode, 4..=6) {
                 continue;
             }
             let Some(pos_acc_i) = prim.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64()) else {
@@ -1297,6 +1297,14 @@ pub(crate) fn read_glb_geometry(
                 v
             } else {
                 (0..local_v.len()).collect()
+            };
+
+            // Expand a fan into the equivalent triangle list.
+            let local_indices = if mode == 6 {
+                let ix = &local_indices;
+                (2..ix.len()).flat_map(|i| [ix[0], ix[i - 1], ix[i]]).collect()
+            } else {
+                local_indices
             };
 
             // Strip parity advances even across degenerate connector triangles.
