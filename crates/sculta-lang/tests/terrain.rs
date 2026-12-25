@@ -178,3 +178,234 @@ fn terrain_arguments_are_checked() {
     assert!(eval_err("g = terrain(size=(4, 4)) | dig(at=(0, 0), radius=0, depth=1)").contains("radius"));
     assert!(sculta_lang::spec_topic("terrain").expect("topic").contains("ground_z"));
 }
+
+/// A folder of height maps for one test, removed when it ends.
+struct Maps(std::path::PathBuf);
+
+impl Maps {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("sculta-terrain-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Maps(dir)
+    }
+
+    /// Path of `file` in the folder, as it is written inside a script string.
+    fn path(&self, file: &str) -> String {
+        self.0.join(file).to_string_lossy().replace('\\', "/")
+    }
+
+    fn png16(&self, file: &str, w: u32, h: u32, value: impl Fn(u32, u32) -> u16) -> String {
+        let img = image::ImageBuffer::from_fn(w, h, |x, y| image::Luma([value(x, y)]));
+        let path = self.path(file);
+        img.save(&path).expect("save png");
+        path
+    }
+}
+
+impl Drop for Maps {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_height_map_gives_the_ground_its_shape() {
+    let maps = Maps::new("shape");
+    // Rises to the right (+X) and towards the top of the image (+Y).
+    let ramp = maps.png16("ramp.png", 5, 5, |x, y| (x * 8000 + (4 - y) * 4000) as u16);
+    let s = eval(&format!(
+        "g = terrain(size=(20, 40), cells=(13, 17), heightmap=\"{ramp}\", heights=(-2, {}))",
+        -2.0 + 65535.0 / 1000.0
+    ));
+    let g = part(&s, "g");
+    assert_closed(g);
+    for (x, y) in [(-10.0, -20.0), (10.0, -20.0), (-10.0, 20.0), (10.0, 20.0), (1.3, -7.7), (-6.1, 15.2)] {
+        let want = -2.0 + 32.0 * (x + 10.0) / 20.0 + 16.0 * (y + 20.0) / 40.0;
+        // A linear ramp stays a plane, up to its borders.
+        assert!((ray_down(g, x, y) - want).abs() < 1e-6, "({x}, {y}): {} != {want}", ray_down(g, x, y));
+    }
+}
+
+#[test]
+fn a_height_map_keeps_16_bits_and_takes_noise_on_top() {
+    let maps = Maps::new("bits");
+    // One step of 65535: lost if the image were cut down to 8 bits.
+    let step = maps.png16("step.png", 2, 1, |x, _| 30000 + x as u16);
+    let call = format!("terrain(size=(10, 10), cells=(4, 4), heightmap=\"{step}\", heights=(0, 65535)");
+    let s = eval(&format!("g = {call})"));
+    let g = part(&s, "g");
+    assert!((ray_down(g, -5.0, 0.0) - 30000.0).abs() < 1e-6 && (ray_down(g, 5.0, 0.0) - 30001.0).abs() < 1e-6);
+
+    let flat = maps.png16("flat.png", 3, 3, |_, _| 0);
+    let noise = "terrain(size=(10, 10), cells=(8, 8), noise=[(0.3, 2)], seed=5";
+    let s = eval(&format!("a = {noise})\nb = {noise}, heightmap=\"{flat}\", heights=(3, 9))"));
+    let (a, b) = (part(&s, "a"), part(&s, "b"));
+    for (p, q) in a.verts.iter().zip(&b.verts).take(81) {
+        assert!((q.z - p.z - 3.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn height_maps_read_8_bit_colour_and_jpeg() {
+    let maps = Maps::new("formats");
+    let rgb = image::RgbImage::from_pixel(8, 8, image::Rgb([51, 51, 51]));
+    for file in ["grey.png", "grey.jpg"] {
+        let path = maps.path(file);
+        rgb.save(&path).expect("save");
+        let s = eval(&format!("g = terrain(size=(4, 4), cells=(2, 2), heightmap=\"{path}\", heights=(0, 10))"));
+        let z = ray_down(part(&s, "g"), 0.3, 0.3);
+        assert!((z - 2.0).abs() < 0.05, "{file}: {z}");
+    }
+}
+
+fn map_err(path: &str) -> String {
+    eval_err(&format!("g = terrain(size=(4, 4), heightmap=\"{path}\", heights=(0, 1))"))
+}
+
+/// The CRC that closes a PNG chunk.
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0u32, |crc, &b| {
+        (0..8).fold(crc ^ u32::from(b), |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))
+    })
+}
+
+#[test]
+fn bad_height_maps_are_refused() {
+    let maps = Maps::new("bad");
+    let good = maps.png16("good.png", 64, 64, |x, y| (x * y) as u16);
+    let bytes = std::fs::read(&good).expect("read");
+    let write = |file: &str, data: &[u8]| {
+        std::fs::write(maps.path(file), data).expect("write");
+        maps.path(file)
+    };
+
+    assert!(map_err(&maps.path("missing.png")).contains("cannot read"));
+    assert!(map_err(&write("text.png", b"not an image")).contains("PNG or JPEG"));
+    assert!(map_err(&write("empty.png", b"")).contains("heightmap"));
+    assert!(map_err(&write("cut.png", &bytes[..bytes.len() / 2])).contains("heightmap"));
+    assert!(map_err(&maps.path("")).contains("not a file"));
+
+    // A header that claims a huge image is refused before any pixel memory is taken.
+    let mut huge = bytes;
+    huge[16..20].copy_from_slice(&100_000u32.to_be_bytes());
+    huge[20..24].copy_from_slice(&100_000u32.to_be_bytes());
+    let crc = crc32(&huge[12..29]);
+    huge[29..33].copy_from_slice(&crc.to_be_bytes());
+    let err = map_err(&write("huge.png", &huge));
+    assert!(err.contains("limit is 8192"), "{err}");
+
+    let big = std::fs::File::create(maps.path("big.png")).expect("create");
+    big.set_len(65 << 20).expect("grow");
+    assert!(map_err(&maps.path("big.png")).contains("byte limit"));
+
+    assert!(eval_err(&format!("g = terrain(size=(4, 4), heightmap=\"{good}\")")).contains("go together"));
+    assert!(eval_err("g = terrain(size=(4, 4), heights=(0, 1))").contains("go together"));
+    assert!(eval_err(&format!("g = terrain(size=(4, 4), heightmap=\"{good}\", heights=3)")).contains("pair"));
+}
+
+#[test]
+fn height_maps_follow_the_access_rules_of_load() {
+    let maps = Maps::new("rules");
+    let inside = maps.png16("in.png", 4, 4, |_, _| 100);
+    let script = |p: &str| format!("g = terrain(size=(4, 4), heightmap=\"{p}\", heights=(0, 1))");
+    let run = |s: &mut Scene, p: &str| eval_script(s, Dialect::Pipe, &script(p));
+
+    let mut sandbox = Scene::new();
+    sandbox.allow_fs_import = false;
+    let err = run(&mut sandbox, &inside).expect_err("no file access");
+    assert!(err.contains("sandboxed"), "{err}");
+    sandbox.insert_asset("map.png", std::fs::read(&inside).expect("read"));
+    assert!(run(&mut sandbox, "map.png").expect("attached asset").ok);
+
+    let other = Maps::new("rules-root");
+    let mut rooted = Scene::new();
+    rooted.fs_import_root = Some(other.0.clone());
+    let err = run(&mut rooted, &inside).expect_err("outside the root");
+    assert!(err.contains("--root") || err.contains("escapes"), "{err}");
+    rooted.fs_import_root = Some(maps.0.clone());
+    assert!(run(&mut rooted, &inside).expect("inside the root").ok);
+}
+
+/// Plan-view area of each ground triangle, twice over and signed: positive faces up.
+fn ground_areas(m: &PolyMesh) -> Vec<f64> {
+    m.faces
+        .iter()
+        .filter(|f| f.has_tag("ground"))
+        .map(|f| {
+            let [a, b, c] = [m.verts[f.verts[0]], m.verts[f.verts[1]], m.verts[f.verts[2]]];
+            (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        })
+        .collect()
+}
+
+#[test]
+fn an_anchor_moves_cells_towards_a_point() {
+    let base = "terrain(size=(100, 60), cells=(50, 30), noise=[(0.1, 2)], seed=2";
+    let s = eval(&format!(
+        "u = {base})\na = {base}, anchor=(20, -10), reach=5)\noff = {base}, anchor=(-200, 90))"
+    ));
+    for name in ["a", "off"] {
+        let (u, a) = (part(&s, "u"), part(&s, name));
+        assert_eq!((a.verts.len(), a.faces.len()), (u.verts.len(), u.faces.len()));
+        assert_closed(a);
+        let (bb, want) = (a.aabb(), u.aabb());
+        assert_eq!((bb.min.x, bb.max.x, bb.min.y, bb.max.y), (want.min.x, want.max.x, want.min.y, want.max.y));
+        let areas = ground_areas(a);
+        assert!(areas.iter().all(|&s| s > 1e-6), "a flat or flipped triangle");
+        assert!((areas.iter().sum::<f64>() - 2.0 * 6000.0).abs() < 1e-6);
+        for f in a.faces.iter().filter(|f| f.has_tag("ground")) {
+            for (uv, &v) in f.uvs.iter().zip(&f.verts) {
+                let p = a.verts[v];
+                assert!((f64::from(uv[0]) - (p.x + 50.0)).abs() < 1e-4 && (f64::from(uv[1]) - (p.y + 30.0)).abs() < 1e-4);
+            }
+        }
+    }
+    // Widths of the first row of cells, against their distance from the anchor.
+    let a = part(&s, "a");
+    let widths: Vec<(f64, f64)> = (0..50)
+        .map(|i| (0.5 * (a.verts[i].x + a.verts[i + 1].x), a.verts[i + 1].x - a.verts[i].x))
+        .collect();
+    let width_at = |x: f64| widths.iter().min_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs())).expect("row").1;
+    let near = width_at(20.0);
+    assert!(near < 1.0, "finer than the uniform 2: {near}");
+    assert!(width_at(-50.0) > 6.0 * near);
+    // Twice as wide `reach` away.
+    assert!((width_at(15.0) / near - 2.0).abs() < 0.3, "{}", width_at(15.0) / near);
+}
+
+#[test]
+fn ground_ops_work_on_an_anchored_grid() {
+    let s = eval(
+        "g = terrain(size=(120, 120), cells=(60, 60), noise=[(0.05, 5)], seed=4, anchor=(0, 0), reach=6)\n\
+         p = flatten(g, path=[(-10, 0), (10, 0)], width=3, z=1, falloff=2)\n\
+         r = raise(p, at=(0, 12), radius=5, height=4)\n\
+         d = dig(r, at=(0, -12), radius=5, depth=4)\n\
+         c = ground_color(d)\n\
+         a = ground_z(p, 0, 0)\nb = ground_z(d, 0, 12)\nq = box(a, abs(b), 1)",
+    );
+    let (g, p, c) = (part(&s, "g"), part(&s, "p"), part(&s, "c"));
+    assert_closed(c);
+    assert!((part(&s, "q").aabb().max.x - 0.5).abs() < 1e-9, "ground_z on the path");
+    assert!((ray_down(c, 0.0, 12.0) - ray_down(p, 0.0, 12.0) - 4.0).abs() < 0.3);
+    assert!((ray_down(p, 0.0, -12.0) - ray_down(c, 0.0, -12.0) - 4.0).abs() < 0.3);
+    for i in 0..=80 {
+        for y in [-1.5, 0.0, 1.5] {
+            let x = -10.0 + 0.25 * f64::from(i);
+            assert!((ray_down(p, x, y) - 1.0).abs() < 1e-9, "({x}, {y})");
+        }
+    }
+    // The far cells are many times wider than the near ones; they must not widen the level strip.
+    assert!(ray_down(p, 0.0, 8.0) == ray_down(g, 0.0, 8.0), "levelled too far from the path");
+    assert!(c.faces.iter().all(|f| f.colors.len() == f.verts.len()));
+}
+
+#[test]
+fn anchor_arguments_are_checked() {
+    let err = |args: &str| eval_err(&format!("g = terrain(size=(40, 40), {args})"));
+    assert!(err("reach=3").contains("needs anchor"));
+    assert!(err("anchor=(0, 0), reach=0").contains("reach > 0"));
+    assert!(err("anchor=(0, 0), reach=-2").contains("reach > 0"));
+    assert!(err("anchor=3").contains("pair"));
+    assert!(err("anchor=(0, 0), reach=0.000000001").contains("collapse"));
+    assert!(err("anchor=(100000000000000000000, 0), reach=1").contains("collapse"));
+}
