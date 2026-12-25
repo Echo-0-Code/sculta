@@ -153,6 +153,8 @@ part's diagonal of an edge), and neighbouring points are joined by the edges tha
 between them, so give more points to steer a seam round a curve; `bezier()` output works. A seam needs two
 or more edges to open inside a surface. If the chart still folds or overlaps itself, it is split and a
 warning says so. Both kinds mix in one list.
+On a long closed tube (a leg), take the seam most of the way to the closed end: a short slit leaves that
+end crushed to a speck in the map, or cuts the chart into pieces.
 
 ## Baking a room's lighting
 

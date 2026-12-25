@@ -431,7 +431,10 @@ fn count_bad_uv_tris(
 
 /// Project a single chart via planar orthonormal basis (exact 0-distortion for flat charts)
 /// OR Least Squares Conformal Maps (LSCM) via pure-Rust sparse Conjugate Gradient for curved charts!
-fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize], cuts: &HashSet<(usize, usize)>) -> Chart {
+///
+/// `converge` runs the solver until it settles. A large chart slit along picked edges needs far more
+/// than the usual iterations, and stopping early leaves it folded.
+fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize], cuts: &HashSet<(usize, usize)>, converge: bool) -> Chart {
     let fans = corner_fans(mesh, faces, cuts);
     let mut g2l: HashMap<(usize, usize), usize> = HashMap::new();
     let mut local_to_global: Vec<usize> = Vec::new();
@@ -676,7 +679,10 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize], cuts: &HashSet<(usize, usi
             let mut p = z.clone();
             let mut rz: f64 = r.iter().zip(z.iter()).map(|(a, b)| a * b).sum();
             let rz_tol = (rz.abs() * 1e-14).max(1e-18);
-            let max_iters = (nf_dof * 3).clamp(80, 480);
+            let mut max_iters = (nf_dof * 3).clamp(80, 480);
+            if converge {
+                max_iters = max_iters.max(nf_dof.min(MAX_SEAM_SOLVE_ITERS));
+            }
 
             for _ in 0..max_iters {
                 if rz.abs() <= rz_tol { break; }
@@ -1554,6 +1560,9 @@ pub fn unwrap_seams_along(
     Ok((stats, added))
 }
 
+/// Iteration limit for a chart with picked seams, past which it is taken as it is.
+const MAX_SEAM_SOLVE_ITERS: usize = 4_000;
+
 fn touches_cut(mesh: &PolyMesh, faces: &[usize], cuts: &HashSet<(usize, usize)>) -> bool {
     if cuts.is_empty() {
         return false;
@@ -1765,12 +1774,15 @@ fn unwrap_lscm_inner(
     let min_child_faces: usize = if split_min_faces <= 4 { 1 } else { 2 };
     let inv_max_depth: usize = 10;
     while let Some((fl, depth)) = pending.pop_front() {
-        let ch = solve_chart_lscm(mesh, &fl, &prep.cuts);
+        // A picked seam, and whatever its chart had to be split into.
+        let picked = !prep.cuts.is_empty() && (depth > 0 || touches_cut(mesh, &fl, &prep.cuts));
+        let ch = solve_chart_lscm(mesh, &fl, &prep.cuts, picked);
 
         // Priority 1: eliminate any inverted or collapsed UV triangles by splitting offending charts.
         // A picked seam can also leave a chart that lies over itself with no triangle inverted.
-        let folded = ch.bad_tris > 0 || (touches_cut(mesh, &fl, &prep.cuts) && overlaps_itself(mesh, &ch));
-        if folded && fl.len() >= 2 && depth < inv_max_depth {
+        let folded = ch.bad_tris > 0 || (picked && overlaps_itself(mesh, &ch));
+        // With picked seams there is no depth limit: the pieces only get smaller.
+        if folded && fl.len() >= 2 && (picked || depth < inv_max_depth) {
             let mut bad_faces = Vec::new();
             let mut good_faces = Vec::new();
             for (lfi, &fi) in ch.faces.iter().enumerate() {
@@ -1804,7 +1816,8 @@ fn unwrap_lscm_inner(
                     good_faces.push(fi);
                 }
             }
-            let halves = if !bad_faces.is_empty() && !good_faces.is_empty() {
+            // Picked seams halve the chart instead: parting off the bad faces scatters it.
+            let halves = if !picked && !bad_faces.is_empty() && !good_faces.is_empty() {
                 [good_faces, bad_faces]
             } else {
                 // Split along the longest 3D bounding-box axis (or mid-index fallback)
@@ -1878,7 +1891,7 @@ fn unwrap_lscm_inner(
                 let mut any_bad = false;
                 for half in [a_faces, b_faces] {
                     for comp in split_connected_components(&half, face_nbrs) {
-                        let sub = solve_chart_lscm(mesh, &comp, &prep.cuts);
+                        let sub = solve_chart_lscm(mesh, &comp, &prep.cuts, false);
                         if sub.bad_tris > 0 {
                             any_bad = true;
                             break;
@@ -1963,7 +1976,7 @@ fn unwrap_lscm_inner(
                 let mut ok = true;
                 for half in [a_faces, b_faces] {
                     for comp in split_connected_components(&half, face_nbrs) {
-                        let sub = solve_chart_lscm(mesh, &comp, &prep.cuts);
+                        let sub = solve_chart_lscm(mesh, &comp, &prep.cuts, false);
                         if sub.bad_tris > ch.bad_tris {
                             ok = false;
                             break;

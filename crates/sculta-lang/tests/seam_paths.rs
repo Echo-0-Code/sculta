@@ -187,3 +187,45 @@ fn the_geometry_is_untouched_and_the_result_repeats() {
         assert_eq!(x.uvs, y.uvs);
     }
 }
+
+fn flipped(mesh: &PolyMesh) -> usize {
+    let mut n = 0;
+    for (f, face) in mesh.faces.iter().enumerate() {
+        for c in mesh.triangulate_face_corners(f) {
+            let [a, b, c] = c.map(|c| face.uvs[c].map(f64::from));
+            n += usize::from((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]) < -2e-10);
+        }
+    }
+    n
+}
+
+/// A slit half way round a ball of several thousand faces: the solver has to run until it settles,
+/// or the map folds and is cut into dozens of charts.
+#[test]
+fn a_slit_on_a_dense_mesh_stays_one_chart() {
+    // Meridian arcs from the south pole through -Y.
+    for (subdivisions, degrees) in [(3, 178.0_f64), (4, 60.0)] {
+        let arc: Vec<String> = (0..13)
+            .map(|i| {
+                let t = (-90.0 + degrees * f64::from(i) / 12.0).to_radians();
+                format!("(0, {}, {})", -t.cos(), t.sin())
+            })
+            .collect();
+        let ball = part(&format!("a = icosphere(1) | subsurf({subdivisions}) | unwrap(seams=[[{}]])", arc.join(",")));
+        assert_eq!((charts(&ball), flipped(&ball)), (1, 0), "subsurf({subdivisions}), {degrees} degrees");
+    }
+}
+
+/// A short slit on a long dense cup crushes the closed end below what can be mapped, so it is cut:
+/// into a few pieces, not dozens.
+#[test]
+fn a_dense_chart_that_must_be_cut_stays_in_few_pieces() {
+    let points: Vec<String> = (0..=156).map(|i| format!("(0, 0, {})", f64::from(i) / 78.0)).collect();
+    let script = format!(
+        "a = tube([{}], r=0.3, segs=64) | unwrap(islands=[\"cap_start\"], seams=[[(0, 0.3, 0), (0, 0.3, 0.5)]])",
+        points.join(",")
+    );
+    let cup = part(&script);
+    assert!(charts(&cup) <= 8, "{}", charts(&cup));
+    assert_eq!(flipped(&cup), 0);
+}

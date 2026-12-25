@@ -5576,6 +5576,12 @@ impl<'a> Parser<'a> {
                     let cut = kw.contains_key("angle") || !pos.is_empty();
                     sculta_core::uv::unwrap_seams_along(&mut mesh, &groups, cut.then_some(angle), margin, &paths).map(
                         |(stats, added)| {
+                            if stats.inverted_tris > 0 && !paths.is_empty() {
+                                self.scene.push_warning(format!(
+                                    "{ctx}: {} UV triangle(s) are still flipped along these seams; add or lengthen a seam path",
+                                    stats.inverted_tris
+                                ));
+                            }
                             if added > 0 && !paths.is_empty() {
                                 self.scene.push_warning(format!(
                                     "{ctx}: a chart could not be flattened along these seams without folding, so {added} more cut(s) were made; add or lengthen a seam path"
