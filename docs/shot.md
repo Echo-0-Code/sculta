@@ -12,6 +12,31 @@ sculta shot intro.json -o stills/s_%04d.png --frames 75,250,450,650
 
 Output paths take `%04d` or `####` for the frame number. `--frames` takes a list (`75,250`) or a range (`1..3`).
 
+## Contact sheet
+
+`--sheet` writes one PNG that shows a shot at a glance, to check every camera before rendering all
+its frames. The models load once, the chosen frames render once, and `-o` is not needed.
+
+```bash
+sculta shot intro.json --sheet sheet.png --draft                  # two pictures of every camera
+sculta shot intro.json --sheet sheet.png --per-camera 3 --cols 9
+sculta shot intro.json --sheet sheet.png --frames 1,75,250..253   # exactly these, in this order
+sculta shot intro.json --sheet sheet.png -o stills/s_%04d.png     # the full-size frames too
+```
+
+| Option | Meaning |
+|---|---|
+| `--sheet FILE.png` | Write the sheet. Without `--frames` it picks two frames for each camera, 35 % and 85 % of the way through the time that camera is on within the shot's `frames`. A camera on for only a frame gives one picture; one never on is left out, and said so. |
+| `--per-camera N` | Pictures per camera (default 2, at most 100): picture `k` of `N`, counting from 0, is `(k + 0.7) / N` of the way through. Not with `--frames`. |
+| `--frames` | With `--sheet`, exactly these frames, in this order. Each must be in the shot's `frames`; at most 10000. |
+| `--cols N` | Pictures per row. By default the sheet comes out near 16:9 and, when the frames are picked, a row holds a multiple of `--per-camera` pictures. |
+| `--cell-width PX` | Widest a picture may be, 32 to 8192 (default 270); frames are never enlarged. In the PS1 look a frame is shrunk by keeping every `k`th pixel, with `k` the smallest whole number that fits and keeps all PS1 pixels one size, so a picture can be narrower than asked. Otherwise pixels are averaged. |
+
+Above each picture is its frame number and camera number (the camera's place in `cameras`, counting
+from 1). The pictures are the frames `-o` would write with the same options. With `-o`, only the
+sheet's frames are written. `--sheet` does not go with `--changed`, and `--compare` needs `-o`.
+A sheet may be at most 16384 pixels a side and 64 million pixels.
+
 ## Shot file
 
 Coordinates are Sculta's right-handed Z-up. Keys are `[[frame, [x, y, z]], ...]`,
