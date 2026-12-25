@@ -109,7 +109,7 @@ fn clip_area(subject: [[f64; 2]; 3], clip: [[f64; 2]; 3]) -> Option<(f64, [f64; 
         cx += a * (o[0] + w[0][0] + w[1][0]) / 3.0;
         cy += a * (o[1] + w[0][1] + w[1][1]) / 3.0;
     }
-    (area2 > 0.0).then(|| (0.5 * area2, [cx / area2, cy / area2]))
+    (area2 > 0.0).then_some((0.5 * area2, [cx / area2, cy / area2]))
 }
 
 /// Shared same-facing area of two differently coloured parts, or `None` if too small to matter.
