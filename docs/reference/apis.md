@@ -148,7 +148,8 @@ Each connection serves one request and then closes (`Connection: close`).
 | Max request body size | `MAX_BODY_BYTES = 16 MiB` (`16 * 1024 * 1024`) | `413 Payload Too Large` |
 | Max header line / header count | `16 KiB` per line, `128` lines, `64` unique headers | `431 Request Header Fields Too Large` |
 | Chunked request bodies | Rejected (`Content-Length` required) | `501 Not Implemented` |
-| Invalid `Content-Length` header | Must parse as an integer | `400 Bad Request` |
+| Invalid `Content-Length` header | Digits only | `400 Bad Request` |
+| Repeated `Content-Length`, or one alongside `Transfer-Encoding` | Rejected | `400 Bad Request` |
 | Request not fully read within the read deadline | `REQUEST_READ_DEADLINE` (15 s), counted from connection accept (`handle_connection`) | `408 Request Timeout` (headers and body; `send_read_line_error`) |
 | Worker queue capacity | `workers * 8` bounded `sync_channel` | `503 Service Unavailable` with `Retry-After: 1` |
 | Socket read/write timeouts | `15` seconds each | Connection closed |
