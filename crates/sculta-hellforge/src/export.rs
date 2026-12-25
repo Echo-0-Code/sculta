@@ -1,6 +1,7 @@
 //! Parts of a rigged scene, written as rigid meshes under the joints of a [`Skeleton`].
 
 use crate::atlas;
+use crate::check::{check, Checks};
 use crate::glb::{index, read, split, Writer};
 use crate::bake::{bake, Part, TextureReport, Textures};
 use crate::math::{apply, cross, determinant, distance, dot, inverse, mul, sub, Mat4, Trs, IDENTITY};
@@ -70,6 +71,7 @@ pub struct Report {
     pub moved: Vec<Moved>,
     pub meshes: Vec<MeshReport>,
     pub atlas: AtlasReport,
+    pub checks: Checks,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub textures: Option<TextureReport>,
     /// Animation clips of the script; this format has none.
@@ -108,7 +110,7 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
     let (json, bin) = split(&rigged.bytes)?;
 
     let mut skeleton = skeleton.clone();
-    let mut report = Report { atlas, clips_left_out: rigged.clips, ..Report::default() };
+    let mut report = Report { atlas, checks: check(scene), clips_left_out: rigged.clips, ..Report::default() };
     add_joints(scene, &json, &mut skeleton, &mut report)?;
     report.joints = skeleton.joints.len();
     if let Some(body) = options.body.as_deref().filter(|b| skeleton.find(b).is_none()) {

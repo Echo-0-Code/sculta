@@ -87,6 +87,27 @@ impl Tree {
             }
         }
     }
+
+    /// Call `found` with the number of every triangle whose box is no further than `gap` from
+    /// `around`, along each axis.
+    pub fn near(&self, around: &Aabb, gap: f64, mut found: impl FnMut(usize)) {
+        let mut open: Vec<usize> = (!self.nodes.is_empty()).then_some(0).into_iter().collect();
+        while let Some(i) = open.pop() {
+            let node = &self.nodes[i];
+            if !node.bounds.overlaps(around, gap) {
+                continue;
+            }
+            if node.facets.is_empty() {
+                open.extend([node.second, i + 1]);
+            }
+            for facet in &self.facets[node.facets.clone()] {
+                let [a, b] = facet.sides;
+                if bounds([facet.corner, facet.corner + a, facet.corner + b]).overlaps(around, gap) {
+                    found(facet.id);
+                }
+            }
+        }
+    }
 }
 
 /// Whether the ray meets the box before `far`.
@@ -169,6 +190,28 @@ fn split(items: &mut [(Aabb, Facet)], first: usize, nodes: &mut Vec<Node>) {
 mod tests {
     use super::*;
     use crate::noise::Random;
+
+    #[test]
+    fn a_box_finds_every_triangle_whose_box_it_meets() {
+        let mut r = Random::new(5);
+        let mut point = |size: f64| Vec3::new(r.next() - 0.5, r.next() - 0.5, r.next() - 0.5) * size;
+        let triangles: Vec<[Vec3; 3]> = (0..500)
+            .map(|_| {
+                let at = point(40.0);
+                [at, at + point(6.0), at + point(6.0)]
+            })
+            .collect();
+        let tree = Tree::new(triangles.iter().copied().enumerate());
+        for _ in 0..200 {
+            let at = point(50.0);
+            let around = bounds([at, at + point(10.0)]);
+            let mut found = Vec::new();
+            tree.near(&around, 0.5, |id| found.push(id));
+            found.sort_unstable();
+            let one_by_one: Vec<usize> = (0..triangles.len()).filter(|&id| bounds(triangles[id]).overlaps(&around, 0.5)).collect();
+            assert_eq!(found, one_by_one);
+        }
+    }
 
     #[test]
     fn a_ray_finds_what_trying_every_triangle_finds() {
