@@ -50,10 +50,19 @@ To give a joint another transform, for example a scale of 0.001 to hide what the
 
 - One node per joint, and under it at most one mesh node: `mesh_<joint>`, or `body` for the joint given with `--body`.
 - One material, `m_weapon` unless `--material` says otherwise, and no images.
-- UV set 0 is one atlas over all parts.
+- UV set 0 is one atlas over all parts, with 4 pixels between islands. See below.
 - UV set 1 is the same layout, scaled per island to 1 unit per metre for tiling detail.
 - UV set 2 is (2, 2) everywhere. The weapon material draws decals inside 0..1 only.
 - Two nodes with the same name are an error, also when they differ only by an ending like `.001`.
+
+## The atlas
+
+- The islands come from the packer that `sculta-gamedev compile --uv0-mode atlas` uses. An island never crosses from one material to another.
+- Equal pieces share one patch, so repeated screws or ribs cost the space of one. A piece is a connected group of faces. It may be moved, turned or mirrored, and it may be in another part or on another joint.
+- Pieces with different materials never share. Give a piece a material of its own if it needs its own patch, for example for lettering.
+- Shared pieces show the same baked shadow and wear.
+- `--atlas-size` takes a power of two from 64 to 8192.
+- `atlas` in the report has the share of the texture in use (`fill`), the number of islands, the pieces on a shared patch (`shared_copies`) and `pixels_per_metre`.
 
 ## Tests
 

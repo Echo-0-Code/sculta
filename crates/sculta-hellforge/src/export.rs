@@ -1,9 +1,10 @@
 //! Parts of a rigged scene, written as rigid meshes under the joints of a [`Skeleton`].
 
+use crate::atlas;
 use crate::glb::{index, read, split, Writer};
 use crate::math::{apply, cross, determinant, distance, dot, inverse, mul, sub, Mat4, Trs, IDENTITY};
 use crate::skeleton::{check_names, Skeleton};
-use sculta_core::{GameReady, Scene};
+use sculta_core::{Scene, MAX_ATLAS_SIZE};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -27,7 +28,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { material: "m_weapon".into(), body: None, atlas_size: GameReady::default().atlas_size }
+        Self { material: "m_weapon".into(), body: None, atlas_size: MAX_ATLAS_SIZE }
     }
 }
 
@@ -45,6 +46,17 @@ pub struct Moved {
     pub metres: f64,
 }
 
+/// How the parts lie in the atlas, UV set 0.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AtlasReport {
+    /// Share of the texture that the model uses.
+    pub fill: f64,
+    pub islands: usize,
+    /// Pieces that lie on the patch of an equal piece.
+    pub shared_copies: usize,
+    pub pixels_per_metre: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Report {
     /// Joints written, with the added ones.
@@ -53,6 +65,7 @@ pub struct Report {
     pub added_joints: Vec<String>,
     pub moved: Vec<Moved>,
     pub meshes: Vec<MeshReport>,
+    pub atlas: AtlasReport,
     /// Animation clips of the script; this format has none.
     pub clips_left_out: usize,
 }
@@ -69,15 +82,20 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
     if let Some((part, _)) = scene.rig.bind.iter().find(|(_, b)| b.bones().len() != 1) {
         return Err(format!("part '{part}' is bound to several bones; a moving part here follows one joint"));
     }
-    let game = GameReady { atlas_size: options.atlas_size, roughness_map: false };
-    let rigged = scene.export_rigged_glb_with(&scene.rig, Some(&game)).map_err(|e| e.to_string())?;
+    let mut atlas = AtlasReport::default();
+    let rigged = scene
+        .export_rigged_glb_unwrapped(&scene.rig, &mut |parts| {
+            atlas = atlas::unwrap(parts, options.atlas_size, scene.unit.meters_per_unit())?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
     if !rigged.unbound.is_empty() {
         return Err(format!("bind these parts to a joint, or they get lost: {}", rigged.unbound.join(", ")));
     }
     let (json, bin) = split(&rigged.bytes)?;
 
     let mut skeleton = skeleton.clone();
-    let mut report = Report { clips_left_out: rigged.clips, ..Report::default() };
+    let mut report = Report { atlas, clips_left_out: rigged.clips, ..Report::default() };
     add_joints(scene, &json, &mut skeleton, &mut report)?;
     report.joints = skeleton.joints.len();
     if let Some(body) = options.body.as_deref().filter(|b| skeleton.find(b).is_none()) {
@@ -199,14 +217,14 @@ fn node_trs(node: &Value) -> Trs {
 /// A corner of a triangle in model space (glTF axes, metres).
 #[derive(Clone, Copy)]
 struct Corner {
-    /// Number of the vertex in the joined mesh.
+    /// Number of the vertex among those of all parts.
     id: usize,
     position: [f64; 3],
     normal: [f64; 3],
     uv: [f64; 2],
 }
 
-/// Every triangle of the joined mesh, sorted by the joint that moves it.
+/// Every triangle of the parts, sorted by the joint that moves it.
 fn triangles_by_joint(json: &Value, bin: &[u8], skeleton: &Skeleton) -> Result<BTreeMap<usize, Vec<[Corner; 3]>>, String> {
     // Joint number of the skin -> joint of the skeleton.
     let joints: Vec<Option<usize>> = json["skins"][0]["joints"]
@@ -216,6 +234,7 @@ fn triangles_by_joint(json: &Value, bin: &[u8], skeleton: &Skeleton) -> Result<B
         .map(|n| skeleton.find(json["nodes"][index(n)?]["name"].as_str()?))
         .collect();
     let mut out: BTreeMap<usize, Vec<[Corner; 3]>> = BTreeMap::new();
+    let mut first = 0;
     for prim in json["meshes"].as_array().into_iter().flatten().flat_map(|m| m["primitives"].as_array().into_iter().flatten()) {
         let get = |name: &str| read(json, bin, &prim["attributes"][name]);
         let (position, normal, uv) = (get("POSITION")?, get("NORMAL")?, get("TEXCOORD_0")?);
@@ -225,7 +244,7 @@ fn triangles_by_joint(json: &Value, bin: &[u8], skeleton: &Skeleton) -> Result<B
             *joints.get(slots[i] as usize)?
         };
         let corner = |v: usize| Corner {
-            id: v,
+            id: first + v,
             position: std::array::from_fn(|i| position[3 * v + i]),
             normal: std::array::from_fn(|i| normal[3 * v + i]),
             uv: std::array::from_fn(|i| uv[2 * v + i]),
@@ -240,6 +259,7 @@ fn triangles_by_joint(json: &Value, bin: &[u8], skeleton: &Skeleton) -> Result<B
             }
             out.entry(a).or_default().push(t.map(corner));
         }
+        first += position.len() / 3;
     }
     Ok(out)
 }

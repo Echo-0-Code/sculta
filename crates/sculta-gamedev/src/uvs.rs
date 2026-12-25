@@ -741,7 +741,7 @@ fn unwrap_with_config(
         ]);
         for (&ti, tri_uv) in ch.tris.iter().zip(ch.local_uvs.iter()) {
             let map_pt = |p: Vec2| -> Vec2 {
-                let (lx, ly) = if pl.rotated { (p.y, p.x) } else { (p.x, p.y) };
+                let (lx, ly) = if pl.rotated { (ch.h - p.y, p.x) } else { (p.x, p.y) };
                 Vec2::new((pl.x + lx) * inv_side, (pl.y + ly) * inv_side)
             };
             let p0 = map_pt(tri_uv[0]);
@@ -870,8 +870,9 @@ fn build_obb_chart(tris: Vec<usize>, mut raw_uvs: Vec<[Vec2; 3]>) -> TriChart {
         for uv in tri_uv.iter_mut() {
             let ru = uv.x * c - uv.y * s - min_u;
             let rv = uv.x * s + uv.y * c - min_v;
+            // A quarter turn: only swapping the axes would mirror the chart.
             *uv = if flip_wh {
-                Vec2::new(rv, ru)
+                Vec2::new(rv, h - ru)
             } else {
                 Vec2::new(ru, rv)
             };

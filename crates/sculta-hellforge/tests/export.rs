@@ -47,7 +47,7 @@ fn skeleton() -> Skeleton {
     Skeleton::read(SKELETON.as_bytes(), None, None).unwrap()
 }
 
-/// A small atlas, since every export also draws one.
+/// A small atlas, where the gaps between islands count most.
 fn options() -> Options {
     Options { body: Some("boss".into()), atlas_size: 256, ..Options::default() }
 }
@@ -399,5 +399,165 @@ fn a_damaged_skeleton_file_is_an_error() {
     for (file, word) in [(looped, "loop"), (flat, "scale"), (matrix, "matrix"), ("{}", "nodes"), ("glTF", "")] {
         let e = Skeleton::read(file.as_bytes(), None, None).expect_err("refused");
         assert!(e.contains(word), "{e}");
+    }
+}
+
+/// Screws of one shape: `a`, `b` turned, and `c` with its own mirror image. `odd` has their
+/// shape and another material.
+const COPIES: &str = r#"
+units("m")
+hull = box(0.05, 0.4, 0.1, at=(0, 0, 0.05)) | mat("iron", color=(0.3, 0.3, 0.3))
+_wedge = extrude2d([(0, 0), (0.03, 0), (0.03, 0.01), (0, 0.02)], 0, 0.012) | mat("steel", color=(0.5, 0.5, 0.5))
+a = _wedge | move(0.1, 0, 0)
+b = _wedge | rot(20, 40, 70) | move(0.2, 0.1, 0)
+c = _wedge | move(0.01, 0, 0) | mirror("x") | move(0.3, 0, 0.1)
+odd = _wedge | move(0.4, 0, 0) | mat("gold", color=(0.6, 0.4, 0.1))
+bone("boss", "", (0, 0, 0.05), (0, 0.1, 0.05))
+bone("bolt", "boss", (0.028, 0.06, 0.08), (0.028, 0.03, 0.08))
+bone("drum", "boss", (0, 0.12, 0.01), (0, 0.12, 0.05))
+bone("mirror", "boss", (-0.1, 0, 0.05), (-0.1, 0.1, 0.05))
+bone("lever", "boss", (0.1, 0, 0.05), (0.1, 0.1, 0.05))
+bind("hull", "boss")
+bind("a", "bolt")
+bind("b", "drum")
+bind("c", "mirror")
+bind("odd", "lever")
+"#;
+
+type UvTriangle = [[f64; 2]; 3];
+
+fn uv_triangles(glb: &Glb, node: &str) -> Vec<UvTriangle> {
+    let uv = glb.floats::<2>(node, "TEXCOORD_0");
+    glb.triangles(node).iter().map(|t| t.map(|i| uv[i])).collect()
+}
+
+/// The places in the atlas that a mesh uses, in an order that does not depend on the mesh.
+fn patch(glb: &Glb, node: &str) -> Vec<[i64; 2]> {
+    let mut out: Vec<[i64; 2]> =
+        uv_triangles(glb, node).iter().flatten().map(|c| c.map(|v| (v * 1e5).round() as i64)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Share of the atlas that `triangles` cover, and how many points two of them cover.
+fn coverage(triangles: &[UvTriangle]) -> (f64, usize) {
+    const SIDE: usize = 512;
+    let mut hits = vec![0_u32; SIDE * SIDE];
+    for t in triangles {
+        let low: [usize; 2] = std::array::from_fn(|i| (t.iter().map(|c| c[i]).fold(1.0, f64::min) * SIDE as f64) as usize);
+        let high: [usize; 2] = std::array::from_fn(|i| (t.iter().map(|c| c[i]).fold(0.0, f64::max) * SIDE as f64) as usize);
+        for y in low[1]..=high[1].min(SIDE - 1) {
+            for x in low[0]..=high[0].min(SIDE - 1) {
+                let p = [x, y].map(|v| (v as f64 + 0.5) / SIDE as f64);
+                let side = |i: usize| {
+                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+                };
+                let s = [side(0), side(1), side(2)];
+                if s.iter().all(|v| *v > 1e-9) || s.iter().all(|v| *v < -1e-9) {
+                    hits[y * SIDE + x] += 1;
+                }
+            }
+        }
+    }
+    let covered = hits.iter().filter(|h| **h > 0).count();
+    (covered as f64 / hits.len() as f64, hits.iter().filter(|h| **h > 1).count())
+}
+
+#[test]
+fn the_atlas_is_well_filled_and_no_two_faces_share_a_place() {
+    let glb = Glb::new(&run(MODEL).glb);
+    let all: Vec<UvTriangle> =
+        ["body", "mesh_bolt", "mesh_drum", "mesh_mirror"].iter().flat_map(|n| uv_triangles(&glb, n)).collect();
+    assert!(all.iter().flatten().flatten().all(|v| (0.0..=1.0).contains(v)));
+    let (fill, twice) = coverage(&all);
+    assert_eq!(twice, 0);
+    assert!(fill > 0.7, "only {fill} of the atlas is used");
+}
+
+#[test]
+fn a_bent_tube_does_not_run_over_itself_in_the_atlas() {
+    let src = MODEL.replace(
+        "plate = box(0.02, 0.1, 0.03, at=(-0.12, 0.02, 0.05))",
+        "plate = sweep([(cos(rad(a * 60)) * 0.004, sin(rad(a * 60)) * 0.004) for a in range(6)], [(cos(rad(i * 30)) * 0.05, sin(rad(i * 30)) * 0.05, i * 0.002) for i in range(40)])",
+    );
+    assert_ne!(src, MODEL);
+    assert_eq!(coverage(&uv_triangles(&Glb::new(&run(&src).glb), "mesh_mirror")).1, 0);
+}
+
+#[test]
+fn turned_and_mirrored_copies_share_one_patch() {
+    let done = run(COPIES);
+    let glb = Glb::new(&done.glb);
+    let first = patch(&glb, "mesh_bolt");
+    assert_eq!(patch(&glb, "mesh_drum"), first);
+    assert_eq!(patch(&glb, "mesh_mirror"), first);
+    assert_eq!(done.report.atlas.shared_copies, 3);
+}
+
+#[test]
+fn copies_show_the_same_place_of_the_patch_on_the_same_corner() {
+    let glb = Glb::new(&run(COPIES).glb);
+    // Distances between the corners tell which is which, however the copy is turned.
+    let shape = |node: &str| {
+        let uv = glb.floats::<2>(node, "TEXCOORD_0").into_iter().map(|c| c.map(|v| (v * 1e5).round() as i64));
+        let corners: std::collections::BTreeMap<_, _> = uv.zip(glb.placed(node)).collect();
+        let far = |a: [f64; 3], b: [f64; 3]| dot(sub(a, b), sub(a, b)).sqrt();
+        corners.values().flat_map(|a| corners.values().map(|b| far(*a, *b)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let (turned, first) = (shape("mesh_drum"), shape("mesh_bolt"));
+    assert_eq!(turned.len(), first.len());
+    close(&turned, &first, 1e-6);
+}
+
+#[test]
+fn the_same_shape_in_another_material_gets_its_own_patch() {
+    let glb = Glb::new(&run(COPIES).glb);
+    let (a, odd) = (patch(&glb, "mesh_bolt"), patch(&glb, "mesh_lever"));
+    assert_eq!(a.len(), odd.len());
+    assert!(odd.iter().all(|c| !a.contains(c)));
+}
+
+#[test]
+fn loose_pieces_of_one_part_share_a_patch_too() {
+    let src = COPIES.replace("bind(\"hull\"", "hull = union(hull, _wedge | move(0.1, 0.3, 0))\nbind(\"hull\"");
+    let glb = Glb::new(&run(&src).glb);
+    let hull = patch(&glb, "body");
+    assert!(patch(&glb, "mesh_bolt").iter().all(|c| hull.contains(c)));
+}
+
+#[test]
+fn the_report_tells_how_sharp_the_texture_is() {
+    let done = run(MODEL);
+    let atlas = &done.report.atlas;
+    let glb = Glb::new(&done.glb);
+    let all: Vec<UvTriangle> =
+        ["body", "mesh_bolt", "mesh_drum", "mesh_mirror"].iter().flat_map(|n| uv_triangles(&glb, n)).collect();
+    assert!((atlas.fill - coverage(&all).0).abs() < 0.02);
+    // Pixels per metre, measured on the long side of the hull.
+    let (at, uv) = (glb.placed("body"), glb.floats::<2>("body", "TEXCOORD_0"));
+    let t = glb.triangles("body")[0];
+    let (d, e) = (sub(at[t[0]], at[t[1]]), [uv[t[0]][0] - uv[t[1]][0], uv[t[0]][1] - uv[t[1]][1]]);
+    let measured = 256.0 * e[0].hypot(e[1]) / dot(d, d).sqrt();
+    assert!((atlas.pixels_per_metre / measured - 1.0).abs() < 0.05, "{} for {measured}", atlas.pixels_per_metre);
+}
+
+#[test]
+fn an_atlas_size_that_no_texture_has_is_refused() {
+    for size in [0, 1000, 16384] {
+        let refused = export(&scene(MODEL), &skeleton(), &Options { atlas_size: size, ..options() });
+        assert!(refused.expect_err("size is refused").contains("atlas size"), "{size}");
+    }
+}
+
+#[test]
+fn no_part_is_mirrored_in_the_atlas() {
+    let glb = Glb::new(&run(MODEL).glb);
+    let turns = |t: &UvTriangle| (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]);
+    // The V of glTF runs down, so a face seen from outside runs the other way round. The joint
+    // `mirror` turns its triangles once more.
+    for (node, way) in [("body", -1.0), ("mesh_bolt", -1.0), ("mesh_drum", -1.0), ("mesh_mirror", 1.0)] {
+        assert!(uv_triangles(&glb, node).iter().all(|t| turns(t) * way > -1e-12), "{node}");
     }
 }
