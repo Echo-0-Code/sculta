@@ -23,7 +23,10 @@ _right = [(0.89 + 0.65*cos((90 + slope)*(1 - i/16)*pi/180), 2.96 + 0.65*sin((90 
 _hole = [(1.54, -0.02), (0.253, -0.02), (0.253, 0.905)] + _left + _right
 _slab = upright([(-8, -4), (3.6, -4), (3.6, 5.6), (-8, 5.6)], wy, wy + wt)
 _slits = union([box(4.3, 0.24, 0.026, at=(-5.9, wy, 1.49)), box(2.2, 0.24, 0.026, at=(2.62, wy, 2.944))])
-front_wall = _slab | cut(upright(_hole, wy - 0.2, wy + wt + 0.2)) | cut(_slits) | mat("wall", color=(0.7, 0.7, 0.7), roughness=0.9)
+# The parapet is a part of its own, so that stains run down from its top, below the opening.
+_low = upright([(-3.071, -4), (0.253, -4), (0.253, 0.905), (-3.071, 0.905)], wy, wy + wt)
+front_wall = _slab | cut(upright(_hole, wy - 0.2, wy + wt + 0.2)) | cut(_slits) | cut(upright([(-3.071, -4.1), (0.253, -4.1), (0.253, 0.905), (-3.071, 0.905)], wy - 0.2, wy + wt + 0.2)) | mat("wall", color=(0.7, 0.7, 0.7), roughness=0.9)
+parapet = _low | mat("parapet", color=(0.7, 0.7, 0.7), roughness=0.9)
 
 # ---- Underside of the flight above ----
 _flat = upright([(-9, 2.945), (-2.757, 2.945), (-2.757, 3.3), (-9, 3.3)], 0.6, wy - 0.014)

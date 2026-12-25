@@ -709,10 +709,10 @@ impl<'a> World<'a> {
 
     /// Light aimed for from a point: `send` gives, per direction, the two shares that go on
     /// and the density with which the path would have gone there by itself. The surface faces `n`
-    /// and `hides` tells which share its texture keeps out of light from a direction, given
-    /// whether that is a lamp.
+    /// and `hides` tells, for light from a direction and whether that is a lamp, which share
+    /// of it counts at all, and which share of that the surface's texture keeps out.
     #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
-    fn aim_all(&self, s: usize, o: V3, n: V3, all: bool, dice: &mut Dice, hides: impl Fn(V3, bool) -> f32, mut send: impl FnMut(V3) -> (V3, V3, f32)) -> Aimed {
+    fn aim_all(&self, s: usize, o: V3, n: V3, all: bool, dice: &mut Dice, hides: impl Fn(V3, bool) -> (f32, f32), mut send: impl FnMut(V3) -> (V3, V3, f32)) -> Aimed {
         let mut out = Aimed::default();
         if self.aims == 0 {
             return out;
@@ -735,10 +735,11 @@ impl<'a> World<'a> {
             if sum(l) <= 0.0 {
                 continue;
             }
+            let (keep, shut) = hides(aim.d, aim.density <= 0.0);
+            let l = scale(l, keep);
             let first = mul(a, l);
             out.first = add(out.first, first);
             out.lean = add(out.lean, scale(lean(n, aim.d), sum(first) / 3.0));
-            let shut = hides(aim.d, aim.density <= 0.0);
             out.hidden = add(out.hidden, scale(first, shut));
             out.second = add(out.second, scale(mul(b, l), 1.0 - shut));
         }
@@ -766,7 +767,7 @@ impl<'a> World<'a> {
         let all = w.bounces == 0;
         let d = w.d;
         let known = self.cache.as_ref().filter(|_| all || w.least_rough >= SOFT).and_then(|c| c.haze(w.o, d, haze.g));
-        let lit = self.aim_all(s, w.o, d, all, dice, |_, _| 0.0, |l| {
+        let lit = self.aim_all(s, w.o, d, all, dice, |_, _| (1.0, 0.0), |l| {
             let p = phase(dot(d, l), haze.g);
             ([p; 3], [0.0; 3], if known.is_some() { 0.0 } else { p })
         });
@@ -881,7 +882,7 @@ impl<'a> World<'a> {
             if let Some(cache) = self.cache.as_ref().filter(|c| w.least_rough >= SOFT && len(sub(p, w.from)) > c.width(p)) {
                 let ([a, b], c) = (dice.two(), dice.one());
                 if let Some(known) = cache.surface(p, face, [a - 0.5, b - 0.5, c - 0.5]) {
-                    let lit = self.aim_all(s, o, n, false, dice, |_, _| 0.0, |l| {
+                    let lit = self.aim_all(s, o, n, false, dice, |_, _| (1.0, 0.0), |l| {
                         let (a, b, _) = skin.send(l);
                         (a, b, 0.0)
                     });
@@ -907,12 +908,19 @@ impl<'a> World<'a> {
             // An occlusion image tells how much of its surroundings a spot sees, not which way:
             // it dims light from all around, and lamps not at all.
             let shut = if shown { 1.0 - surf.ao.clamp(0.0, 1.0) } else { 0.0 };
+            // Darker contact than light makes by itself, where the shot asks for it.
+            let mut dim = [0.0; 2];
+            if let Some(ao) = self.r.shot.ao.as_ref().filter(|ao| shown && w.trail.is_none() && ao.radius > 0.0) {
+                let more = (2.0 * ao.strength * self.crowded(s, o, face, ao.radius, dice)).clamp(0.0, 1.0);
+                dim = [more, more * ao.direct];
+            }
             let hides = |l: V3, lamp: bool| match &pit {
                 Some((pit, xp)) if pit.hides(xp.undo_dir(l)) => 1.0,
                 _ if lamp => 0.0,
                 _ => shut,
             };
-            let lit = self.aim_all(s, o, n, start, dice, hides, |l| skin.send(l));
+            let keep = |lamp: bool| 1.0 - dim[usize::from(lamp)];
+            let lit = self.aim_all(s, o, n, start, dice, |l, lamp| (keep(lamp), hides(l, lamp)), |l| skin.send(l));
             // On the first surface diffuse light is kept apart from the colour under it.
             if shown {
                 w.found.direct = add(w.found.direct, mul(w.through, lit.first));
@@ -934,7 +942,7 @@ impl<'a> World<'a> {
                 w.lead = lean(n, l);
                 w.hidden = hides(l, false);
             }
-            w.through = mul(w.through, scale(all, 1.0 / density));
+            w.through = mul(w.through, scale(all, keep(false) / density));
             (w.o, w.d, w.from, w.density, w.aimed, w.blind) = (o, l, p, density, self.aimed(start), false);
             if which >= skin.p {
                 w.least_rough = w.least_rough.max(SOFT);
@@ -946,20 +954,26 @@ impl<'a> World<'a> {
         }
     }
 
-    /// Dirt at `p` as far as there is something close by, looked for from `o`.
-    #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-    fn soil(&self, s: usize, dirt: &crate::shot::Wear, p: V3, o: V3, face: V3, surf: &mut light::Surface, dice: &mut Dice) {
+    /// How much of what is around `o` on a surface facing `face` is close by: 0 where nothing
+    /// is within `radius`, a half deep in a corner between two walls.
+    fn crowded(&self, s: usize, o: V3, face: V3, radius: f32, dice: &mut Dice) -> f32 {
         const LOOKS: usize = 4;
         let ([a, b], (t, u)) = (dice.two(), basis(face));
-        let close: f32 = (0..LOOKS)
+        (0..LOOKS)
             .map(|k| {
                 let off = k as f32 / LOOKS as f32;
                 let [x, y] = disc([(a + off).fract(), (b + off).fract()]);
                 let d = add(add(scale(t, x), scale(u, y)), scale(face, (1.0 - x * x - y * y).max(1e-6).sqrt()));
-                self.trees[s].closest(o, d, dirt.corners).map_or(0.0, |h| 1.0 - h.t / dirt.corners)
+                self.trees[s].closest(o, d, radius).map_or(0.0, |h| 1.0 - h.t / radius)
             })
             .sum::<f32>()
-            / LOOKS as f32;
+            / LOOKS as f32
+    }
+
+    /// Dirt at `p` as far as there is something close by, looked for from `o`.
+    #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
+    fn soil(&self, s: usize, dirt: &crate::shot::Wear, p: V3, o: V3, face: V3, surf: &mut light::Surface, dice: &mut Dice) {
+        let close = self.crowded(s, o, face, dirt.corners, dice);
         // Up to half of what is around a spot in a corner is close by. Noise breaks up the edge.
         let patchy = 0.4 + 1.2 * crate::sky::fbm(scale(p, 0.8 / dirt.corners), 4, 17);
         let c = (2.5 * close * patchy).min(1.0) * dirt.strength;

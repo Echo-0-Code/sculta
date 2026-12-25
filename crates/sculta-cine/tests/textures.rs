@@ -146,6 +146,16 @@ fn a_models_metallic_roughness_image_is_used() {
 }
 
 #[test]
+fn saturation_takes_the_colour_out_of_an_image() {
+    let dir = folder("saturation", &floor(&[]), &[("a_Color.png", png(1, 1, &[200, 80, 40]))]);
+    let at = |s: &str| above(&dir, 8, false, &format!(r#""color": [1, 1, 1], "tiles": [{{"from": "set", "saturation": {s}}}]"#))[36];
+    let (full, none) = (at("1"), at("0"));
+    std::fs::remove_dir_all(&dir).expect("clean up");
+    assert!(full[0] > 2.0 * full[2], "{full:?}");
+    assert!((none[0] - none[2]).abs() < 0.01, "{none:?}");
+}
+
+#[test]
 fn a_folder_without_images_is_an_error() {
     let dir = folder("empty", &floor(&[]), &[("readme.txt", b"no".to_vec())]);
     let text = r#"{"width": 8, "height": 8, "frames": [1, 1], "models": [{"glb": "floor.glb"}], "cameras": [{"start": 1, "lens": 50, "eye": [0, -1, 5], "target": [0, 0, 0]}],

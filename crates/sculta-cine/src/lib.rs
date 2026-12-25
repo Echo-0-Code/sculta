@@ -1736,6 +1736,8 @@ impl<'a> Renderer<'a> {
                     tilt = add(tilt, add(scale(across, steep * (2.0 * c[0] - 1.0)), scale(up, steep * (2.0 * c[1] - 1.0))));
                 }
             }
+            let grey = [dot(base, [0.2126, 0.7152, 0.0722]); 3];
+            let base = math::lerp(grey, base, t.saturation);
             surf.base = math::mul(surf.base, math::mul(base, t.tint));
             // Paths find for themselves what a depth image keeps out.
             if t.depth <= 0.0 || maps.height.is_none() || self.shot.real.is_none() {
@@ -2287,6 +2289,11 @@ fn wear_cover(w: &shot::Wear, part: &Part, lp: V3, p: V3, n: V3) -> f32 {
     if let Some([full, none]) = w.grime {
         // The edge wanders by up to half the band either way.
         let span = none - full;
+        if span < 0.0 {
+            // From the top down: runs of dirt, thinning out as they go.
+            let runs = (sky::fbm([lp[0] * 9.0, lp[1] * 9.0, lp[2] * 0.7], 4, 24) - 0.5) * 2.5 * span;
+            return cover.max(math::smoothstep(none, full, p[2] + runs)) * w.strength;
+        }
         if p[2] < full - 0.5 * span {
             return w.strength;
         }

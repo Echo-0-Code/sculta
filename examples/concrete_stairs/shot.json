@@ -28,11 +28,10 @@
     "wall": {
       "color": [1, 1, 1],
       "tiles": [
-        {"from": "textures/Concrete006", "size": 4.2, "depth": 0.045, "tint": [0.742, 0.748, 0.765], "bump": 0.55},
-        {"from": "textures/Concrete028", "size": 2.3, "tint": [7.1, 7.7, 8.4]},
-        {"from": "textures/Concrete031", "size": 3.7, "tint": [7.9, 8.4, 9.3]}
+        {"from": "textures/concrete_wall_006", "size": 2, "depth": 0.05, "saturation": 0.2, "tint": [1.62, 1.8, 2.0], "bump": 1.0},
+        {"from": "textures/Concrete006", "size": 2.3, "tint": [4.1, 4.12, 4.2], "bump": 0.8}
       ],
-      "wear": {"color": [0.1, 0.098, 0.095], "corners": 0.35, "strength": 0.75, "streaks": 0.4, "streak_scale": 7}
+      "wear": {"color": [0.045, 0.045, 0.045], "corners": 0.25, "strength": 0.6}
     },
     "panels": {
       "color": [1, 1, 1],
@@ -74,21 +73,21 @@
     "step_0": {
       "color": [0.97, 0.97, 0.97],
       "tiles": [
-        {"from": "textures/Concrete037", "size": 0.7, "depth": 0.01, "angle": 0, "tint": [0.144, 0.142, 0.152], "bump": 2.5}
+        {"from": "textures/Concrete037", "size": 0.7, "depth": 0.01, "angle": 0, "tint": [0.195, 0.192, 0.205], "bump": 2.5}
       ],
       "wear": {"color": [0.05, 0.05, 0.045], "corners": 0.1, "strength": 0.6}
     },
     "step_1": {
       "color": [1, 1, 1],
       "tiles": [
-        {"from": "textures/Concrete037", "size": 0.7, "depth": 0.01, "angle": 90, "tint": [0.144, 0.142, 0.152], "bump": 2.5}
+        {"from": "textures/Concrete037", "size": 0.7, "depth": 0.01, "angle": 90, "tint": [0.195, 0.192, 0.205], "bump": 2.5}
       ],
       "wear": {"color": [0.05, 0.05, 0.045], "corners": 0.1, "strength": 0.6}
     },
     "step_2": {
       "color": [0.94, 0.94, 0.94],
       "tiles": [
-        {"from": "textures/Concrete037", "size": 0.7, "depth": 0.01, "angle": 180, "tint": [0.144, 0.142, 0.152], "bump": 2.5}
+        {"from": "textures/Concrete037", "size": 0.7, "depth": 0.01, "angle": 180, "tint": [0.195, 0.192, 0.205], "bump": 2.5}
       ],
       "wear": {"color": [0.05, 0.05, 0.045], "corners": 0.1, "strength": 0.6}
     },
@@ -124,6 +123,14 @@
       "tiles": [
         {"from": "textures/Metal016", "size": 0.4, "tint": [1.344, 1.41, 1.404]}
       ]
+    },
+    "parapet": {
+      "color": [1, 1, 1],
+      "tiles": [
+        {"from": "textures/concrete_wall_006", "size": 2, "depth": 0.05, "saturation": 0.2, "tint": [1.62, 1.8, 2.0], "bump": 1.0},
+        {"from": "textures/Concrete006", "size": 2.3, "tint": [4.1, 4.12, 4.2], "bump": 0.8}
+      ],
+      "wear": {"color": [0.05, 0.049, 0.047], "corners": 0.25, "strength": 0.7, "grime": [0.98, 0.05]}
     }
   },
   "post": {
@@ -146,5 +153,9 @@
       "color": [1, 0.62, 0.32],
       "radius": 0.4
     }
-  ]
+  ],
+  "ao": {
+    "radius": 0.45,
+    "strength": 1
+  }
 }

@@ -604,6 +604,9 @@ pub struct Tile {
     /// Linear factor for the colour image; may be above 1.
     #[serde(default = "white")]
     pub tint: V3,
+    /// How much colour the colour image keeps before `tint`, 0 (grey)..=1.
+    #[serde(default = "one")]
+    pub saturation: f32,
 }
 
 /// Weathering over a material's colour, after its textures and procedural:
@@ -621,7 +624,8 @@ pub struct Wear {
     #[serde(default = "wear_streak_scale")]
     pub streak_scale: f32,
     /// World heights `[full, none]`: grime covers all below the first and
-    /// nothing above the second, with a ragged edge between.
+    /// nothing above the second, with a ragged edge between. The higher one first turns it
+    /// round: dirt that runs down from the top.
     #[serde(default)]
     pub grime: Option<[f32; 2]>,
     /// Dirt gathers where something else is nearer than this, in metres: along seams, in
@@ -1250,15 +1254,15 @@ impl Shot {
                     return Err(format!("material {name}: crack_width must be in 0..=0.5 and crack_depth at least 0"));
                 }
             }
-            if m.tiles.iter().any(|t| t.size <= 0.0 || t.bump < 0.0 || !(0.0..=t.size).contains(&t.depth) || t.tint.iter().any(|&c| c < 0.0)) {
-                return Err(format!("material {name}: tiles need a size above 0, a depth from 0 to that size, and bump and tint of 0 or more"));
+            if m.tiles.iter().any(|t| t.size <= 0.0 || t.bump < 0.0 || !(0.0..=t.size).contains(&t.depth) || t.tint.iter().any(|&c| c < 0.0) || !(0.0..=1.0).contains(&t.saturation)) {
+                return Err(format!("material {name}: tiles need a size above 0, a depth from 0 to that size, a saturation from 0 to 1, and bump and tint of 0 or more"));
             }
             if let Some(w) = &m.wear {
                 if !(0.0..=1.0).contains(&w.streaks) || !(0.0..=1.0).contains(&w.strength) || w.streak_scale <= 0.0 || w.corners < 0.0 {
                     return Err(format!("material {name}: wear streaks and strength must be in 0..=1, streak_scale above 0 and corners 0 or more"));
                 }
-                if w.grime.is_some_and(|[full, none]| full >= none) {
-                    return Err(format!("material {name}: wear grime is [full, none] heights with full below none"));
+                if w.grime.is_some_and(|[full, none]| full == none) {
+                    return Err(format!("material {name}: wear grime is [full, none], two different heights"));
                 }
             }
         }

@@ -16,5 +16,10 @@ for file in Concrete006_2K Concrete033_2K Concrete042A_2K Concrete025_1K Concret
   unzip -qo -j "$set.zip" '*.jpg' -x '*_NormalDX.jpg' -d "$set"
   rm "$set.zip"
 done
+wall=concrete_wall_006
+mkdir -p "$wall"
+for map in diff rough nor_gl ao disp; do
+  [ -f "$wall/${wall}_${map}_2k.jpg" ] || curl -fsSL -o "$wall/${wall}_${map}_2k.jpg" "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/$wall/${wall}_${map}_2k.jpg"
+done
 sky=kloofendal_43d_clear_puresky
 [ -f "$sky.hdr" ] || { echo "$sky"; curl -fsSL -o "$sky.hdr" "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/${sky}_2k.hdr"; }
