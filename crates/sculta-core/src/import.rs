@@ -676,15 +676,14 @@ impl GlbImportWarnings {
         }
     }
 
-    fn material(&mut self, mat: &Value) {
-        if mat.get("normalTexture").is_some() {
-            self.record("normal maps");
+    /// The strength settings of kept maps, which `Material` has no field for.
+    fn map_strengths(&mut self, mat: &Value) {
+        let differs = |v: &Value| v.as_f64().is_some_and(|v| (v - 1.0).abs() > 1e-6);
+        if differs(&mat["normalTexture"]["scale"]) {
+            self.record("normal map scale");
         }
-        if mat.get("occlusionTexture").is_some() {
-            self.record("occlusion maps");
-        }
-        if mat["pbrMetallicRoughness"].get("metallicRoughnessTexture").is_some() {
-            self.record("metallic-roughness maps");
+        if differs(&mat["occlusionTexture"]["strength"]) {
+            self.record("occlusion map strength");
         }
     }
 
@@ -1354,7 +1353,7 @@ pub(crate) fn read_glb_geometry(
                     if out.materials.is_empty() {
                         out.materials.push(Material::default());
                     }
-                    warnings.material(mval);
+                    warnings.map_strengths(mval);
                     let base_info = pbr.and_then(|p| p.get("baseColorTexture"));
                     let emissive_info = mval.get("emissiveTexture");
                     let mut base_color_tex = read_texture(base_info, &gltf, buffer_views, bin, &mut images);
@@ -1366,23 +1365,33 @@ pub(crate) fn read_glb_geometry(
                             _ => TextureAlpha::Opaque,
                         };
                     }
-                    // Faces hold one UV set, so it takes the transform of the first image kept;
-                    // an emissive image that needs a different one is dropped.
-                    let base_xf = base_color_tex.as_ref().map(|_| texture_transform(base_info));
-                    let emissive_xf = texture_transform(emissive_info);
-                    let emissive_tex = if base_xf.is_none_or(|xf| xf == emissive_xf) {
-                        read_texture(emissive_info, &gltf, buffer_views, bin, &mut images)
-                    } else {
-                        None
-                    };
                     if let Some(info) = base_info.filter(|_| base_color_tex.is_none()) {
                         warnings.dropped_image(info, "base-color images");
                     }
-                    if let Some(info) = emissive_info.filter(|_| emissive_tex.is_none()) {
-                        warnings.dropped_image(info, "emissive images");
-                    }
-                    let uv_xf = base_xf.or_else(|| emissive_tex.as_ref().map(|_| emissive_xf))
-                        .unwrap_or_else(|| texture_transform(None));
+                    // Faces hold one UV set, so it takes the transform of the first image kept;
+                    // an image that needs a different one is dropped.
+                    let mut kept_xf = base_color_tex.as_ref().map(|_| texture_transform(base_info));
+                    let mut read_map = |info: Option<&Value>, kind: &'static str| {
+                        let info = info?;
+                        let xf = texture_transform(Some(info));
+                        let tex = if kept_xf.is_none_or(|kept| kept == xf) {
+                            read_texture(Some(info), &gltf, buffer_views, bin, &mut images)
+                        } else {
+                            None
+                        };
+                        if tex.is_some() {
+                            kept_xf = Some(xf);
+                        } else {
+                            warnings.dropped_image(info, kind);
+                        }
+                        tex
+                    };
+                    let emissive_tex = read_map(emissive_info, "emissive images");
+                    let normal_tex = read_map(mval.get("normalTexture"), "normal maps");
+                    let occlusion_tex = read_map(mval.get("occlusionTexture"), "occlusion maps");
+                    let metallic_roughness_tex =
+                        read_map(pbr.and_then(|p| p.get("metallicRoughnessTexture")), "metallic-roughness maps");
+                    let uv_xf = kept_xf.unwrap_or_else(|| texture_transform(None));
                     let slot = out.materials.len() as u16;
                     out.materials.push(Material {
                         name,
@@ -1396,6 +1405,9 @@ pub(crate) fn read_glb_geometry(
                         double_sided,
                         base_color_tex,
                         emissive_tex,
+                        normal_tex,
+                        metallic_roughness_tex,
+                        occlusion_tex,
                     });
                     mat_map.insert(mi, (slot, uv_xf));
                     Some((slot, uv_xf))

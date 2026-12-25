@@ -169,6 +169,15 @@ pub struct Material {
     /// glTF `emissiveTexture`, sampled with the faces' `uvs` (`TEXCOORD_0`).
     #[serde(skip)]
     pub emissive_tex: Option<Texture>,
+    /// glTF `normalTexture` (tangent space, +Y up), sampled with the faces' `uvs`.
+    #[serde(skip)]
+    pub normal_tex: Option<Texture>,
+    /// glTF `metallicRoughnessTexture` (G roughness, B metallic), multiplied by the factors above.
+    #[serde(skip)]
+    pub metallic_roughness_tex: Option<Texture>,
+    /// glTF `occlusionTexture` (R), often the same image as `metallic_roughness_tex`.
+    #[serde(skip)]
+    pub occlusion_tex: Option<Texture>,
 }
 
 impl Default for Material {
@@ -185,6 +194,9 @@ impl Default for Material {
             double_sided: false,
             base_color_tex: None,
             emissive_tex: None,
+            normal_tex: None,
+            metallic_roughness_tex: None,
+            occlusion_tex: None,
         }
     }
 }
@@ -479,6 +491,18 @@ impl DecalAnchor {
 }
 
 impl Material {
+    /// The images the material samples, in a fixed order: base colour, emissive, normal,
+    /// metallic-roughness, occlusion.
+    pub fn images(&self) -> [Option<&Texture>; 5] {
+        [
+            self.base_color_tex.as_ref(),
+            self.emissive_tex.as_ref(),
+            self.normal_tex.as_ref(),
+            self.metallic_roughness_tex.as_ref(),
+            self.occlusion_tex.as_ref(),
+        ]
+    }
+
     /// True when the material uses alpha blending (`color[3] < 1.0`).
     #[inline]
     pub fn is_alpha_blended(&self) -> bool {
