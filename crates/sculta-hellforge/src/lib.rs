@@ -1,0 +1,15 @@
+//! HellForge export: moving parts as rigid meshes under the exact joints of an existing skeleton.
+//!
+//! The ordinary rigged export writes a skinned mesh and builds joints from `bone(...)`, so a joint
+//! has a place but no turn or scale of its own. Game animations need the joints as they are. Here
+//! they come from a file, and the script only says which part follows which joint.
+//!
+//! See `docs/hellforge.md`.
+
+mod export;
+mod glb;
+mod math;
+mod skeleton;
+
+pub use export::{export, Export, MeshReport, Moved, Options, Report};
+pub use skeleton::{Axes, Joint, Skeleton};

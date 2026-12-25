@@ -1,0 +1,52 @@
+//! The `sculta-hellforge` program.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const SKELETON: &str = r#"{"nodes":[{"name":"root","children":[1]},{"name":"boss","translation":[0,0,0.05]}]}"#;
+const MODEL: &str = "units(\"m\")\nhull = box(0.1, 0.1, 0.1)\nbone(\"boss\", \"\", (0, 0, 0.05), (0, 0, 0.1))\nbind(\"hull\", \"boss\")\n";
+
+fn hellforge(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sculta-hellforge")).args(args).output().expect("run sculta-hellforge")
+}
+
+/// A folder of its own per test, with the script and the skeleton in it.
+fn folder(test: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+    std::fs::create_dir_all(&dir).expect("test folder");
+    std::fs::write(dir.join("gun.sculta"), MODEL).expect("script");
+    std::fs::write(dir.join("joints.gltf"), SKELETON).expect("skeleton");
+    dir
+}
+
+#[test]
+fn export_writes_the_model_and_prints_a_report() {
+    let dir = folder("export");
+    let at = |f: &str| dir.join(f).display().to_string();
+    let args = ["export", &at("gun.sculta"), "--skeleton", &at("joints.gltf"), "--out", &at("gun.glb"), "--body", "boss", "--atlas-size", "64"];
+    let out = hellforge(&args);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+    assert_eq!(report["joints"], 2);
+    assert_eq!(report["meshes"][0]["node"], "body");
+    assert_eq!(report["meshes"][0]["triangles"], 12);
+    assert!(std::fs::read(dir.join("gun.glb")).expect("model").starts_with(b"glTF"));
+}
+
+#[test]
+fn joints_prints_bone_lines() {
+    let dir = folder("joints");
+    let out = hellforge(&["joints", &dir.join("joints.gltf").display().to_string()]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("bone(\"boss\", \"root\", (0, 0, 0.05), (0, 0, 0.07))"));
+}
+
+#[test]
+fn wrong_use_exits_with_2_and_a_failed_export_with_1() {
+    for args in [&[][..], &["export"], &["joints", "a", "--axes", "x-up"], &["export", "a", "--colour"], &["joints", "a", "--body"]] {
+        assert_eq!(hellforge(args).status.code(), Some(2), "{args:?}");
+    }
+    let out = hellforge(&["joints", "no-such-file.gltf"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no-such-file.gltf"));
+}
