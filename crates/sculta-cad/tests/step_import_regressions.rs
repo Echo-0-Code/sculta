@@ -654,7 +654,36 @@ fn issue_358_analytic_step_seam_free_ref_dir_and_sliver_fallback() {
         );
     }
 
-    // 2. Three equal-radius crossing cylinders (#358): exports valid STEP with verified edges.
+    // 2. 45-degree bent flange (#358): exports valid STEP with zero NaN/degenerate faces and
+    //    re-imports watertight with matching volume.
+    let mut s_flange = Scene::new();
+    eval_script(
+        &mut s_flange,
+        Dialect::Pipe,
+        r#"
+units("mm")
+_base = box(80, 33.561, 1.5, z0=0) | move(40, 18.023, 0)
+_front = extrude2d([(-0.02, 0), (0, 0), (0.392, 0.026), (0.776, 0.102), (1.148, 0.228), (1.5, 0.402), (1.826, 0.62), (2.121, 0.879), (11.849, 10.607), (10.789, 11.667), (1.061, 1.939), (0.913, 1.81), (0.75, 1.701), (0.574, 1.614), (0.388, 1.551), (0.196, 1.513), (0, 1.5), (-0.02, 1.5)], -80, 0) | rot(90, 0, 0) | rot(0, 0, 270) | move(0, 1.243, 0)
+part = _base | add(_front)
+"#,
+    )
+    .expect("eval 45-deg flange");
+    let step_flange = s_flange.export_scene_bytes("step").expect("export flange STEP");
+    let imp_flange = import_step_bytes(&step_flange).expect("import flange STEP");
+    assert!(
+        imp_flange.is_watertight(),
+        "45-deg flange STEP must round-trip watertight: skipped={:?} open={:?}",
+        imp_flange.skipped_faces,
+        imp_flange.open_parts,
+    );
+    let v_orig = s_flange.get_part("part").unwrap().signed_volume();
+    let v_imp = imp_flange.scene.get_part("part").unwrap().signed_volume();
+    assert!(
+        (v_imp - v_orig).abs() < 1.0,
+        "45-deg flange volume mismatch: orig={v_orig:.2}, imp={v_imp:.2}"
+    );
+
+    // 3. Three equal-radius crossing cylinders (#358): exports valid STEP with verified edges.
     let mut s_cross = Scene::new();
     eval_script(
         &mut s_cross,
