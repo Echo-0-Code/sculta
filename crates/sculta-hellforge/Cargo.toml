@@ -1,0 +1,16 @@
+[package]
+name = "sculta-hellforge"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Opt-in exporter for HellForge models: moving parts as rigid meshes under the exact joints of an existing skeleton, with the three UV sets and one material the game reads"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+sculta-core = { path = "../sculta-core" }
+sculta-lang = { path = "../sculta-lang" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
