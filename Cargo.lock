@@ -273,6 +273,7 @@ name = "sculta-core"
 version = "0.4.6"
 dependencies = [
  "image",
+ "sculta-texture",
  "serde",
  "serde_json",
  "smallvec",

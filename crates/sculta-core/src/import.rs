@@ -1408,6 +1408,7 @@ pub(crate) fn read_glb_geometry(
                         normal_tex,
                         metallic_roughness_tex,
                         occlusion_tex,
+                        tile: None,
                     });
                     mat_map.insert(mi, (slot, uv_xf));
                     Some((slot, uv_xf))

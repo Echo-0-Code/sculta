@@ -1,4 +1,33 @@
-# Tiling textures from text recipes
+# Textures
+
+## On a part
+
+```python
+wall = box(3, 0.2, 2) | mat("brick", texture="brick.tcgraph", tile=1.5)
+sign = box(1, 0.05, 1, at=(0, -0.2, 1.4)) | mat("sign", texture="maps/sign", tile=1)
+```
+
+```sh
+sculta eval --scene --out wall.glb wall.sculta
+```
+
+| `mat()` argument | Meaning |
+| --- | --- |
+| `texture` | A `.tcgraph` recipe (below), a folder with `*basecolor.png`, `*normal.png` and `*orm.png` (any of the three), or one PNG or JPEG for the colour. Paths are found the way `load()` finds them |
+| `tile` | Width of one repeat in the scene's unit. Default: 1 m |
+| `texture_size` | Width in pixels a recipe is made at. Default: the recipe's own |
+| `seed` | Another surface of the same recipe |
+
+- Faces without UVs get them from their position, flat along whichever axis they face, so textures are upright on walls and line up between parts. Faces that have UVs (from `unwrap`, `uv_project` or a loaded model) keep them unless `tile` is given.
+- On round sides that projection shows steps where the axis changes. Use `uv_project(project="cylinder")` there.
+- The images are multiplied by `color`, `metallic` and `roughness`. With a texture those start at 1, so `color=` tints and nothing is dimmed by default.
+- A colour image with an alpha channel is cut out where alpha is under 0.5.
+- However many parts use an image, a `.glb` holds it once. `--external-textures`, on `sculta eval` and `sculta-gamedev compile`, saves the images beside the `.glb` instead, so models in one folder that share a texture share its file. Godot imports such files as 2D images at first: open the scene once in the editor, or turn on Mipmaps in their import settings, or they shimmer from afar.
+- Images are as large as the recipe says, often 1024 pixels. `texture_size=512` is a quarter of the download.
+- `sculta render` shows the plain material colour. To see the images, use [`sculta shot`](shot.md) on the `.glb`; normal and roughness maps need its `photoreal` setting.
+- The WebAssembly build and the HTTP server read attached images, but not recipes.
+
+## Recipes from the command line
 
 `sculta-texture` turns a text file into a set of tiling PBR maps. It needs no window, GPU or other program, and the same recipe, size and seed give the same bytes on any number of threads.
 
@@ -9,7 +38,7 @@ sculta-texture cook examples/textures/brick.tcgraph --out brick
 sculta-gamedev compile wall.sculta --out wall.glb --box-uv 2 --texture brick=brick
 ```
 
-The second command puts the maps on every part with `mat("brick")`, repeating every 2 m. Use one folder per material: `--texture` stops when a folder holds two sets.
+The last command puts the maps on every part with `mat("brick")`, repeating every 2 m. Use one folder per material: `--texture` stops when a folder holds two sets.
 
 | File | Recipe output | Contents |
 | --- | --- | --- |

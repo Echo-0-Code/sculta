@@ -58,6 +58,16 @@ impl Use {
 pub struct Recipe {
     graph: Graph,
     dir: PathBuf,
+    access: Access,
+}
+
+/// Which files a recipe may open besides itself.
+#[derive(Debug, Clone, Default)]
+pub enum Access {
+    #[default]
+    Anywhere,
+    /// Only images and fonts inside these folders, and no linked recipes. With no folder: nothing.
+    Within(Vec<PathBuf>),
 }
 
 /// The PNG files of one cooked recipe. A map whose outputs the recipe lacks is `None`.
@@ -78,21 +88,31 @@ pub struct Maps {
 }
 
 /// Files a recipe names are found from the recipe's folder, not from wherever the cook was started.
-struct RecipeFolder(PathBuf);
+struct RecipeFolder(PathBuf, Access);
 
 impl RecipeFolder {
-    fn path(&self, path: &str) -> PathBuf {
-        self.0.join(path.replace('\\', "/"))
+    fn path(&self, path: &str) -> Result<PathBuf, String> {
+        let file = self.0.join(path.replace('\\', "/"));
+        let Access::Within(roots) = &self.1 else {
+            return Ok(file);
+        };
+        let real = file.canonicalize().map_err(|e| e.to_string())?;
+        let inside = |root: &PathBuf| root.canonicalize().is_ok_and(|root| real.starts_with(root));
+        if roots.iter().any(inside) {
+            Ok(real)
+        } else {
+            Err(format!("'{path}' is outside the allowed folders"))
+        }
     }
 }
 
 impl FileSource for RecipeFolder {
     fn read(&self, path: &str) -> Result<Vec<u8>, String> {
-        std::fs::read(self.path(path)).map_err(|e| e.to_string())
+        std::fs::read(self.path(path)?).map_err(|e| e.to_string())
     }
 
     fn stamp(&self, path: &str) -> Option<(u64, u64)> {
-        Files::disk().stamp(self.path(path).to_str()?)
+        Files::disk().stamp(self.path(path).ok()?.to_str()?)
     }
 }
 
@@ -105,9 +125,30 @@ impl Recipe {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Whether the recipe's text alone decides the result: it opens no other file.
+    pub fn is_self_contained(&self) -> bool {
+        fn plain(g: &Graph) -> bool {
+            g.links.is_empty()
+                && g.nodes.values().all(|n| !n.strs.contains_key("file") && !n.strs.contains_key("font"))
+                && g.subgraphs.values().all(plain)
+        }
+        plain(&self.graph)
+    }
+
     /// Parses recipe text whose files and links are relative to `dir`.
     pub fn parse(text: &str, dir: &Path) -> Result<Self, String> {
+        Self::parse_with(text, dir, Access::Anywhere)
+    }
+
+    /// Like [`Self::parse`], for recipes that may not open every file.
+    pub fn parse_with(text: &str, dir: &Path, access: Access) -> Result<Self, String> {
+        fn links(g: &Graph) -> bool {
+            !g.links.is_empty() || g.subgraphs.values().any(links)
+        }
         let mut graph = Graph::parse_unchecked(text).map_err(|e| e.to_string())?;
+        if matches!(access, Access::Within(_)) && links(&graph) {
+            return Err("linked recipes are not available when file access is limited".to_string());
+        }
         let broken = graph.resolve_links(dir);
         if !broken.is_empty() {
             return Err(broken.join("; "));
@@ -116,6 +157,7 @@ impl Recipe {
         Ok(Self {
             graph,
             dir: dir.to_path_buf(),
+            access,
         })
     }
 
@@ -160,7 +202,7 @@ impl Recipe {
         graph.keep_outputs(&wanted.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>())?;
 
         let context = EvalContext {
-            files: Files(Arc::new(RecipeFolder(self.dir.clone()))),
+            files: Files(Arc::new(RecipeFolder(self.dir.clone(), self.access.clone()))),
             ..EvalContext::default()
         };
         let images = graph

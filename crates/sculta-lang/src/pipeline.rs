@@ -1198,6 +1198,10 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "transmission",
             "ior",
             "double_sided",
+            "texture",
+            "tile",
+            "texture_size",
+            "seed",
             "faces",
             "tag",
         ],
@@ -1326,6 +1330,48 @@ fn is_inplace_refinement_op(name: &str) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    /// The images of `mat(..., texture=, tile=, texture_size=, seed=)`. What the images hold is
+    /// multiplied by the material's colour, metallic and roughness, so those become 1 unless given.
+    fn texture_mat(&mut self, mat: &mut sculta_core::Material, pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<(), String> {
+        let whole = |key: &str| -> Result<Option<u32>, String> {
+            let Some(v) = kw.get(key) else { return Ok(None) };
+            let n = v.as_num(ctx)?;
+            if n.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&n) {
+                return Err(format!("{ctx}: {key}={n} must be a whole number, 0 or more"));
+            }
+            Ok(Some(n as u32))
+        };
+        let Some(source) = kw.get("texture").map(|v| v.as_str(ctx)).transpose()? else {
+            if let Some(key) = ["tile", "texture_size", "seed"].into_iter().find(|k| kw.contains_key(*k)) {
+                return Err(format!("{ctx}: {key}= needs texture="));
+            }
+            return Ok(());
+        };
+        let what = sculta_core::map_files::TextureUse {
+            source,
+            tile: kw.get("tile").map(|v| v.as_num(ctx)).transpose()?,
+            size: whole("texture_size")?.map(|n| n as usize),
+            seed: whole("seed")?.unwrap_or(0),
+        };
+        let notes = self.scene.texture_material(mat, &what).map_err(|e| format!("{ctx}: {e}"))?;
+        for note in notes {
+            self.scene.push_warning(format!("{ctx}: {note}"));
+        }
+        let given = |keys: &[&str], at: usize| pos.len() > at || keys.iter().any(|k| kw.contains_key(*k));
+        if mat.base_color_tex.is_some() && !given(&["color"], 1) {
+            mat.color = [1.0, 1.0, 1.0, mat.color[3]];
+        }
+        if mat.metallic_roughness_tex.is_some() {
+            if !given(&["metallic", "m"], 2) {
+                mat.metallic = 1.0;
+            }
+            if !given(&["roughness", "r"], 3) {
+                mat.roughness = 1.0;
+            }
+        }
+        Ok(())
+    }
+
     fn enter(&mut self) -> Result<(), String> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
@@ -5199,7 +5245,7 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("tag"))
                     .map(|v| v.as_str(&ctx))
                     .transpose()?;
-                let mat = sculta_core::Material {
+                let mut mat = sculta_core::Material {
                     name: mname,
                     color: rgba,
                     metallic: metallic.clamp(0.0, 1.0),
@@ -5211,6 +5257,7 @@ impl<'a> Parser<'a> {
                     double_sided,
                     ..Default::default()
                 };
+                self.texture_mat(&mut mat, &pos, &kw, &ctx)?;
                 if (pos.len() == 1 || (pos.is_empty() && kw.contains_key("name")))
                     && kw
                         .keys()
@@ -5225,7 +5272,15 @@ impl<'a> Parser<'a> {
                             other_owner: None,
                         });
                 }
+                // `tile=` asks for this size, whatever UVs the faces had.
+                let retiled = kw.contains_key("tile").then(|| mat.clone());
                 mesh.assign_material(mat, tag_filter);
+                if let Some(id) = retiled.and_then(|mat| mesh.materials.iter().position(|m| *m == mat)) {
+                    for f in mesh.faces.iter_mut().filter(|f| usize::from(f.mat_id) == id) {
+                        f.uvs.clear();
+                    }
+                }
+                sculta_core::uv_place::fill_tiled_uvs(&mut mesh);
                 Ok(mesh)
             }
             "color" => {

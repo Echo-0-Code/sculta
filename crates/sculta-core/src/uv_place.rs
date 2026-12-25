@@ -76,6 +76,34 @@ fn plane(n: Vec3) -> (Vec3, Vec3) {
     (right, n.cross(right))
 }
 
+/// Give faces whose material has a `tile` size UVs that repeat its images at that size: each face
+/// flat along whichever axis it faces, upright on walls. Faces that have UVs keep them.
+/// Returns whether any face changed.
+pub fn fill_tiled_uvs(mesh: &mut PolyMesh) -> bool {
+    if mesh.materials.iter().all(|m| m.tile.is_none()) {
+        return false;
+    }
+    let mut changed = false;
+    for f in 0..mesh.faces.len() {
+        let face = &mesh.faces[f];
+        let Some([across, up_by]) = mesh.materials.get(face.mat_id as usize).and_then(|m| m.tile) else {
+            continue;
+        };
+        if face.uvs.len() == face.verts.len() {
+            continue;
+        }
+        let (right, up) = plane(dominant(mesh.face_normal(f)));
+        let uvs = face.verts.iter().map(|&v| {
+            let p = mesh.verts[v];
+            [(p.dot(right) / across) as f32, (p.dot(up) / up_by) as f32]
+        });
+        let uvs = uvs.collect();
+        mesh.faces[f].uvs = uvs;
+        changed = true;
+    }
+    changed
+}
+
 /// The ball a part was made from, if most of its area still lies on one, so cuts do not move the
 /// mapping; otherwise the middle of its bounding box.
 fn ball_centre(mesh: &PolyMesh) -> Vec3 {

@@ -14,5 +14,10 @@ sculta-core = { path = "../sculta-core" }
 sculta-lang = { path = "../sculta-lang" }
 serde_json = "1.0"
 
+[features]
+default = ["recipes"]
+# Cook the .tcgraph recipes named in `mat(texture=)`. Without it, Rust 1.82 is enough.
+recipes = ["sculta-core/recipes"]
+
 [lints]
 workspace = true

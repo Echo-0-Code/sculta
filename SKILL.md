@@ -129,6 +129,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
 - **Materials, State & Spatial Queries:**
   - `mat("name", color=(r,g,b[,a]), metallic=0.0, roughness=0.5, alpha=1.0, emissive=(r,g,b), emissive_strength=1.0, transmission=0.0, ior=1.5, double_sided=false, faces=)` | `color(r,g,b[,a], alpha=)`
+    - `mat("brick", texture="brick.tcgraph", tile=1.5)` covers faces with repeating PBR images, 1.5 units a repeat (default 1 m). `texture=` is a `.tcgraph` recipe, a folder of `*basecolor.png`/`*normal.png`/`*orm.png`, or one PNG/JPEG. Parts need no `unwrap`. `sculta render` shows the plain colour; export a `.glb` and use `sculta shot` to see the images. See `docs/textures.md`.
     - `mat("wood")` creates a default grey material. Repeat the original arguments to reuse its appearance. Sculta warns if both definitions remain on scene faces.
     - Two definitions under one name keep that name on export (valid glTF, but Blender renames the second `name.001`). For a colour palette, pass or build a distinct name per colour: `def book(c, n) = box(1,1,1) | mat("book_" + n, color=c)` — `+` joins strings and numbers (`"tile_" + i` → `tile_0`).
     - Colors are display **sRGB** (`0..1`; values outside are clamped with a warning, so divide 0-255 by 255) and automatically converted to linear RGB in glTF `.glb` export (matching Sculta's PNG preview).
