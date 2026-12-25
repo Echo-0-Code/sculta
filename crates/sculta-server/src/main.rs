@@ -534,12 +534,22 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
             return;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            if key == "content-length" && headers.contains_key(&key) {
+                HttpResponse::json(400, "Bad Request", json!({ "error": "duplicate Content-Length header" })).write_to(&mut stream);
+                return;
+            }
+            headers.insert(key, v.trim().to_string());
         }
         if headers.len() > 64 {
             HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" })).write_to(&mut stream);
             return;
         }
+    }
+
+    if headers.contains_key("transfer-encoding") && headers.contains_key("content-length") {
+        HttpResponse::json(400, "Bad Request", json!({ "error": "conflicting Transfer-Encoding and Content-Length headers" })).write_to(&mut stream);
+        return;
     }
 
     if headers
@@ -553,8 +563,9 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     let content_len: usize = match headers.get("content-length") {
         None => 0,
         Some(raw) => match raw.parse::<usize>() {
-            Ok(n) => n,
-            Err(_) => {
+            // `parse` alone also accepts a leading `+`.
+            Ok(n) if raw.bytes().all(|b| b.is_ascii_digit()) => n,
+            _ => {
                 HttpResponse::json(400, "Bad Request", json!({ "error": "invalid Content-Length header" }))
                     .write_to(&mut stream);
                 return;
@@ -818,6 +829,28 @@ mod tests {
         let stl = export_mesh_bytes(&make_box(10.0, 20.0, 30.0, 1), "stl").unwrap();
         let size = process("stl", &stl, "stl", "mm");
         assert!(close(size, Vec3::new(10.0, 20.0, 30.0)), "{size:?}");
+    }
+
+    #[test]
+    fn handle_connection_rejects_ambiguous_body_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"code":"p = box(1,1,1)"}"#;
+        let n = body.len();
+        for headers in [
+            format!("Content-Length: 2\r\nContent-Length: {n}\r\n"),
+            format!("Content-Length: +{n}\r\n"),
+            format!("Transfer-Encoding: gzip\r\nContent-Length: {n}\r\n"),
+        ] {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let request = format!("POST /v1/eval HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n{body}");
+            client.write_all(request.as_bytes()).unwrap();
+            handle_connection(listener.accept().unwrap().0, 2);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{headers:?}: {response}");
+        }
     }
 
     #[test]
