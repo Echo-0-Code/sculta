@@ -77,10 +77,12 @@ To ease a whole track, write `{"ease": "smooth", "keys": [...]}`; that sets ever
 | Field | Meaning |
 |---|---|
 | `world.color` / `world.image` | sRGB colour, or an equirectangular PNG (Z up), times `strength`. Baked once into a cube map. A keyed `color` tints the baked sky each frame by its ratio to the first frame's colour (and the default ambient with it), so a sky can run from dawn to dusk. |
+| `world.image` as `.hdr` | A Radiance HDR panorama keeps its full brightness, sun included. |
+| `world.daylight` | A clear sky worked out from the sun's place, with that sun as a light: `elevation` and `azimuth` in degrees (from +X towards +Y), `strength` (5, the sun's irradiance above the air), `dust` (1 is a clear day, 5 a hazy one), `ground` (linear colour below the horizon) and `"sun": false` for the sky alone. Low suns turn red by themselves. Works in every style; not together with `image`. |
 | `world.nebula[]` | Fractal-noise clouds added over it: linear `color` faded in across `ramp`. |
 | `world.stars` | `count` point stars, splatted sub-pixel each frame so they do not flicker. |
 | `world.ambient` | Linear ambient light, constant or keyed; defaults to the world's average colour. |
-| `lights[]` | `sun` (`rot` as Blender XYZ Euler degrees shining down local -Z, or `dir`; `energy` is irradiance like Blender's Strength) or `point` (`pos`, optional `group`; `energy` in W). Suns cast PCF shadow-mapped shadows unless `"shadow": false`. `rot`, `dir`, `color` and `energy` may all be keyed (a moving sun, a reddening dusk). A sun needs exactly one of `rot` or `dir`, a point light needs `pos`, a spot needs `pos` and one of `rot` or `dir`, and `angle` and `blend` apply to spots only (`Shot::validate`). |
+| `lights[]` | `sun` (`rot` as Blender XYZ Euler degrees shining down local -Z, or `dir`; `energy` is irradiance like Blender's Strength) or `point` (`pos`, optional `group`; `energy` in W). Suns cast PCF shadow-mapped shadows unless `"shadow": false`. `rot`, `dir`, `color` and `energy` may all be keyed (a moving sun, a reddening dusk). A sun needs exactly one of `rot` or `dir`, a point light needs `pos`, a spot needs `pos` and one of `rot` or `dir`, `blend` applies to spots only and `angle` to spots and, in the [photoreal style](#photoreal-style), suns (`Shot::validate`). |
 | `lights[]` spot | `"type": "spot"`: a point light (`pos`, `energy` in W, optional `group`) that shines only within a cone aimed by `rot` (down local -Z, like a sun) or `dir`. `angle` is the full cone in degrees (Blender's Spot Size, default 45) and `blend` the share of it over which the rim softens (Blender's Blend, default 0.15); both may be keyed. With a `group` the aim turns with it, so a torch can be carried. Spots cast shadows from a perspective map over their cone (`"shadow": false` turns it off). With `fog.glow`, a spot shows as a beam: the same scattering as a point light's halo, but only inside the cone and shadowed by its map, so a pillar in the beam leaves a dark shaft. |
 | `lights[].range` | Point and spot lights: metres beyond which the light fades smoothly to nothing (`(1 - (d/range)^4)^2`, as game engines do), constant or keyed. None by default (Blender's behaviour). |
 | `lights[].shadow` | Suns and spots cast shadows unless `false`. Point lights cast them only with `true`, from a cube of six perspective maps (about 15 % more frame time per lamp on the Marauders intro). |
@@ -103,7 +105,7 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 | `models[].textures` | PBR maps for the model's materials: `dir/pattern` with `{mat}` and `{channel}` (default `mesh_{mat}_{channel}.png`, TextureCraft's export names). `baseColor` (sRGB), `roughness`, `metallic` and `normal` (tangent space, +Y up) are read; `ambientOcclusion` too with `"ao": true`, and `emissive` with `"emissive": true` (see below). Sampled through the faces' UVs (`unwrap()`), with mip maps picked by distance. |
 | `models[].textures.emissive` | `true` reads `{channel}` = `emissive` (sRGB) as the glow of each material that has one, with or without a `baseColor` map. Off by default, so a `textures` folder that already holds such a file renders as before. The image, not the material's emissive colour, gives the colour (and replaces an image inside the `.glb`), times the material's emissive strength; `materials.NAME.emissive_strength` overrides that strength, and `materials.NAME.emissive` replaces the image. A `.glb` from `mat()` keeps a strength only if the material also has an `emissive` colour, so set it in the shot otherwise. A strength above 1 makes white texels bloom at the default `threshold`. `--changed` re-renders when the image changes. |
 | `texture_filter` | `"linear"` (the default) smooths textures; `"nearest"` shows every texel as a hard-edged square, for pixel art, like nearest filtering without mipmaps in Godot. It applies to every texture in the shot, embedded or from a folder. Mip maps are not used, so a texture seen from far away can shimmer: raise `samples`. `--nearest` sets it without editing the shot file. |
-| `materials.NAME` | Overrides `color`, `roughness`, `metallic` for every material of that name. `color` may be keyed (leaves from green to autumn). |
+| `materials.NAME` | Overrides `color`, `roughness`, `metallic` (and, for the [photoreal style](#photoreal-style), `transmission` and `ior`) for every material of that name. `color` may be keyed (leaves from green to autumn). |
 | `materials.NAME.alpha_mode` | How the base colour image's alpha is used, embedded or from a `textures` folder; by default the `.glb` material's `alphaMode`, else `"opaque"` (alpha ignored). `"mask"` cuts holes where it is below `alpha_cutoff` (default the file's `alphaCutoff`, else 0.5), and shadows take the same shape. `"blend"` mixes by it, drawn with the translucent materials; its shadow covers where it is at least half opaque. |
 | `materials.NAME.procedural` | Two-tone fractal-noise `colors` and a noise `bump`, over the part's bounds scaled to 0..1 (`"space": "object"`, like Blender's Generated coordinates) or per metre (`"world"`). `displace` subdivides the part twice and pushes it out by noise up to that many metres, with smooth normals. `"pattern": "bands"` swaps the noise colours for stripes along `axis` (`x`/`y`/`z`), bent by `distortion`, matching Blender's Wave texture in Bands mode (same `scale` and Distortion in object space), e.g. a gas giant: `{"pattern": "bands", "scale": 1.6, "distortion": 9, "bump": 0, "colors": [[0.3,0.16,0.08],[0.75,0.55,0.36]]}`. |
 | `"pattern": "cells"` | Voronoi cells, `scale` across the part (or per metre in `world` space), for cracked mud or dry lakebeds. Each cell is its own mix of `colors`, shaded by the noise; the borders are `crack` coloured (linear, default a quarter of the first colour) over `crack_width` of a cell (0.05), and sink by `crack_depth` (0.6) in the bump. About four times the cost of `noise`; `crack_depth: 0` saves most of it. Example: `{"pattern": "cells", "space": "world", "scale": 1.2, "colors": [[0.22,0.15,0.09],[0.36,0.26,0.16]], "crack": [0.03,0.02,0.015]}`. |
@@ -118,7 +120,7 @@ Surfaces use Lambert diffuse plus GGX specular from each material's colour, meta
 
 Shading runs in linear HDR. `bloom` adds glow around values above `threshold` from a blurred half-resolution
 pyramid (`levels`, `tint`). `view` is `standard` (clip) or `agx` (Blender's default view transform, optional
-`punchy` look); `exposure` is in stops, constant or keyed. Emissive materials (`emissive_strength` above 1) bloom.
+`punchy` look); `exposure` is in stops, constant or keyed. `white` is a white balance: the sRGB colour of light that should come out neutral, such as `[1, 0.94, 0.86]` for a low sun. Emissive materials (`emissive_strength` above 1) bloom.
 
 `flare` adds a lens flare from what is brighter than `threshold`: a horizontal, anamorphic-style streak and
 ghosts mirrored through the image centre. Every key is optional:
@@ -209,6 +211,58 @@ Affine mapping warps large faces far more than small ones. That is authentic, bu
 as PS1 games did, if the swimming is too much. Pixel-sized settings (`post.chromatic`, `grain_size`) count
 rendered pixels. Lighting is still per pixel: per-vertex and per-face lighting are not there yet.
 
+## Photoreal style
+
+![A white room lit only by the sun and sky through its window](assets/shot-photoreal.jpg)
+
+`"style": "photoreal"` in the shot file, or `--photoreal` on the command line, path traces the shot instead of
+rasterising it. Light then behaves as it does in a room: it bounces from wall to wall, takes on the colour of what it
+hits, comes in through windows, mirrors and bends in chrome and glass, and shows as shafts in dusty air. It is
+off by default and other shots are not touched. It cannot be combined with `ps1`.
+
+The picture above is `examples/white_room`:
+
+```bash
+sculta eval --strict --scene --out examples/white_room/room.glb examples/white_room/room.sculta
+sculta shot examples/white_room/day.json -o day_%04d.png            # add --draft for a quick look
+```
+
+```json
+"style": "photoreal",
+"world": {"daylight": {"elevation": 32, "azimuth": -2}},
+"photoreal": {"samples": 256, "bounces": 12,
+              "portals": [{"pos": [6.12, 3.5, 1.55], "size": [1.3, 2.1], "dir": [-1, 0, 0]}],
+              "haze": {"density": 0.1, "anisotropy": 0.4, "box": [[0, 0, 0], [6, 5, 3]]}}
+```
+
+| Key | Effect |
+|---|---|
+| `samples` | Paths per pixel (128). Noise halves with four times as many. `--draft` caps it at 16. |
+| `bounces` | How often light goes on after the first surface seen (8). 0 is light straight from the lamps and sky only; white rooms want 12 or more. |
+| `denoise` | Filter the noise that is left (`true`), guided by the surfaces so textures and edges stay sharp. |
+| `clamp` | Most light one path may bring by way of a bounce (10), which removes stray bright pixels and a little energy with them. 0 is no limit. |
+| `seed` | Another noise pattern (0). The same seed gives the same picture on any number of threads. |
+| `haze` | Air that scatters light. `density` is the share lost per metre, constant or keyed (0.02 is a clean room, 0.1 a dusty one); `color` the share of it scattered on (0.98); `anisotropy` from 0 (evenly) towards 1 (mostly forwards, so beams shine when looking towards the light; default 0.5); `box` two opposite corners (default: the whole scene). |
+| `portals[]` | A rectangle over each window: `pos` its middle, `size` [width, height], `dir` the way light comes in. They only tell the renderer where to look for the sky, which takes much of the noise out of a room; they do not change how bright it is. |
+
+What gives light:
+
+- **Sky**: `world.daylight`, a `.hdr` picture, or a plain colour. `world.ambient` and `ao` are ignored, as real bounces take their place.
+- **Lamps** in `lights[]`, in the same units as before. They have a size here, so shadows soften with distance: `angle` is a sun's disc in degrees (0.53) and `radius` a point or spot lamp's in metres (0.03). Lamps themselves are not visible. All cast shadows unless `"shadow": false`.
+- **Glowing surfaces**: anything `emissive` lights what is around it.
+
+Glass is `transmission` 1 with `ior` 1.5, from `mat()` or a material override. Model a pane or a vase as a closed
+solid. Sun and lamps shine straight through glass smoother than `roughness` 0.1, so a clear pane does not darken the
+room, but curved glass does not focus light into bright patterns (caustics).
+
+Good to know:
+
+- Colours should leave room for the light: real white paint is about 0.91 in sRGB, not 1.
+- Interiors are dark next to daylight. Raise `post.exposure`, use `"view": "agx"`, and set `post.white` to the colour of the light.
+- It is far slower than the rasteriser. The room above, 1280x720 with 256 paths and haze, takes HEROTIME on 4 cores.
+- Each frame is filtered by itself, so moving shots need more `samples` than stills to stay calm.
+- `stars`, `fog` and translucent sprites are laid over the finished picture; they are not lit by bounces.
+
 ## Speech
 
 Characters talk when the shot lists their lines:
@@ -264,9 +318,10 @@ sculta shot intro.json -o new/f_%04d.png --frames 130,240 --timings --compare ol
 | `"shading": "adaptive"` | The default. Every sub-frame still finds its own visible surface (edges and motion blur need that), but a spot's colour is reused once its first sub-frames agree, so most pixels are shaded four or five times instead of `samples` times. Spots are filed by where they sit in the frame's middle view, so moving textures slide rather than smear. Glints, shadow edges, side-on surfaces and parts that move more than a few pixels in the shutter go on being shaded every time. Within noise of `full` against a 64-sample render. |
 | `"shading": "full"` | Shade every sub-frame of every pixel: the exact, slower path. |
 | `--changed` | Keeps a key per frame in `f_keys.txt` beside the frames: the camera over the shutter, the lights, the look, and every part in view or within shadow range, with its mesh, materials and textures. Frames whose key is unchanged and whose file exists are skipped, so a stopped render resumes where it stopped. |
-| `--draft` | `samples` 2 and `shadows.size` at most 1024, without editing the shot file. |
+| `--draft` | `samples` 2 (photoreal: at most 16) and `shadows.size` at most 1024, without editing the shot file. |
 | `--nearest` | `"texture_filter": "nearest"` without editing the shot file. |
 | `--ps1` | `"style": "ps1"` without editing the shot file (see [PS1 style](#ps1-style)). |
+| `--photoreal` | `"style": "photoreal"` without editing the shot file (see [Photoreal style](#photoreal-style)). |
 | `--timings` | CPU time per stage (shadows, raster, ao, shade, stars, translucent, post, png), per frame and on average, with the share of samples shaded and the shadow-map memory. |
 | `--compare PATTERN` | After rendering, compare each frame with the same frame of `PATTERN`: PSNR, the worst pixel, and the share of pixels more than 4 levels off. |
 | `--threads N` | With fewer frames than threads, each frame is split into bands, so a single still uses every core. |

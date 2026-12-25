@@ -76,7 +76,7 @@ pub struct Shot {
     /// Lines that characters say: each moves mouth and jaw parts over time.
     #[serde(default)]
     pub speech: Vec<Speech>,
-    /// `ps1` for the PS1 look; load such a shot with [`crate::ps1::parse`] or [`crate::read_shot`].
+    /// `ps1` or `photoreal`; load such a shot with [`crate::parse_shot`] or [`crate::read_shot`].
     #[serde(default)]
     pub style: Option<String>,
     /// Settings of the PS1 look, used when `style` or `--ps1` turns it on.
@@ -85,6 +85,12 @@ pub struct Shot {
     /// The look as set up by [`crate::ps1::parse`].
     #[serde(skip)]
     pub retro: Option<crate::ps1::Retro>,
+    /// Settings of the photoreal look, used when `style` or `--photoreal` turns it on.
+    #[serde(default)]
+    pub photoreal: Option<crate::photoreal::Photoreal>,
+    /// The look as set up by [`crate::parse_shot`].
+    #[serde(skip)]
+    pub real: Option<crate::photoreal::Photoreal>,
 }
 
 /// A spoken line and the parts it moves.
@@ -189,7 +195,8 @@ pub struct World {
     /// the ratio of the colour at each frame to its colour on the first frame.
     #[serde(default)]
     pub color: Option<Track>,
-    /// An equirectangular PNG (Z up, +X at the centre column), relative to `root`.
+    /// An equirectangular image (Z up, +X at the centre column), relative to `root`: a PNG,
+    /// or a Radiance `.hdr`, whose sun and lamps keep their true brightness.
     #[serde(default)]
     pub image: Option<String>,
     /// Multiplies the colour or image.
@@ -204,6 +211,40 @@ pub struct World {
     /// following the `color` tint.
     #[serde(default)]
     pub ambient: Option<Track>,
+    /// A clear daylight sky, and the sun that goes with it.
+    #[serde(default)]
+    pub daylight: Option<Daylight>,
+}
+
+/// The sky for a height of the sun, scattered by air, dust and ozone, and that sun as a light.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Daylight {
+    /// Degrees of the sun above the horizon.
+    pub elevation: f32,
+    /// Degrees of the sun about Z, from +X towards +Y.
+    #[serde(default)]
+    pub azimuth: f32,
+    /// The sun's irradiance before the air takes its share; the sky scales with it.
+    #[serde(default = "five")]
+    pub strength: f32,
+    /// Dust in the air: 0 none, 1 a clear day, 5 a hazy one.
+    #[serde(default = "one")]
+    pub dust: f32,
+    /// Linear colour of the ground below the horizon.
+    #[serde(default = "ground")]
+    pub ground: V3,
+    /// Whether the sun shines, or only its sky.
+    #[serde(default = "yes")]
+    pub sun: bool,
+}
+
+fn five() -> f32 {
+    5.0
+}
+
+fn ground() -> V3 {
+    [0.2; 3]
 }
 
 fn one() -> f32 {
@@ -262,8 +303,13 @@ pub struct Light {
     #[serde(default)]
     pub dir: Option<Track>,
     /// Spot: full cone angle in degrees (Blender's Spot Size), constant or keyed.
+    /// Sun: degrees its disc spans, which softens shadows in the photoreal style
+    /// (Blender's Angle; default 0.53).
     #[serde(default)]
     pub angle: Option<Scalar>,
+    /// Point or spot: the lamp's radius in metres, which softens shadows in the photoreal style (0.03).
+    #[serde(default)]
+    pub radius: Option<Scalar>,
     /// Spot: share of the cone, 0..1, over which the edge softens (Blender's Blend).
     #[serde(default)]
     pub blend: Option<Scalar>,
@@ -502,6 +548,12 @@ pub struct MatOverride {
     pub metallic: Option<f32>,
     #[serde(default)]
     pub alpha: Option<f32>,
+    /// Glass, 0..1, in place of the model's (photoreal style).
+    #[serde(default)]
+    pub transmission: Option<f32>,
+    /// Index of refraction, in place of the model's (photoreal style).
+    #[serde(default)]
+    pub ior: Option<f32>,
     /// `"opaque"`, `"mask"` or `"blend"`: how the base colour image's alpha is
     /// used, in place of the model's `alphaMode`.
     #[serde(default)]
@@ -1125,8 +1177,8 @@ impl Shot {
         if !(1..=8192).contains(&self.width) || !(1..=8192).contains(&self.height) {
             return Err("width and height must each be in 1..=8192".into());
         }
-        if self.style.is_some() && self.retro.is_none() {
-            return Err("a shot with a style must be loaded with ps1::parse or read_shot".into());
+        if self.style.is_some() && self.retro.is_none() && self.real.is_none() {
+            return Err("a shot with a style must be loaded with parse_shot or read_shot".into());
         }
         if self.frames[1] < self.frames[0] {
             return Err("frames must be [first, last] with last >= first".into());
@@ -1147,6 +1199,9 @@ impl Shot {
         for (name, m) in &self.materials {
             if m.alpha_mode.as_deref().is_some_and(|v| !matches!(v, "opaque" | "mask" | "blend")) {
                 return Err(format!("material {name}: alpha_mode must be opaque|mask|blend"));
+            }
+            if m.transmission.is_some_and(|t| !(0.0..=1.0).contains(&t)) || m.ior.is_some_and(|i| !(1.0..=3.0).contains(&i)) {
+                return Err(format!("material {name}: transmission must be in 0..=1 and ior in 1..=3"));
             }
             if m.alpha_cutoff.is_some_and(|c| !(0.0..=1.0).contains(&c)) {
                 return Err(format!("material {name}: alpha_cutoff must be in 0..=1"));
@@ -1224,16 +1279,24 @@ impl Shot {
                 "spot" => return Err("a spot light needs pos and one of rot or dir".into()),
                 k => return Err(format!("unknown light type `{k}` (sun, point, spot)")),
             }
-            if l.kind != "spot" && (l.angle.is_some() || l.blend.is_some()) {
-                return Err("angle and blend are for spot lights".into());
+            if (l.kind == "point" && l.angle.is_some()) || (l.kind != "spot" && l.blend.is_some()) {
+                return Err("angle is for spot lights and suns, blend for spot lights".into());
             }
-            if l.kind == "sun" && l.range.is_some() {
-                return Err("range is for point and spot lights".into());
+            if l.kind == "sun" && (l.range.is_some() || l.radius.is_some()) {
+                return Err("range and radius are for point and spot lights".into());
             }
             if let Some(g) = &l.group {
                 if !self.groups.contains_key(g) {
                     return Err(format!("light: unknown group `{g}`"));
                 }
+            }
+        }
+        if let Some(d) = self.world.as_ref().and_then(|w| w.daylight.as_ref()) {
+            if !(-90.0..=90.0).contains(&d.elevation) || d.strength < 0.0 || !(0.0..=20.0).contains(&d.dust) {
+                return Err("world.daylight: elevation must be in -90..=90, strength 0 or more and dust in 0..=20".into());
+            }
+            if self.world.as_ref().is_some_and(|w| w.image.is_some()) {
+                return Err("world takes daylight or an image, not both".into());
             }
         }
         if !["linear", "nearest"].contains(&self.texture_filter.as_str()) {
@@ -1337,6 +1400,10 @@ pub struct Post {
     /// Stops of exposure, constant or keyed.
     #[serde(default = "zero")]
     pub exposure: Scalar,
+    /// White balance: the sRGB colour of light that should come out neutral, as a
+    /// photographer sets it for a warm lamp or a low sun.
+    #[serde(default)]
+    pub white: Option<V3>,
     #[serde(default)]
     pub bloom: Option<Bloom>,
     /// Darkening towards the corners: 0 (none) to 1 (black corners), constant or keyed.
@@ -1365,6 +1432,7 @@ impl Default for Post {
             view: view_standard(),
             look: look_none(),
             exposure: zero(),
+            white: None,
             bloom: None,
             flare: None,
             vignette: zero(),

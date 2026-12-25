@@ -2,7 +2,7 @@
 //! nebulae baked once into a cube map, plus stars splatted as points each frame.
 
 use crate::math::{add, dot, norm, scale, sub, V3};
-use crate::shot::World;
+use crate::shot::{Daylight, World};
 use crate::srgb_to_linear;
 use std::path::Path;
 
@@ -313,6 +313,107 @@ fn dir_face(d: V3) -> (usize, f32, f32) {
     }
 }
 
+/// A Radiance `.hdr` image, linear and unclipped.
+fn read_hdr(path: &Path) -> Result<Image, String> {
+    let img = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?.into_rgb32f();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    Ok(Image { w, h, px: img.pixels().map(|p| p.0.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 })).collect() })
+}
+
+/// Metres: the ground's and the top of the air's distance from the Earth's centre.
+const GROUND: f32 = 6_360_000.0;
+const TOP: f32 = 6_420_000.0;
+/// Per metre at sea level: scattering by air, by dust, and absorption by ozone.
+const AIR: V3 = [5.802e-6, 13.558e-6, 33.1e-6];
+const DUST: f32 = 4.0e-6;
+const OZONE: V3 = [0.650e-6, 1.881e-6, 0.085e-6];
+
+/// Air, dust and ozone at a height, each as a share of its densest.
+fn air_at(height: f32) -> V3 {
+    let h = height.max(0.0);
+    [(-h / 8000.0).exp(), (-h / 1200.0).exp(), (1.0 - (h - 25_000.0).abs() / 15_000.0).max(0.0)]
+}
+
+/// Metres along `d` from `p` (heights from the Earth's centre) to the sphere of radius `r` around it.
+fn to_shell(p: V3, d: V3, r: f32) -> Option<(f32, f32)> {
+    // In f64: these are planet-sized numbers.
+    let (p, d, r) = (p.map(f64::from), d.map(f64::from), f64::from(r));
+    let b: f64 = (0..3).map(|k| p[k] * d[k]).sum();
+    let c: f64 = (0..3).map(|k| p[k] * p[k]).sum::<f64>() - r * r;
+    let q = b * b - c;
+    (q >= 0.0).then(|| ((-b - q.sqrt()) as f32, (-b + q.sqrt()) as f32))
+}
+
+/// Light left after the way out of the atmosphere from `p` along `d`; none through the Earth.
+fn sun_left(p: V3, d: V3, dust: f32) -> V3 {
+    if to_shell(p, d, GROUND).is_some_and(|(a, _)| a > 0.0) {
+        return [0.0; 3];
+    }
+    let far = to_shell(p, d, TOP).map_or(0.0, |s| s.1);
+    const N: usize = 8;
+    let mut sum = [0.0; 3];
+    let mut from = 0.0;
+    for i in 1..=N {
+        // Short steps near the ground, where the air is.
+        let to = far * (i as f32 / N as f32).powi(2);
+        let at = add(p, scale(d, 0.5 * (from + to)));
+        sum = add(sum, scale(air_at(crate::math::len(at) - GROUND), to - from));
+        from = to;
+    }
+    left_after(sum, dust)
+}
+
+fn left_after(depth: V3, dust: f32) -> V3 {
+    [0, 1, 2].map(|k| (-(AIR[k] * depth[0] + DUST * 1.11 * dust * depth[1] + OZONE[k] * depth[2])).exp())
+}
+
+/// Daylight's sun: the unit vector towards it, and its light on the ground.
+pub(crate) fn daylight_sun(day: &Daylight) -> (V3, V3) {
+    let (se, ce) = day.elevation.to_radians().sin_cos();
+    let (sa, ca) = day.azimuth.to_radians().sin_cos();
+    let to = [ce * ca, ce * sa, se];
+    (to, scale(sun_left([0.0, 0.0, GROUND + 10.0], to, day.dust), day.strength))
+}
+
+/// A clear sky seen along `d`: sunlight scattered once by air and dust on the way to the
+/// eye, over a ground lit by the sun and an average sky.
+fn daylight(day: &Daylight, d: V3) -> V3 {
+    let (sun, on_ground) = daylight_sun(day);
+    // The horizon is a few texels soft, so it does not alias.
+    let below = crate::math::smoothstep(0.004, -0.004, d[2]);
+    let d = if d[2] < 0.0 { norm([d[0], d[1], 0.0]) } else { d };
+    let eye = [0.0, 0.0, GROUND + 10.0];
+    let far = to_shell(eye, d, TOP).map_or(0.0, |s| s.1);
+    let mu = crate::math::dot(d, sun);
+    let pi = std::f32::consts::PI;
+    let by_air = 3.0 / (16.0 * pi) * (1.0 + mu * mu);
+    // Cornette-Shanks, as dust throws light forwards.
+    let g = 0.8f32;
+    let by_dust = 3.0 / (8.0 * pi) * (1.0 - g * g) * (1.0 + mu * mu) / ((2.0 + g * g) * (1.0 + g * g - 2.0 * g * mu).powf(1.5));
+    const N: usize = 16;
+    let (mut col, mut depth, mut from) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
+    for i in 1..=N {
+        let to = far * (i as f32 / N as f32).powi(2);
+        let at = add(eye, scale(d, 0.5 * (from + to)));
+        let here = scale(air_at(crate::math::len(at) - GROUND), to - from);
+        let left = left_after(add(depth, scale(here, 0.5)), day.dust);
+        let lit = sun_left(at, sun, day.dust);
+        for k in 0..3 {
+            col[k] += left[k] * lit[k] * (AIR[k] * here[0] * by_air + DUST * day.dust * here[1] * by_dust);
+        }
+        depth = add(depth, here);
+        from = to;
+    }
+    let col = scale(col, day.strength);
+    if below <= 0.0 {
+        return col;
+    }
+    // The sky's own light on the ground is about a tenth of a high sun's, and bluer.
+    let sky = scale([0.6, 0.85, 1.3], 0.1 * day.strength * (sun[2] + 0.1).clamp(0.0, 1.0));
+    let ground = crate::math::mul(day.ground, scale(add(scale(on_ground, sun[2].max(0.0)), sky), 1.0 / pi));
+    crate::math::lerp(col, ground, below)
+}
+
 fn sample_equirect(img: &Image, d: V3) -> V3 {
     let u = 0.5 + d[1].atan2(d[0]) / std::f32::consts::TAU;
     let v = 0.5 - d[2].clamp(-1.0, 1.0).asin() / std::f32::consts::PI;
@@ -329,8 +430,9 @@ impl Sky {
     /// The sky as it is on frame `f0`; keyed `color` and `ambient` are applied per frame by the renderer.
     pub fn build(world: &World, fallback: V3, root: &Path, f0: f32) -> Result<Sky, String> {
         let base = world.color.as_ref().map_or(fallback, |c| c.at(f0).map(srgb_to_linear));
-        let img = world.image.as_ref().map(|p| read_png(&root.join(p), false)).transpose()?;
-        let mut sky = if img.is_none() && world.nebula.is_empty() {
+        let hdr = world.image.as_ref().is_some_and(|p| p.to_ascii_lowercase().ends_with(".hdr"));
+        let img = world.image.as_ref().map(|p| if hdr { read_hdr(&root.join(p)) } else { read_png(&root.join(p), false) }).transpose()?;
+        let mut sky = if img.is_none() && world.nebula.is_empty() && world.daylight.is_none() {
             Sky::flat(scale(base, world.strength))
         } else {
             let mut faces = vec![[0.0; 3]; 6 * FACE * FACE];
@@ -342,7 +444,18 @@ impl Sky {
                             let u = ((i % FACE) as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
                             let v = ((i / FACE) as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
                             let d = face_dir(face, u, v);
-                            let mut c = img.map_or(base, |im| sample_equirect(im, d));
+                            let mut c = match (img, &world.daylight) {
+                                (Some(im), _) if hdr => {
+                                    // Averaged over the texel, so a sun a few pixels wide keeps its light.
+                                    const N: usize = 4;
+                                    let step = |k: usize| ((k as f32 + 0.5) / N as f32 - 0.5) * 2.0 / FACE as f32;
+                                    let sum = (0..N * N).fold([0.0; 3], |s, k| add(s, sample_equirect(im, face_dir(face, u + step(k % N), v + step(k / N)))));
+                                    scale(sum, 1.0 / (N * N) as f32)
+                                }
+                                (Some(im), _) => sample_equirect(im, d),
+                                (None, Some(day)) => daylight(day, d),
+                                (None, None) => base,
+                            };
                             for n in &world.nebula {
                                 let f = fbm(scale(add(d, [1.7, 3.1, 0.3]), n.scale), n.octaves, n.seed);
                                 let t = ((f - n.ramp[0]) / (n.ramp[1] - n.ramp[0]).max(1e-4)).clamp(0.0, 1.0);
@@ -398,9 +511,113 @@ impl Sky {
     }
 }
 
+/// Cells along a cube face's side in [`Glow`].
+const CELLS: usize = 128;
+
+/// Picks directions by how bright the sky is there, for the photoreal style.
+pub(crate) struct Glow {
+    /// Per cell, the chance of picking it, and the running sum up to and including it.
+    share: Vec<f32>,
+    upto: Vec<f32>,
+}
+
+impl Glow {
+    /// `None` for a sky of one colour, or a black one: there is nothing to aim at.
+    pub fn new(sky: &Sky) -> Option<Glow> {
+        if sky.faces.len() == 1 {
+            return None;
+        }
+        const T: usize = FACE / CELLS;
+        let mut share: Vec<f32> = (0..6 * CELLS * CELLS)
+            .map(|i| {
+                let (face, x, y) = (i / (CELLS * CELLS), i % CELLS, i / CELLS % CELLS);
+                let sum: f32 = (0..T * T).map(|k| {
+                    let c = sky.faces[face * FACE * FACE + (y * T + k / T) * FACE + x * T + k % T];
+                    c[0] + c[1] + c[2]
+                }).sum();
+                let [u, v] = [x, y].map(|k| (k as f32 + 0.5) / CELLS as f32 * 2.0 - 1.0);
+                sum / widen(u, v)
+            })
+            .collect();
+        let total: f64 = share.iter().map(|&s| f64::from(s)).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        // A little everywhere, as colours blend between texels across cells.
+        let n = share.len() as f64;
+        let mut sum = 0.0f64;
+        let upto = share
+            .iter_mut()
+            .map(|s| {
+                *s = (0.98 * f64::from(*s) / total + 0.02 / n) as f32;
+                sum += f64::from(*s);
+                sum as f32
+            })
+            .collect();
+        Some(Glow { share, upto })
+    }
+
+    /// A direction for three random numbers, and its density per steradian.
+    pub fn pick(&self, cell: f32, at: [f32; 2]) -> (V3, f32) {
+        let i = self.upto.partition_point(|&s| s <= cell).min(self.share.len() - 1);
+        let u = ((i % CELLS) as f32 + at[0]) / CELLS as f32 * 2.0 - 1.0;
+        let v = ((i / CELLS % CELLS) as f32 + at[1]) / CELLS as f32 * 2.0 - 1.0;
+        (face_dir(i / (CELLS * CELLS), u, v), self.per_steradian(i, u, v))
+    }
+
+    pub fn density(&self, d: V3) -> f32 {
+        let (face, u, v) = dir_face(d);
+        let cell = |a: f32| (((a + 1.0) * 0.5 * CELLS as f32) as usize).min(CELLS - 1);
+        self.per_steradian((face * CELLS + cell(v)) * CELLS + cell(u), u, v)
+    }
+
+    fn per_steradian(&self, cell: usize, u: f32, v: f32) -> f32 {
+        self.share[cell] * (CELLS * CELLS) as f32 * 0.25 * widen(u, v)
+    }
+}
+
+/// Area on a cube face per steradian, at `u, v` in -1..1.
+fn widen(u: f32, v: f32) -> f32 {
+    (1.0 + u * u + v * v).powf(1.5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn day(elevation: f32) -> Daylight {
+        Daylight { elevation, azimuth: 0.0, strength: 5.0, dust: 1.0, ground: [0.2; 3], sun: true }
+    }
+
+    #[test]
+    fn a_clear_day_is_blue_overhead_and_its_low_sun_is_red() {
+        let zenith = daylight(&day(50.0), [0.0, 0.0, 1.0]);
+        assert!(zenith[2] > 1.5 * zenith[0] && zenith[0] > 0.0, "{zenith:?}");
+        let (high, low) = (daylight_sun(&day(60.0)).1, daylight_sun(&day(3.0)).1);
+        assert!(high[2] / high[0] > 0.7 && low[2] / low[0] < 0.3, "{high:?} {low:?}");
+        assert!(high.iter().all(|&c| c > 2.5 && c < 5.0));
+        assert_eq!(daylight_sun(&day(-5.0)).1, [0.0; 3]);
+    }
+
+    #[test]
+    fn aiming_at_the_sky_measures_the_light_in_it() {
+        let world: World = serde_json::from_str(r#"{"daylight": {"elevation": 30, "sun": false}}"#).expect("world");
+        let sky = Sky::build(&world, [0.0; 3], Path::new(""), 1.0).expect("sky");
+        let glow = Glow::new(&sky).expect("not flat");
+        // The sky's light by aimed directions, against an even grid over the sphere.
+        let (mut aimed, mut even, n) = (0.0f64, 0.0f64, 200usize);
+        for i in 0..n * n {
+            let [a, b] = [i % n, i / n].map(|k| (k as f32 + 0.5) / n as f32);
+            let (d, per) = glow.pick(a, [b, (b * 97.0).fract()]);
+            assert!((glow.density(d) / per - 1.0).abs() < 0.02, "{d:?}");
+            aimed += f64::from(sky.sample(d)[1] / per);
+            let (z, phi) = (2.0 * a - 1.0, std::f32::consts::TAU * b);
+            let s = (1.0 - z * z).sqrt();
+            even += f64::from(sky.sample([s * phi.cos(), s * phi.sin(), z])[1]) * 4.0 * std::f64::consts::PI;
+        }
+        assert!((aimed / even - 1.0).abs() < 0.02, "{aimed} {even}");
+        assert!(Glow::new(&Sky::flat([1.0; 3])).is_none());
+    }
 
     #[test]
     fn stepped_noise_matches_one_point_at_a_time() {

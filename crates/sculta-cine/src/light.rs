@@ -178,11 +178,21 @@ pub(crate) struct LightState {
     pub cone: Option<Cone>,
     pub range: f32,
     pub shadow: bool,
+    /// Half the angle a sun's disc spans in radians, or a lamp's radius in metres (photoreal style).
+    pub size: f32,
 }
 
-/// The shot's lights resolved at frame `f`.
+/// Degrees the sun's disc spans.
+const SUN_DISC: f32 = 0.53;
+
+fn half_disc(degrees: f32) -> f32 {
+    0.5 * degrees.clamp(0.0, 90.0).to_radians()
+}
+
+/// The shot's lights resolved at frame `f`, then daylight's sun.
 pub(crate) fn light_state(shot: &Shot, f: f32) -> Vec<LightState> {
-    shot.lights
+    let mut out: Vec<LightState> = shot
+        .lights
         .iter()
         .map(|l| {
             let rgb = scale(l.color.at(f), l.energy.at(f));
@@ -202,12 +212,20 @@ pub(crate) fn light_state(shot: &Shot, f: f32) -> Vec<LightState> {
                 let range = l.range.as_ref().map_or(0.0, |r| r.at(f).max(0.0));
                 let rgb = scale(rgb, 1.0 / (4.0 * std::f32::consts::PI));
                 let shadow = l.shadow.unwrap_or(cone.is_some()) && rgb != [0.0; 3];
-                return LightState { vec: p, point: true, rgb, cone, range, shadow };
+                let size = l.radius.as_ref().map_or(0.03, |r| r.at(f).max(0.0));
+                return LightState { vec: p, point: true, rgb, cone, range, shadow, size };
             }
             let along = along();
-            LightState { vec: scale(along, -1.0), point: false, rgb, cone: None, range: 0.0, shadow: l.shadow.unwrap_or(true) && rgb != [0.0; 3] }
+            LightState { vec: scale(along, -1.0), point: false, rgb, cone: None, range: 0.0, shadow: l.shadow.unwrap_or(true) && rgb != [0.0; 3], size: half_disc(l.angle.as_ref().map_or(SUN_DISC, |a| a.at(f))) }
         })
-        .collect()
+        .collect();
+    if let Some(d) = shot.world.as_ref().and_then(|w| w.daylight.as_ref()).filter(|d| d.sun) {
+        let (to, rgb) = crate::sky::daylight_sun(d);
+        if rgb != [0.0; 3] {
+            out.push(LightState { vec: to, point: false, rgb, cone: None, range: 0.0, shadow: true, size: half_disc(SUN_DISC) });
+        }
+    }
+    out
 }
 
 /// The shot's lights at frame `f`, with a shadow map per sun, set up on up to `threads` threads.

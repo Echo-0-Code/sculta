@@ -232,7 +232,14 @@ pub fn agx(c: V3, punchy: bool) -> V3 {
 /// Scene-linear to 8-bit sRGB through the shot's view transform.
 pub fn to_display(c: V3, post: &Post, exposure: f32) -> V3 {
     let e = 2f32.powf(exposure);
-    let c = c.map(|x| x * e);
+    let mut c = c.map(|x| x * e);
+    if let Some(white) = post.white {
+        let white = white.map(|x| crate::srgb_to_linear(x).max(1e-3));
+        let grey = 0.2126 * white[0] + 0.7152 * white[1] + 0.0722 * white[2];
+        for k in 0..3 {
+            c[k] *= grey / white[k];
+        }
+    }
     match post.view.as_str() {
         "agx" => agx(c, post.look == "punchy"),
         _ => c,

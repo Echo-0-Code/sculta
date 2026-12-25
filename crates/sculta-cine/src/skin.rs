@@ -613,6 +613,8 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             emissive_map,
             wear: None,
             alpha_mode: crate::AlphaMode::Opaque,
+            transmission: m["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().map_or(0.0, |t| t.clamp(0.0, 1.0) as f32),
+            ior: m["extensions"]["KHR_materials_ior"]["ior"].as_f64().map_or(1.5, |i| i.max(1.0) as f32),
         });
     }
     // Primitives without a material, or a model without any, get the default.
@@ -633,6 +635,8 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             emissive_map: None,
             wear: None,
             alpha_mode: crate::AlphaMode::Opaque,
+            transmission: 0.0,
+            ior: 1.5,
         });
     }
     let first = scene.posed.len();

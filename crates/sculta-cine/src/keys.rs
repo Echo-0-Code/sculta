@@ -96,6 +96,10 @@ fn global(r: &Renderer) -> u64 {
     if let Some(retro) = &s.retro {
         h.text(&format!("{retro:?}"));
     }
+    if let Some(real) = &s.real {
+        // Lamp sizes, too, which only this style reads.
+        h.text(&format!("{real:?} {:?}", s.lights));
+    }
     h.finish()
 }
 
@@ -151,7 +155,8 @@ impl Renderer<'_> {
                     (crate::math::dot(c, c) - along * along).max(0.0).sqrt() < shadow_radius + part.radius * x.scale
                 })
             };
-            if !seen && !casts && !(lamps && look.alpha[pi] >= 0.5) {
+            // Path traced, everything lights everything else.
+            if !seen && !casts && !(lamps && look.alpha[pi] >= 0.5) && shot.real.is_none() {
                 continue;
             }
             h.u64(pi as u64).u64(self.part_hash[pi]).floats(&[look.alpha[pi]]);
@@ -191,6 +196,9 @@ pub(crate) fn mat_hash(m: &crate::Mat) -> u64 {
     }
     if m.alpha_mode != crate::AlphaMode::Opaque {
         h.text(&format!("{:?}", m.alpha_mode));
+    }
+    if m.transmission > 0.0 || m.ior != 1.5 {
+        h.floats(&[m.transmission, m.ior]);
     }
     h.u64(m.maps.as_ref().map_or(0, |t| t.hash)).u64(m.emissive_map.as_ref().map_or(0, |e| e.1));
     h.finish()

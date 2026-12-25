@@ -5,13 +5,17 @@
 //! per pixel, the nearest triangle and its barycentrics, then shades what is
 //! visible, sharing colours between sub-frames (`reuse`). Frames render in
 //! parallel; with more threads than frames, each frame is split into bands.
+//! The photoreal style path traces the same scene instead (`path`).
 
 pub mod atmos;
 mod decal;
+mod denoise;
 pub mod light;
 pub mod keys;
 pub mod math;
 pub mod particles;
+mod path;
+pub mod photoreal;
 pub mod post;
 pub mod ps1;
 mod reuse;
@@ -21,6 +25,7 @@ pub mod speech;
 pub mod sky;
 pub mod tex;
 pub mod timing;
+mod trace;
 
 use math::{add, cross, dot, norm, scale, sub, Xform, V3};
 use sculta_core::mesh::PolyMesh;
@@ -49,6 +54,10 @@ pub struct Mat {
     pub fade: Option<shot::Fade>,
     pub wear: Option<shot::Wear>,
     pub alpha_mode: AlphaMode,
+    /// Share of light that goes through rather than being scattered back: glass (photoreal style).
+    pub transmission: f32,
+    /// Index of refraction (photoreal style).
+    pub ior: f32,
 }
 
 /// How a material uses its base colour image's alpha (glTF `alphaMode`).
@@ -216,6 +225,8 @@ impl Scene {
                 fade: None,
                 wear: None,
                 alpha_mode: AlphaMode::Opaque,
+                transmission: m.transmission.clamp(0.0, 1.0),
+                ior: m.ior.max(1.0),
             });
         }
         if mesh.materials.is_empty() {
@@ -234,6 +245,8 @@ impl Scene {
                 fade: None,
                 wear: None,
                 alpha_mode: AlphaMode::Opaque,
+                transmission: 0.0,
+                ior: 1.5,
             });
         }
         let nmat = mesh.materials.len().max(1) as u32;
@@ -511,6 +524,8 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
             if let Some(a) = o.alpha {
                 mat.alpha = a;
             }
+            mat.transmission = o.transmission.unwrap_or(mat.transmission);
+            mat.ior = o.ior.unwrap_or(mat.ior);
             if let Some(e) = o.emissive {
                 mat.emissive = scale(e, o.emissive_strength.unwrap_or(1.0));
                 mat.emissive_map = None;
@@ -1132,6 +1147,10 @@ impl<'a> Renderer<'a> {
     /// Render frame `f` into `t.rgb` (8-bit sRGB) on `threads` threads: `samples`
     /// jittered sub-frames spread over the shutter, averaged in HDR.
     fn render_into(&self, f: i32, threads: usize, t: &mut Canvas) -> Result<(), String> {
+        if let Some(real) = &self.shot.real {
+            self.trace_into(real, f, threads, t);
+            return Ok(());
+        }
         let frame = self.prepare(f, threads, t)?;
         let (w, h) = (t.w, t.h);
         let margin = if self.shot.ao.is_some() { atmos::reach_px(h).ceil() as usize + 2 } else { 0 };
@@ -1210,7 +1229,7 @@ impl<'a> Renderer<'a> {
             }
             self.shade(view, &mid, s, frame, t);
             t.time.lap(Stage::Shade, &mut clock);
-            self.splat_stars(view, frame, t);
+            self.splat_stars(view, &frame.stars, &frame.look, t);
             t.time.lap(Stage::Stars, &mut clock);
             self.translucent_pass(view, s, &frame.lights, &frame.look, t);
             particle_pass(view, &s.puffs, &frame.lights, &frame.look, t);
@@ -1553,8 +1572,19 @@ impl<'a> Renderer<'a> {
     /// Ambient and direct light at a point of triangle `ti` of part `pi`, emission left out,
     /// and whether the surface is seen side-on there (where Fresnel swings fastest).
     #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
-    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, [b1, b2]: [f32; 2], [t1, t2]: [f32; 2], ray: V3) -> (V3, V3, bool) {
-        let (look, inv_f) = (&frame.look, 1.0 / view.focal);
+    fn surface(&self, view: &View, s: &Sub, frame: &Frame, pi: usize, ti: usize, bary: [f32; 2], textured_at: [f32; 2], ray: V3) -> (V3, V3, bool) {
+        let (p, n, surf) = self.spot(view, s, &frame.look, pi, ti, bary, textured_at, ray);
+        let v = scale(ray, -1.0);
+        let (a, d) = light::shade(&surf, p, n, v, &frame.lights, frame.look.ambient);
+        (a, d, dot(n, v) < GRAZING)
+    }
+
+    /// What a ray (unit direction `ray`, from `view`'s eye) finds on triangle `ti` of part
+    /// `pi`: the point, its normal on the ray's side, and the material there with its
+    /// textures, vertex colours, procedural pattern, wear and decals.
+    #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
+    fn spot(&self, view: &View, s: &Sub, look: &Look, pi: usize, ti: usize, [b1, b2]: [f32; 2], [t1, t2]: [f32; 2], ray: V3) -> (V3, V3, light::Surface) {
+        let inv_f = 1.0 / view.focal;
         let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
         let b0 = 1.0 - b1 - b2;
         let k = 3 * ti;
@@ -1619,8 +1649,7 @@ impl<'a> Renderer<'a> {
         if !self.decals.is_empty() {
             decal::apply(&self.decals, &self.shot.decals, p, n, &mut surf);
         }
-        let (a, d) = light::shade(&surf, p, n, v, &frame.lights, look.ambient);
-        (a, d, dot(n, v) < GRAZING)
+        (p, n, surf)
     }
 
     /// Whether textures show hard-edged texels (`texture_filter`).
@@ -1744,12 +1773,12 @@ impl<'a> Renderer<'a> {
     }
 
     /// Splat each star as a point, over the background only.
-    fn splat_stars(&self, view: &View, frame: &Frame, t: &mut Target) {
+    fn splat_stars(&self, view: &View, stars: &[(V3, f32)], look: &Look, t: &mut Target) {
         // `t` may be a band: a star on its edge still gives it the rows it covers.
         // Frame rows, so rounding matches a whole-frame render.
         let (cx, cy, top) = (view.cx, view.cy + t.top as f32, t.top as isize);
         let last_row = (self.shot.height - 1) as f32;
-        for &(d, b) in &frame.stars {
+        for &(d, b) in stars {
             let z = dot(d, view.fwd);
             if z <= 0.0 {
                 continue;
@@ -1765,7 +1794,7 @@ impl<'a> Renderer<'a> {
             if y0 < -1 || y0 >= t.h as isize {
                 continue;
             }
-            let b = b * frame.look.fog.as_ref().map_or(1.0, |g| g.transmittance(view.eye, d, g.sky_distance));
+            let b = b * look.fog.as_ref().map_or(1.0, |g| g.transmittance(view.eye, d, g.sky_distance));
             for (dx, dy, w) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
                 let y = y0 + dy;
                 if y < 0 || y >= t.h as isize {
@@ -2369,13 +2398,31 @@ pub fn compare_png(a: &Path, b: &Path) -> Result<Diff, String> {
 
 /// Parse a shot file; returns it with the directory its paths are relative to.
 pub fn read_shot(path: &Path) -> Result<(Shot, PathBuf), String> {
-    read_shot_styled(path, false)
+    read_shot_styled(path, None)
 }
 
-/// As [`read_shot`]; `ps1` turns the PS1 look on whether or not the file asks for it.
-pub fn read_shot_styled(path: &Path, ps1: bool) -> Result<(Shot, PathBuf), String> {
+/// Parse a shot file's text and set its style up; `style` (`ps1` or `photoreal`) turns
+/// that one on whether or not the file asks for it.
+pub fn parse_shot(text: &str, style: Option<&str>) -> Result<Shot, String> {
+    if style == Some("ps1") {
+        return ps1::parse(text, true);
+    }
+    let mut shot: Shot = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    match (style, shot.style.as_deref()) {
+        (Some("photoreal"), None | Some("photoreal")) | (None, Some("photoreal")) => photoreal::set_up(&mut shot)?,
+        (Some(a), Some(b)) => return Err(format!("the file asks for style `{b}`, not `{a}`")),
+        (Some(other), None) => return Err(format!("style `{other}`: expected ps1 or photoreal")),
+        (None, None) => {}
+        (None, Some("ps1")) => return ps1::parse(text, false),
+        (None, Some(other)) => return Err(format!("style `{other}`: expected ps1 or photoreal")),
+    }
+    Ok(shot)
+}
+
+/// As [`read_shot`], with the style [`parse_shot`] is to turn on.
+pub fn read_shot_styled(path: &Path, style: Option<&str>) -> Result<(Shot, PathBuf), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let shot = ps1::parse(&text, ps1).map_err(|e| format!("shot {}: {e}", path.display()))?;
+    let shot = parse_shot(&text, style).map_err(|e| format!("shot {}: {e}", path.display()))?;
     shot.validate()?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let root = shot.root.as_ref().map_or(dir.clone(), |r| dir.join(r));
