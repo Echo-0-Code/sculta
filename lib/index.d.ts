@@ -199,6 +199,10 @@ export class ScultaSession {
   inspectPart(part: string): string;
   /** Return revision & render/export staleness status. */
   syncStatus(): ScultaSyncStatus;
+  /** Shorten long lists in this session's observation and lint text (used by `sculta-mcp`). */
+  setBoundedText(on?: boolean): void;
+  /** Bounded lint text listing one part's entries when the whole report would be cut. */
+  lintPart(part: string): string;
   /** Run deterministic Layer A geometric craftsmanship lint & assembly contact graph. */
   lint(opts?: { includeRawBox?: boolean }): ScultaLintReport;
   /** Copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, or `reset`. */

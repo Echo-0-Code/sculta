@@ -42,6 +42,11 @@ pub fn extrude_faces(
         for &fi in &sorted_selected {
             s += mesh.face_normal(fi);
         }
+        // Normals that (nearly) cancel name no direction: what is left of the sum is rounding noise
+        // or tessellation bias, and one shared vector would drag opposite faces the same way.
+        if s.len() < MIN_MEAN_NORMAL * sorted_selected.len() as f64 {
+            return Err("extrude: selected faces point in different directions (their normals cancel); use along=normals to move each along its own normals, or select faces on one side".into());
+        }
         s.normalized()
     };
     if avg_normal.len_sq() < 1e-12 {
@@ -67,11 +72,99 @@ pub fn extrude_faces(
         return extrude_inward_pocket(mesh, &selected, offset, dist, op_id);
     }
 
+    Ok(stitch_extrusion(mesh, &sorted_selected, |_| offset, Some(offset), op_id))
+}
+
+/// Shortest mean of the selected faces' unit normals that still counts as a direction.
+const MIN_MEAN_NORMAL: f64 = 0.1;
+
+/// Outward `extrude` that moves each vertex along the normals of the selected faces around it,
+/// mitred so every selected face ends up `dist` from where it was.
+pub fn extrude_faces_along_normals(
+    mesh: &PolyMesh,
+    sel: &FaceSelector,
+    dist: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let mut selected: Vec<usize> = sel.select(mesh);
+    selected.sort_unstable();
+    selected.dedup();
+    if selected.is_empty() {
+        return Err("extrude: face selector matched 0 faces".into());
+    }
+    if !dist.is_finite() || dist <= 0.0 {
+        return Err(format!("extrude: along=normals needs a distance > 0 (got {dist})"));
+    }
+    // Distinct normals only, so a plane split into several faces counts once.
+    let mut normals: Vec<SmallVec<[Vec3; 4]>> = vec![SmallVec::new(); mesh.verts.len()];
+    for &fi in &selected {
+        let n = mesh.face_normal(fi);
+        if n.len_sq() < 0.5 {
+            continue;
+        }
+        for &v in &mesh.faces[fi].verts {
+            if !normals[v].iter().any(|m| m.dot(n) > 1.0 - 1e-9) {
+                normals[v].push(n);
+            }
+        }
+    }
+    let mut offsets = vec![Vec3::ZERO; mesh.verts.len()];
+    for (v, ns) in normals.iter().enumerate() {
+        if ns.is_empty() {
+            continue;
+        }
+        let m = mitre_vector(ns);
+        if m.len() > 4.0 || ns.iter().any(|n| n.dot(m) < 0.25) {
+            let p = mesh.verts[v];
+            return Err(format!(
+                "extrude: along=normals cannot mitre the selected faces at ({:.3}, {:.3}, {:.3}); they fold back too sharply",
+                p.x, p.y, p.z
+            ));
+        }
+        offsets[v] = m * dist;
+    }
+    Ok(stitch_extrusion(mesh, &selected, |v| offsets[v], None, op_id))
+}
+
+/// The vector `m` with `n · m = 1` for every `n` (least squares, shortest when underdetermined).
+fn mitre_vector(normals: &[Vec3]) -> Vec3 {
+    // Iterated Tikhonov on `(Σ n nᵀ) m = Σ n`; the damping keeps nearly coplanar normals stable.
+    const DAMP: f64 = 1e-4;
+    let mut cols = [Vec3::ZERO; 3];
+    let mut rhs = Vec3::ZERO;
+    for &n in normals {
+        cols[0] += n * n.x;
+        cols[1] += n * n.y;
+        cols[2] += n * n.z;
+        rhs += n;
+    }
+    let c0 = cols[0] + Vec3::new(DAMP, 0.0, 0.0);
+    let c1 = cols[1] + Vec3::new(0.0, DAMP, 0.0);
+    let c2 = cols[2] + Vec3::new(0.0, 0.0, DAMP);
+    let (r0, r1, r2) = (c1.cross(c2), c2.cross(c0), c0.cross(c1));
+    let det = c0.dot(r0);
+    let mut m = Vec3::ZERO;
+    for _ in 0..8 {
+        let res = rhs - (cols[0] * m.x + cols[1] * m.y + cols[2] * m.z);
+        m += Vec3::new(res.dot(r0), res.dot(r1), res.dot(r2)) / det;
+    }
+    m
+}
+
+/// Duplicate the selected patch's vertices by `offset(v)`, move its faces onto them and wall up
+/// the boundary. `rigid` is the common offset when there is one, so analytic surfaces can follow.
+fn stitch_extrusion(
+    mesh: &PolyMesh,
+    sorted_selected: &[usize],
+    offset: impl Fn(usize) -> Vec3,
+    rigid: Option<Vec3>,
+    op_id: u32,
+) -> PolyMesh {
     let mut out = mesh.clone();
     // Collect boundary directed edges of the selected region
     let mut sel_dir_edges: HashSet<(usize, usize)> = HashSet::new();
     let mut sel_verts: HashSet<usize> = HashSet::new();
-    for &fi in &selected {
+    for &fi in sorted_selected {
         let fv = &mesh.faces[fi].verts;
         let n = fv.len();
         for i in 0..n {
@@ -85,22 +178,23 @@ pub fn extrude_faces(
     let mut sorted_verts: Vec<usize> = sel_verts.into_iter().collect();
     sorted_verts.sort_unstable();
     for v in sorted_verts {
-        let nv = out.add_vert(mesh.verts[v] + offset);
+        let nv = out.add_vert(mesh.verts[v] + offset(v));
         dup_map.insert(v, nv);
     }
 
     // Move selected faces onto duplicated vertices (preserving tags + adding "cap").
     // Iterate in sorted face-index order so newly allocated analytic surface IDs are deterministic.
     let mut shifted_surfs: HashMap<u32, u32> = HashMap::new();
-    for &fi in &sorted_selected {
+    for &fi in sorted_selected {
         for vi in &mut out.faces[fi].verts {
             *vi = dup_map[vi];
         }
         if let Some(sr) = out.faces[fi].surface {
-            if let Some(base) = out.surfaces.get(sr.id as usize).copied() {
+            let base = out.surfaces.get(sr.id as usize).copied();
+            if let (Some(base), Some(shift)) = (base, rigid) {
                 let new_id = *shifted_surfs
                     .entry(sr.id)
-                    .or_insert_with(|| out.add_surface(base.translated(offset)));
+                    .or_insert_with(|| out.add_surface(base.translated(shift)));
                 out.faces[fi].surface =
                     Some(crate::analytic::SurfaceRef::new(new_id, sr.same_sense));
             } else {
@@ -126,7 +220,7 @@ pub fn extrude_faces(
 
     out.compact_unused_verts();
     out.ensure_outward_winding();
-    Ok(out)
+    out
 }
 
 /// Inward `extrude`: removes the prism swept by the selected faces along `offset`.

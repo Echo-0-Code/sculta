@@ -9,10 +9,10 @@ mod bare_expr;
 pub mod compact;
 mod pipe_expr;
 pub mod pipeline;
+mod repair;
 
 use sculta_core::{Observation, Scene, SceneError};
 use std::fmt;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 /// Typed error returned by `eval_script_typed`, eliminating string-sniffing at CLI/server boundaries.
@@ -111,6 +111,9 @@ pub fn eval_script_with_unit(
 }
 
 /// Typed variant of [`eval_script_with_unit`] using `Scene::with_transaction`.
+///
+/// When a Sculta-Pipe script fails, the error gains a verified `; fix: <corrected line>`
+/// (see `repair`). Scripts that evaluate today are unaffected: repair runs only on failure.
 pub fn eval_script_with_unit_typed(
     scene: &mut Scene,
     dialect: Dialect,
@@ -119,6 +122,48 @@ pub fn eval_script_with_unit_typed(
 ) -> Result<Observation, LangError> {
     // Ignore a single UTF-8 BOM at the start of either dialect.
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    match eval_script_core(scene, dialect, src, unit, None) {
+        Err(LangError::Message(msg)) if dialect == Dialect::Pipe => {
+            // The failed transaction already rolled `scene` back to its pre-eval state.
+            // Fixes are tried on a copy that cannot read files, so a hint never shows
+            // anything about a file that the failing script had not reached.
+            let mut base = scene.clone();
+            base.allow_fs_import = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            let until = Some(Instant::now() + REPAIR_TIME_BUDGET);
+            #[cfg(target_arch = "wasm32")]
+            let until = None;
+            Err(LangError::Message(repair::annotate(src, msg, |patched| {
+                let mut scratch = base.clone();
+                let tried = eval_script_core(&mut scratch, dialect, patched, unit, until);
+                tried.map(|_| ()).map_err(|e| {
+                    let e = e.to_string();
+                    // Only the copy is kept from reading files: that is not the script's error.
+                    match repair::error_line(&e) {
+                        Some(n) if scene.allow_fs_import && e.contains("filesystem import disabled") => {
+                            format!("line {n}: {}", repair::STOPPED)
+                        }
+                        _ => e,
+                    }
+                })
+            })))
+        }
+        other => other,
+    }
+}
+
+/// Wall-clock cap on verifying fixes for one failed eval, checked before every statement.
+#[cfg(not(target_arch = "wasm32"))]
+const REPAIR_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// `until`: when to give up, for trying out a fix.
+fn eval_script_core(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    unit: Option<sculta_core::Unit>,
+    until: Option<Instant>,
+) -> Result<Observation, LangError> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let prev = scene.invariants_map();
@@ -131,7 +176,7 @@ pub fn eval_script_with_unit_typed(
         sc.take_notes();
         sc.take_warnings();
         let (_, events) = sculta_core::boolean::with_tool_nudge_report(|| match dialect {
-            Dialect::Pipe => pipeline::eval_pipe_inner(sc, src),
+            Dialect::Pipe => pipeline::eval_pipe_inner(sc, src, until),
             Dialect::Compact => compact::eval_compact_inner(sc, src).map_err(|e| {
                 if is_invariant_violation_err(&e) {
                     LangError::InvariantViolation {
@@ -178,10 +223,10 @@ revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) loft([(z,[(x,y)
 arc_tube(center=,rx=,rz=,start=-90,end=90,r=) terrain(size,cells,noise=) tube([(x,y,z),...],r=,overlap=false) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
 Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
-bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
+bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d,along=normals?) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
-mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint) terrain(flatten,raise,ground_z)"#;
+mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false,texture="wood|dir|x.png|x.tcgraph",tile=1) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst,decal_anchor) character(blend,offset,paint) terrain(flatten,raise,ground_z) textures"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -221,10 +266,23 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         "terrain" => Ok(
             "Sculta-Pipe // Terrain (height field ground, Z-up):\n\
              - `terrain(size=(x,y), cells=(64,64), noise=[(frequency,height),...], ridged=false, seed=0, skirt=1)` — centred grid; each layer adds up to +-height; UVs in metres; skirt>0 closes it (walls + base that deep below the lowest point), skirt=0 is an open sheet\n\
+             - `terrain(..., heightmap=\"h.png\", heights=(black,white))` — PNG (8/16 bit) or JPEG stretched over size, image top = +Y, noise adds to it; native CLI only, not WASM\n\
+             - `terrain(..., anchor=(x,y), reach=min(size)/10)` — same cell count, finest at anchor (e.g. under the camera); cells are twice as wide `reach` away\n\
              - `flatten(path=[(x,y),...], width, z, falloff=width)` — exactly z within width/2 of the path, easing back over falloff (the level part reaches one grid cell further)\n\
              - `raise(at=(x,y), radius, height)` / `dig(at=(x,y), radius, depth)` — smooth mound or hollow\n\
              - `ground_color(low=, high=, steep=, slope=(25,40))` — COLOR_0 by height, turning to `steep` between the slope angles (degrees); multiplies the material colour; apply after shaping\n\
              - `ground_z(ground, x, y)` — surface height, to stand props on it: `inst(tree, at=[(x,y,ground_z(ground,x,y)) for (x,y) in spots])`"
+        ),
+        "textures" | "texture" => Ok(
+            "Sculta-Pipe // Repeating PBR textures on parts:\n\
+             - `mat(\"crate\", texture=\"wood\")` — a built-in surface: wood, stone, brick, metal, paint, rust, leather, cloth, concrete, ground. No `unwrap` needed\n\
+             - `color=(r,g,b)` sets the surface's main colour (paint, brick, cloth; joints and chips keep theirs), `seed=2` another one of the same kind, `tile=1.5` the width of one repeat in scene units (default: life size), `roughness=0.7` scales the shine\n\
+             - `style=\"retro\"` — colours only, 64 pixels wide in 16 colours, unfiltered; `texture_size=32` for coarser\n\
+             - `texture=\"x.tcgraph\"` (your own recipe), a folder with `*basecolor.png`, `*normal.png`, `*orm.png`, or one PNG/JPEG; `./wood` names a folder called wood\n\
+             - `texture_size=512` — pixels across; smaller files at 256\n\
+             - Faces that have UVs keep them unless `tile=` is given. Put `mat()` after `cut()`: cut walls take the cutter's material. Round sides: `uv_project(project=\"cylinder\")` first\n\
+             - Parts share images in one GLB; `--external-textures` shares them between GLBs. `sculta render` shows only the plain colour: check with `sculta shot` on the GLB\n\
+             - Native builds only, except images attached as assets"
         ),
         "deform" => Ok(
             "Sculta-Pipe // Deform & Solidify:\n\
@@ -246,7 +304,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `smooth(angle=35, weighted=true)` / `flat()` — auto-smooth & area/angle-weighted normals in GLB\n\
              - Bare `smooth(50)` or bare `flat()` (no part) changes the default for every part that never calls `smooth()`/`flat()`\n\
              - `uv_project(rect=(u0,v0,u1,v1), faces=\"top\", project=\"planar\"|\"box\"|\"cylinder\"|\"sphere\", axis=\"z\", origin=(x,y,z), rotate=90, flip=\"u\", fit=\"keep\")` — put chosen faces in a chosen part of the texture ((0,0) bottom left); chain one per face group. Check with `--view uv`. `\"sphere\"` is equirectangular (use a 2:1 image): longitude across u, latitude down the image, front (-Y) at u=0.5, seam at the back, from the ball's centre or `origin=`; faces across the seam run past the rect.\n\
-             - `unwrap(seams=[(x,y,z,nx,ny,nz)], islands=[\"top\"])` — cut charts only where you say\n\
+             - `unwrap(seams=[(x,y,z,nx,ny,nz), [(x,y,z),...]], islands=[\"top\"])` — cut charts only where you say: planes, or point lists that cut along the nearest edges and may stop partway\n\
              - `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2 (auto-emits MikkTSpace glTF `TANGENT`)\n\
              - `tangents(mode=\"mikk\"|\"radial\", origin=, axis=)` — emit glTF `TANGENT` (`VEC4`); `\"radial\"` infers revolution axis for spun-metal anisotropy\n\
              - `vcolor(color=, low=, high=, axis=z, sun=, shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)` — bake per-corner vertex colors (gradients, directional/toon ramps, base/underside AO) exported as glTF 2.0 `COLOR_0`\n\
@@ -309,7 +367,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Rig a single soft mesh: `bind(\"body\", \"all\", smooth=12)` — every vertex starts on its nearest bone (distance scaled by how thick the body is around each bone, so a big head keeps its surface) and weights are then averaged over the surface 12 times, up to 4 influences. `weight(...)` brushes still apply. Export with `sculta eval --rigged`.\n\
              - Recipe: `blend` the body from soft primitives with k 0.05-0.1, `paint` the face, `offset` + `clip` clothes, `smooth(80)`, then bones + `bind(..., smooth=)`. See examples/cute_camper.sculta."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, rig, motion, character)")),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, textures, remesh, scene, rig, motion, character)")),
     }
 }
 

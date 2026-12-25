@@ -141,7 +141,8 @@ pub fn bake_pbr_maps(
                 let t_raw = (e1 * dv2 - e2 * dv1) * inv;
                 let t_orth = (t_raw - n_avg * n_avg.dot(t_raw)).normalized();
                 let b_raw = (e2 * du1 - e1 * du2) * inv;
-                let sign = if n_avg.cross(t_orth).dot(b_raw) < 0.0 {
+                // `b_raw` runs down the image; green in a glTF normal map means up it.
+                let sign = if n_avg.cross(t_orth).dot(b_raw) > 0.0 {
                     -1.0
                 } else {
                     1.0

@@ -146,7 +146,7 @@ pub extern "C" fn sculta_spec(dialect: u32, gbnf: u32) -> u32 {
     STATE.with(|st| st.borrow_mut().set_ok_str(text))
 }
 
-/// Return progressive on-demand domain spec for `topic` (`deform|curves|uv|remesh|scene`).
+/// Return progressive on-demand domain spec for `topic` (`deform|curves|uv|textures|remesh|scene`).
 ///
 /// # Safety
 ///
@@ -320,6 +320,56 @@ pub unsafe extern "C" fn sculta_session_eval_with_unit(
     })
 }
 
+/// Shorten long lists in this session's observation and lint text (the MCP server sets it, #919).
+#[no_mangle]
+pub extern "C" fn sculta_session_set_bounded_text(id: u32, on: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.bounded_text = on != 0;
+        s.set_ok_str("")
+    })
+}
+
+/// Bounded lint text for one part's findings and contacts; see `LintReport::bounded_text`.
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_lint_part(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
+    let part = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let rep = scene.lint(sculta_core::LintOptions::default());
+        let text = if scene.bounds_lint_text() {
+            rep.bounded_text(Some(&part))
+        } else {
+            rep.full_text()
+        };
+        // An unknown name matters only when the report was narrowed to it.
+        if text.starts_with("lint for part ") {
+            if let Err(e) = scene.observe_part(&part) {
+                return s.set_err(e.to_string());
+            }
+        }
+        s.set_ok_str(text)
+    })
+}
+
 /// Inspect current scene state without mutating it.
 #[no_mangle]
 pub extern "C" fn sculta_session_inspect(id: u32) -> u32 {
@@ -405,12 +455,13 @@ pub extern "C" fn sculta_session_lint(id: u32, include_raw_box: u32) -> u32 {
             ..Default::default()
         };
         let rep = scene.lint(opts);
+        let bounded = scene.bounds_lint_text();
         let payload = json!({
             "clean": rep.clean,
             "findings": rep.findings,
             "contacts": rep.contacts,
-            "text": rep.full_text(),
-            "critique": rep.critique_text(),
+            "text": if bounded { rep.bounded_text(None) } else { rep.full_text() },
+            "critique": if bounded { rep.critique_text_bounded() } else { rep.critique_text() },
         })
         .to_string();
         s.set_ok_str(payload)
@@ -477,8 +528,10 @@ pub unsafe extern "C" fn sculta_session_tx(
                 .map(|_| format!("OK undo\n{}", scene.observe(0.0, None).text))
                 .map_err(|e| e.to_string()),
             "reset" => {
+                let bounded = scene.bounded_text;
                 *scene = Scene::new();
                 scene.allow_fs_import = false;
+                scene.bounded_text = bounded;
                 Ok("OK scene reset".into())
             }
             other => Err(format!(

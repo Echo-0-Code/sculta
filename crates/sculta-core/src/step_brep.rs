@@ -18,6 +18,7 @@ use crate::analytic::{
 };
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 
@@ -538,6 +539,11 @@ pub(crate) fn append_analytic_step_solid(
         regions.push(BRepRegion { surf, tris: r_tris });
     }
 
+    // Facets that miss each other do not prove the true cylinders do (thin webs and walls).
+    if true_cylinders_interfere(mesh, &tris, &tri_region, &canon_surfs, merge_tol) {
+        return None;
+    }
+
     // Buffer into a staging string so any abort leaves caller's `out` and `next_id` untouched.
     let mut stage = String::with_capacity(mesh.verts.len() * 80 + regions.len() * 512 + 512);
     let mut stage_id = *next_id;
@@ -663,6 +669,20 @@ pub(crate) fn append_analytic_step_solid(
             let d0 = (mesh.verts[vi] - mesh.verts[nbrs[0]]).normalized();
             let d1 = (mesh.verts[nbrs[1]] - mesh.verts[vi]).normalized();
             if d0.dot(d1) < 0.70 {
+                is_brep_vert[vi] = true;
+            }
+        }
+    }
+
+    // A planar face thinner than the line-fit tolerance must keep every boundary vertex:
+    // straightening one of its sides would leave a zero-area face (two coincident LINEs).
+    let curve_tol = 2e-4 * char_len;
+    for (ri, region) in regions.iter().enumerate() {
+        let planar = region
+            .surf
+            .is_some_and(|sr| matches!(canon_surfs[sr.id as usize], AnalyticSurface::Plane { .. }));
+        if planar && is_sliver(mesh, &reg_out_edges[ri], 2.0 * curve_tol) {
+            for &vi in reg_out_edges[ri].keys() {
                 is_brep_vert[vi] = true;
             }
         }
@@ -906,7 +926,6 @@ pub(crate) fn append_analytic_step_solid(
 
     // 11. Emit STEP EDGE_CURVE entities for every canonical B-Rep edge (LINE / CIRCLE / ELLIPSE /
     //     C1 Hermite cubic B_SPLINE_CURVE_WITH_KNOTS).
-    let curve_tol = 2e-4 * char_len;
     let region_plane = |ri: usize| -> Option<AnalyticSurface> {
         let t = &tris[*regions[ri].tris.first()?];
         let p0 = mesh.verts[t.v[0]];
@@ -1059,6 +1078,231 @@ pub(crate) fn append_analytic_step_solid(
     out.push_str(&stage);
     *next_id = stage_id;
     Some(StepSolidInfo { msb_id, face_mats })
+}
+
+/// Whether all boundary vertices of a region lie within `tol` of one straight line.
+fn is_sliver(mesh: &PolyMesh, boundary: &BTreeMap<usize, Vec<usize>>, tol: f64) -> bool {
+    let pts = || boundary.keys().map(|&vi| mesh.verts[vi]);
+    let farthest =
+        |from: Vec3| pts().max_by(|&p, &q| (p - from).len_sq().total_cmp(&(q - from).len_sq()));
+    let Some(a) = pts().next().and_then(farthest) else {
+        return false;
+    };
+    let Some(b) = farthest(a) else {
+        return false;
+    };
+    let dir = (b - a).normalized();
+    pts().all(|p| (p - a).cross(dir).len() <= tol)
+}
+
+/// One lifted cylinder: its axis, the vertices of its facets and their axial extent.
+struct CylinderPatch {
+    surf: SurfaceRef,
+    origin: Vec3,
+    axis: Vec3,
+    radius: f64,
+    span: (f64, f64),
+    verts: BTreeSet<usize>,
+    /// Radial directions of the facet edges; together they cover the patch's angular extent.
+    chords: Vec<(Vec3, Vec3)>,
+}
+
+impl CylinderPatch {
+    fn height_of(&self, p: Vec3) -> f64 {
+        (p - self.origin).dot(self.axis)
+    }
+
+    fn radial(&self, p: Vec3) -> Vec3 {
+        p - self.origin - self.axis * self.height_of(p)
+    }
+
+    /// Whether the patch reaches round to the radial direction `u` (rims are often partial).
+    fn covers(&self, u: Vec3) -> bool {
+        self.chords.iter().any(|&(a, b)| {
+            a.cross(u).dot(self.axis) >= 0.0
+                && u.cross(b).dot(self.axis) >= 0.0
+                && u.dot(a + b) > 0.0
+        })
+    }
+
+    /// Whether every facet vertex of `other` is well inside this cylinder.
+    fn encloses(&self, other: &Self, mesh: &PolyMesh) -> bool {
+        // Sagitta of the coarsest (16-segment) facet of `other`.
+        let reach = self.radius - 0.02 * other.radius;
+        other
+            .verts
+            .iter()
+            .all(|&v| self.radial(mesh.verts[v]).len() < reach)
+    }
+
+    /// Whether two true cylinders with no common facet vertex still cross.
+    fn crosses(&self, other: &Self, mesh: &PolyMesh, tol: f64) -> bool {
+        let reach = self.radius + other.radius - tol;
+        if self.axis.cross(other.axis).len() < 1e-9 {
+            let offset = self.radial(other.origin);
+            let d = offset.len();
+            let a = self.height_of(other.origin + other.axis * other.span.0);
+            let b = self.height_of(other.origin + other.axis * other.span.1);
+            let touching = a.min(b) <= self.span.1 + tol && a.max(b) >= self.span.0 - tol;
+            if !touching || d >= reach || d <= (self.radius - other.radius).abs() + tol {
+                return false;
+            }
+            // The two points where the circles meet must lie on both arcs.
+            let along = offset * (1.0 / d);
+            let x = (d * d + self.radius * self.radius - other.radius * other.radius) / (2.0 * d);
+            let h = (self.radius * self.radius - x * x).max(0.0).sqrt();
+            let side = self.axis.cross(along) * h;
+            return [along * x + side, along * x - side]
+                .into_iter()
+                .any(|m| self.covers(m) && other.covers(m - offset));
+        }
+        // Closest points of the two finite axes. Past an axis end the flat cap face decides,
+        // which the flat-face test covers.
+        let p = self.origin + self.axis * self.span.0;
+        let q = other.origin + other.axis * other.span.0;
+        let (lp, lq) = (self.span.1 - self.span.0, other.span.1 - other.span.0);
+        let (w, b) = (p - q, self.axis.dot(other.axis));
+        let (c, f) = (self.axis.dot(w), other.axis.dot(w));
+        let s = ((b * f - c) / (1.0 - b * b)).clamp(0.0, lp);
+        let t = (b * s + f).clamp(0.0, lq);
+        let s = (b * t - c).clamp(0.0, lp);
+        let inside = |u: f64, len: f64| u > tol && u < len - tol;
+        let gap = q + other.axis * t - (p + self.axis * s);
+        inside(s, lp)
+            && inside(t, lq)
+            && gap.len() < reach
+            && self.covers(gap - self.axis * gap.dot(self.axis))
+            && other.covers(other.axis * gap.dot(other.axis) - gap)
+            && !self.encloses(other, mesh)
+            && !other.encloses(self, mesh)
+    }
+
+    /// Whether a flat triangle passes through this cylinder's patch within its axial extent.
+    fn pierced_by(&self, tri: [Vec3; 3], tol: f64) -> bool {
+        // Cheap rejection of triangles nowhere near the wall.
+        let centre = (tri[0] + tri[1] + tri[2]) * (1.0 / 3.0);
+        let size = tri.iter().map(|&p| (p - centre).len()).fold(0.0, f64::max);
+        if (self.radial(centre).len() - self.radius).abs() > size {
+            return false;
+        }
+        let mut part: SmallVec<[Vec3; 8]> = SmallVec::from_slice(&tri);
+        for (sign, bound) in [(1.0, self.span.0 + tol), (-1.0, self.span.1 - tol)] {
+            let input = std::mem::take(&mut part);
+            for (i, &a) in input.iter().enumerate() {
+                let b = input[(i + 1) % input.len()];
+                let da = sign * (self.height_of(a) - bound);
+                let db = sign * (self.height_of(b) - bound);
+                if da >= 0.0 {
+                    part.push(a);
+                }
+                if (da >= 0.0) != (db >= 0.0) {
+                    part.push(a + (b - a) * (da / (da - db)));
+                }
+            }
+        }
+        // Find where the outline enters or leaves the circle, and keep hits on the patch.
+        let r_sq = self.radius * self.radius;
+        part.iter().enumerate().any(|(i, &p)| {
+            let a = self.radial(p);
+            let b = self.radial(part[(i + 1) % part.len()]);
+            let e = b - a;
+            if e.len_sq() <= tol * tol {
+                return false;
+            }
+            let mid = -a.dot(e) / e.len_sq();
+            let near = (a + e * mid.clamp(0.0, 1.0)).len();
+            if near >= self.radius - tol || a.len().max(b.len()) <= self.radius + tol {
+                return false;
+            }
+            let nearest = a + e * mid;
+            let half = ((r_sq - nearest.len_sq()).max(0.0) / e.len_sq()).sqrt();
+            [mid - half, mid + half]
+                .into_iter()
+                .any(|u| (0.0..=1.0).contains(&u) && self.covers(a + e * u))
+        })
+    }
+}
+
+/// Whether lifting facets onto true cylinders would make faces of the solid intersect: two
+/// cylinders, or a cylinder and a flat face, that the faceted mesh keeps apart. Such solids must
+/// be exported faceted.
+fn true_cylinders_interfere(
+    mesh: &PolyMesh,
+    tris: &[WorkTri],
+    tri_region: &[usize],
+    canon_surfs: &[AnalyticSurface],
+    tol: f64,
+) -> bool {
+    let mut cyls: Vec<CylinderPatch> = Vec::new();
+    for t in tris {
+        let Some(surf) = t.surf else { continue };
+        let AnalyticSurface::Cylinder {
+            origin,
+            axis,
+            radius,
+            ..
+        } = canon_surfs[surf.id as usize]
+        else {
+            continue;
+        };
+        let i = cyls.iter().position(|c| c.surf == surf).unwrap_or_else(|| {
+            cyls.push(CylinderPatch {
+                surf,
+                origin,
+                axis: axis.normalized(),
+                radius,
+                span: (f64::INFINITY, f64::NEG_INFINITY),
+                verts: BTreeSet::new(),
+                chords: Vec::new(),
+            });
+            cyls.len() - 1
+        });
+        let c = &mut cyls[i];
+        for v in t.v {
+            c.verts.insert(v);
+            let h = c.height_of(mesh.verts[v]);
+            c.span = (c.span.0.min(h), c.span.1.max(h));
+        }
+        for k in 0..3 {
+            let [a, b] = [t.v[k], t.v[(k + 1) % 3]].map(|v| c.radial(mesh.verts[v]));
+            if a.cross(b).dot(c.axis) > tol * tol {
+                c.chords.push((a, b));
+            }
+        }
+    }
+
+    for (i, c) in cyls.iter().enumerate() {
+        if cyls[i + 1..]
+            .iter()
+            .any(|d| c.verts.is_disjoint(&d.verts) && c.crosses(d, mesh, tol))
+        {
+            return true;
+        }
+        let pierced: BTreeSet<usize> = tris
+            .iter()
+            .zip(tri_region)
+            .filter(|(t, _)| {
+                let flat = t.surf.is_none_or(|s| {
+                    matches!(canon_surfs[s.id as usize], AnalyticSurface::Plane { .. })
+                });
+                flat && c.pierced_by(t.v.map(|v| mesh.verts[v]), tol)
+            })
+            .map(|(_, &r)| r)
+            .collect();
+        // Flat regions that meet this cylinder are trimmed by a shared edge curve instead.
+        if !pierced.is_empty() {
+            let joined: BTreeSet<usize> = tris
+                .iter()
+                .zip(tri_region)
+                .filter(|(t, _)| t.v.iter().any(|v| c.verts.contains(v)))
+                .map(|(_, &r)| r)
+                .collect();
+            if !pierced.is_subset(&joined) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn dominant_region_mat(region_tris: &[usize], tris: &[WorkTri]) -> u16 {

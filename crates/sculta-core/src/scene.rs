@@ -11,7 +11,7 @@ use crate::export_opts::{
 };
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
-use crate::invariants::{DisplayVolume, MeshInvariants};
+use crate::invariants::{bounded_len, DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{Pivot, PolyMesh};
 use crate::ops;
@@ -165,7 +165,7 @@ struct SceneSnapshot {
     markers: BTreeMap<String, SceneMarker>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
-    consumed_operands: BTreeSet<String>,
+    consumed_operands: Arc<BTreeSet<String>>,
     part_order: Vec<String>,
     op_counter: u32,
     unit: Unit,
@@ -217,7 +217,8 @@ pub struct Scene {
     markers: BTreeMap<String, SceneMarker>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
-    consumed_operands: BTreeSet<String>,
+    /// Shared, so snapshots are cheap and `Scene` stays compact in enums.
+    consumed_operands: Arc<BTreeSet<String>>,
     /// Live part names in assignment order, newest last.
     part_order: Vec<String>,
     history: Box<SceneHistory>,
@@ -230,6 +231,9 @@ pub struct Scene {
     /// glTF export defaults (pivot, auto-smooth), set by `pivot(...)` / `smooth(...)` statements or CLI flags.
     pub export_settings: ExportSettings,
     pub strict_manifold: bool,
+    /// Shorten long lists of healthy items in `observe().text` for readers with a small context
+    /// window (the MCP servers set it, #919). Structured fields stay complete.
+    pub bounded_text: bool,
     // Conservative scene-wide provenance, restored with undo and checkpoints.
     boolean_approximate: bool,
     pub allow_fs_import: bool,
@@ -279,7 +283,7 @@ impl Scene {
             markers: BTreeMap::new(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
-            consumed_operands: BTreeSet::new(),
+            consumed_operands: Arc::default(),
             part_order: Vec::new(),
             history: Box::new(SceneHistory::default()),
             op_counter: 0,
@@ -289,6 +293,7 @@ impl Scene {
             unit: Unit::default(),
             export_settings: ExportSettings::default(),
             strict_manifold: false,
+            bounded_text: false,
             boolean_approximate: false,
             allow_fs_import: true,
             fs_import_root: None,
@@ -385,9 +390,21 @@ impl Scene {
         ))
     }
 
+    /// Whether lint text should use its bounded form: asked for by `bounded_text`, and the scene
+    /// has more parts and instances than are listed in full. Smaller scenes print as before.
+    pub fn bounds_lint_text(&self) -> bool {
+        let n = self.parts.len() + self.total_instance_count();
+        self.bounded_text && bounded_len(n) < n
+    }
+
     /// Persist a scalar variable on the scene (participates in transactional checkpoints, rollbacks, and undo).
     pub fn set_scalar(&mut self, name: impl Into<String>, val: f64) {
         self.scalars.insert(name.into(), val);
+    }
+
+    /// Forget a persisted scalar variable.
+    pub fn remove_scalar(&mut self, name: &str) {
+        self.scalars.remove(name);
     }
 
     /// Look up a persisted scalar variable on the scene.
@@ -455,7 +472,7 @@ impl Scene {
         Ok(mesh)
     }
 
-    fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
+    pub(crate) fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
         let target = Path::new(path_or_key);
         if !self.allow_fs_import {
             if let Some(hint) = target.extension().and_then(|s| s.to_str()).and_then(crate::import::step_import_hint) {
@@ -543,6 +560,27 @@ impl Scene {
             return Ok(std::borrow::Cow::Borrowed(bytes));
         }
         crate::import::read_glb_file(&self.resolve_import_path(path)?).map(std::borrow::Cow::Owned)
+    }
+
+    /// The bytes of an attached asset, or of a file under the same access rules as `load(...)`,
+    /// refusing more than `max` bytes.
+    pub fn read_asset_bytes(&self, path: &str, max: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        let too_big = || format!("'{path}' is larger than the {max} byte limit");
+        if let Some(bytes) = self.assets.get(path) {
+            return if bytes.len() > max { Err(too_big()) } else { Ok(std::borrow::Cow::Borrowed(bytes)) };
+        }
+        let file = self.resolve_import_path(path)?;
+        let cannot = |e: std::io::Error| format!("cannot read '{path}': {e}");
+        if !std::fs::metadata(&file).map_err(cannot)?.is_file() {
+            return Err(format!("cannot read '{path}': not a file"));
+        }
+        let mut bytes = Vec::new();
+        let mut reader = std::io::Read::take(std::fs::File::open(&file).map_err(cannot)?, max as u64 + 1);
+        std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(cannot)?;
+        if bytes.len() > max {
+            return Err(too_big());
+        }
+        Ok(std::borrow::Cow::Owned(bytes))
     }
 
     /// The animation clips of a skinned humanoid `.glb`: an attached asset, or a file under the
@@ -1301,7 +1339,7 @@ impl Scene {
             markers: self.markers.clone(),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
-            consumed_operands: self.consumed_operands.clone(),
+            consumed_operands: Arc::clone(&self.consumed_operands),
             part_order: self.part_order.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
@@ -1641,6 +1679,7 @@ impl Scene {
             )));
         }
         let mut certs_stamped = known_certs.is_none();
+        crate::uv_place::fill_tiled_uvs(&mut mesh);
         // One fingerprint pass (or zero when `known_certs` is supplied) answers both certificates.
         let (mut si_ok, mut manifold_ok) = known_certs.unwrap_or_else(|| mesh.certificates());
         let mut inv = MeshInvariants::compute_known(&mesh, manifold_ok);
@@ -1685,7 +1724,7 @@ impl Scene {
         }
         self.part_order.push(name.clone());
         self.scalars.remove(&name);
-        self.consumed_operands.remove(&name);
+        Arc::make_mut(&mut self.consumed_operands).remove(&name);
         let entry = Arc::new(CachedPart::new(
             Arc::new(mesh),
             inv.clone(),
@@ -1702,13 +1741,13 @@ impl Scene {
     /// Consumed helper parts are skipped by default in `Scene::lint` unless `include_consumed_helpers` is set.
     pub fn mark_consumed_operand(&mut self, name: &str) {
         if self.parts.contains_key(name) {
-            self.consumed_operands.insert(name.to_string());
+            Arc::make_mut(&mut self.consumed_operands).insert(name.to_string());
         }
     }
 
     /// Promote a previously consumed helper back to an active scene part.
     pub fn unmark_consumed_operand(&mut self, name: &str) {
-        self.consumed_operands.remove(name);
+        Arc::make_mut(&mut self.consumed_operands).remove(name);
     }
 
     /// True if `name` has been consumed as a boolean/refinement operand of a downstream part.
@@ -1733,7 +1772,7 @@ impl Scene {
         let removed_part = self.parts.remove(name).is_some();
         let removed_inst = self.instances.remove(name).is_some();
         self.part_groups.remove(name);
-        self.consumed_operands.remove(name);
+        Arc::make_mut(&mut self.consumed_operands).remove(name);
         if removed_part || removed_inst {
             if removed_part {
                 self.part_order.retain(|part| part != name);
@@ -1933,7 +1972,7 @@ impl Scene {
         let clean = Self::group_path(group.as_ref());
         let mut found = false;
         if self.parts.contains_key(name) {
-            self.consumed_operands.remove(name);
+            Arc::make_mut(&mut self.consumed_operands).remove(name);
             if clean.is_empty() {
                 self.part_groups.remove(name);
             } else {
@@ -1986,6 +2025,7 @@ impl Scene {
                 self.max_faces_per_part
             )));
         }
+        crate::uv_place::fill_tiled_uvs(&mut proto);
         let mut inv = MeshInvariants::compute(&proto);
         if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
             proto.flip_winding();
@@ -2507,6 +2547,8 @@ impl Scene {
         let mut all_manifold = true;
         let collapse_unchanged = prev.is_some() && self.parts.len() > 2;
         let mut unchanged_names: Vec<&str> = Vec::new();
+        // Positions in `lines` of parts with nothing wrong.
+        let mut healthy_lines: Vec<usize> = Vec::new();
         for (name, entry) in &self.parts {
             let inv = &entry.inv;
             let mut part_has_issue = false;
@@ -2613,9 +2655,25 @@ impl Scene {
             if collapse_unchanged && !part_changed && !part_has_issue {
                 unchanged_names.push(name.as_str());
             } else {
+                if !part_has_issue {
+                    healthy_lines.push(lines.len());
+                }
                 lines.push(inv.summary_line(name));
             }
             invs.insert(name.clone(), inv.clone());
+        }
+        let healthy = healthy_lines.len();
+        if self.bounded_text && bounded_len(healthy) < healthy {
+            let hidden: BTreeSet<usize> = healthy_lines.split_off(bounded_len(healthy)).into_iter().collect();
+            let mut at = 0;
+            lines.retain(|_| {
+                at += 1;
+                !hidden.contains(&(at - 1))
+            });
+            lines.push(format!(
+                "+{} more parts (all WT=ok); inspect(part=\"<name>\") shows one",
+                hidden.len()
+            ));
         }
         if !unchanged_names.is_empty() {
             const MAX_LISTED: usize = 12;
@@ -2637,9 +2695,12 @@ impl Scene {
 
         if !self.instances.is_empty() {
             let total_inst = self.total_instance_count();
-            let summary: Vec<String> = self
+            let protos = self.instances.len();
+            let shown = if self.bounded_text { bounded_len(protos) } else { protos };
+            let mut summary: Vec<String> = self
                 .instances
                 .iter()
+                .take(shown)
                 .map(|(k, v)| {
                     if let Some(g) = v.first().and_then(|e| e.group.as_deref()) {
                         format!("{k} x{} [{g}]", v.len())
@@ -2648,6 +2709,9 @@ impl Scene {
                     }
                 })
                 .collect();
+            if shown < protos {
+                summary.push(format!("+{} more protos", protos - shown));
+            }
             lines.push(format!(
                 "instances: {} ({} proto{}: {})",
                 total_inst,
@@ -2714,7 +2778,14 @@ impl Scene {
         }
         let diff = diff_parts.join("; ");
         if !diff.is_empty() {
-            lines.push(format!("diff: {diff}"));
+            let changes = diff_parts.len();
+            let shown = if self.bounded_text { bounded_len(changes) } else { changes };
+            if shown < changes {
+                let first = diff_parts[..shown].join("; ");
+                lines.push(format!("diff: {first}; +{} more changes", changes - shown));
+            } else {
+                lines.push(format!("diff: {diff}"));
+            }
         }
         if !warnings.is_empty() {
             lines.push(format!("WARN: {}", warnings.join(" | ")));
@@ -2751,6 +2822,86 @@ impl Scene {
             lines.push(sync);
         }
         Ok(lines.join("\n"))
+    }
+
+    /// `COPLANAR_FACES` for touching pairs, largest shared area first, at most `MAX_LISTED`.
+    fn coplanar_findings(
+        &self,
+        entries: &[ContactMesh<'_>],
+        pairs: &[(usize, usize)],
+        contacts: &[Option<(crate::spatial::ContactKind, f64)>],
+        findings: &mut Vec<crate::invariants::LintFinding>,
+    ) {
+        const MAX_LISTED: usize = 5;
+        const TRIANGLE_PAIR_BUDGET: usize = 20_000_000;
+        let tris: Vec<crate::coplanar::PartTris> =
+            entries.iter().map(|_| Default::default()).collect();
+        let mut budget = TRIANGLE_PAIR_BUDGET;
+        let mut shared = Vec::new();
+        for (&(ia, ib), res) in pairs.iter().zip(contacts) {
+            let (a, b) = (&entries[ia], &entries[ib]);
+            // Disjoint parts share nothing, and instances of one prototype share their colours.
+            if matches!(res, Some((crate::spatial::ContactKind::Disjoint, _)))
+                || std::ptr::eq(a.source, b.source)
+            {
+                continue;
+            }
+            if let Some(found) = crate::coplanar::shared_faces(
+                (a.mesh(), a.bounds, &tris[ia]),
+                (b.mesh(), b.bounds, &tris[ib]),
+                &mut budget,
+            ) {
+                shared.push((ia, ib, found));
+            }
+        }
+        shared.sort_by(|x, y| y.2.total.total_cmp(&x.2.total));
+        let more = shared.len().saturating_sub(MAX_LISTED);
+        let listed = shared.len() - more;
+        for (n, (ia, ib, s)) in shared.into_iter().take(MAX_LISTED).enumerate() {
+            let unit = self.unit;
+            let area = if s.total >= 0.01 {
+                format!("{:.2}", s.total)
+            } else {
+                format!("{:.1e}", s.total)
+            };
+            let dir = s.normal.to_array();
+            let facing = match (0..3).find(|&i| dir[i].abs() > 0.9999) {
+                Some(i) => format!(
+                    "{}{}",
+                    if dir[i] > 0.0 { '+' } else { '-' },
+                    ['x', 'y', 'z'][i]
+                ),
+                None => format!("({:.2}, {:.2}, {:.2})", dir[0], dir[1], dir[2]),
+            };
+            let planes = if s.planes > 1 {
+                format!(" on {} planes, largest", s.planes)
+            } else {
+                " in a plane".to_string()
+            };
+            // Keep rounding noise from printing as "-0.000".
+            let at = s.at.to_array().map(|v| if v.abs() < 5e-4 { 0.0 } else { v });
+            let mut message = format!(
+                "{area} {unit}2 shared{planes} facing {facing} near ({:.3}, {:.3}, {:.3}); may flicker in real-time renderers (offset one part)",
+                at[0], at[1], at[2]
+            );
+            if more > 0 && n + 1 == listed {
+                message.push_str(&format!("; {more} more part pairs not listed"));
+            }
+            findings.push(crate::invariants::LintFinding {
+                severity: crate::invariants::LintSeverity::Warn,
+                code: "COPLANAR_FACES".into(),
+                part: format!("{}<->{}", entries[ia].name, entries[ib].name),
+                message,
+            });
+        }
+        if budget == 0 {
+            findings.push(crate::invariants::LintFinding {
+                severity: crate::invariants::LintSeverity::Info,
+                code: "COPLANAR_FACES".into(),
+                part: "scene".into(),
+                message: "coplanar check stopped at its triangle-pair budget".into(),
+            });
+        }
     }
 
     /// Run deterministic Layer A geometric craftsmanship lint & pairwise assembly contact graph.
@@ -2961,7 +3112,8 @@ impl Scene {
         });
 
         let mut contacts = Vec::new();
-        for (ia, ib) in candidate_pairs {
+        let mut pair_results = Vec::with_capacity(candidate_pairs.len());
+        for &(ia, ib) in &candidate_pairs {
             let a = &entries[ia];
             let b = &entries[ib];
             let (kind, dist) = classify_contact(
@@ -2970,6 +3122,7 @@ impl Scene {
                 opts.grazing_ratio,
                 opts.contact_tolerance,
             );
+            pair_results.push(Some((kind, dist)));
             if kind != ContactKind::Disjoint || opts.report_disjoint {
                 contacts.push(PartContact {
                     a: a.name.into(),
@@ -2996,6 +3149,7 @@ impl Scene {
                 ContactKind::FlushContact | ContactKind::Disjoint => {}
             }
         }
+        self.coplanar_findings(&entries, &candidate_pairs, &pair_results, &mut findings);
         if skipped > 0 {
             let counts = if truncated {
                 format!("{PAIR_BUDGET} candidate pairs checked, at least {skipped} skipped")

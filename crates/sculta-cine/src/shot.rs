@@ -76,7 +76,7 @@ pub struct Shot {
     /// Lines that characters say: each moves mouth and jaw parts over time.
     #[serde(default)]
     pub speech: Vec<Speech>,
-    /// `ps1` for the PS1 look; load such a shot with [`crate::ps1::parse`] or [`crate::read_shot`].
+    /// `ps1` or `photoreal`; load such a shot with [`crate::parse_shot`] or [`crate::read_shot`].
     #[serde(default)]
     pub style: Option<String>,
     /// Settings of the PS1 look, used when `style` or `--ps1` turns it on.
@@ -85,6 +85,12 @@ pub struct Shot {
     /// The look as set up by [`crate::ps1::parse`].
     #[serde(skip)]
     pub retro: Option<crate::ps1::Retro>,
+    /// Settings of the photoreal look, used when `style` or `--photoreal` turns it on.
+    #[serde(default)]
+    pub photoreal: Option<crate::photoreal::Photoreal>,
+    /// The look as set up by [`crate::parse_shot`].
+    #[serde(skip)]
+    pub real: Option<crate::photoreal::Photoreal>,
 }
 
 /// A spoken line and the parts it moves.
@@ -189,9 +195,13 @@ pub struct World {
     /// the ratio of the colour at each frame to its colour on the first frame.
     #[serde(default)]
     pub color: Option<Track>,
-    /// An equirectangular PNG (Z up, +X at the centre column), relative to `root`.
+    /// An equirectangular image (Z up, +X at the centre column), relative to `root`: a PNG,
+    /// or a Radiance `.hdr`, whose sun and lamps keep their true brightness.
     #[serde(default)]
     pub image: Option<String>,
+    /// Degrees the image is turned about Z, from +X towards +Y.
+    #[serde(default)]
+    pub turn: f32,
     /// Multiplies the colour or image.
     #[serde(default = "one")]
     pub strength: f32,
@@ -204,6 +214,40 @@ pub struct World {
     /// following the `color` tint.
     #[serde(default)]
     pub ambient: Option<Track>,
+    /// A clear daylight sky, and the sun that goes with it.
+    #[serde(default)]
+    pub daylight: Option<Daylight>,
+}
+
+/// The sky for a height of the sun, scattered by air, dust and ozone, and that sun as a light.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Daylight {
+    /// Degrees of the sun above the horizon.
+    pub elevation: f32,
+    /// Degrees of the sun about Z, from +X towards +Y.
+    #[serde(default)]
+    pub azimuth: f32,
+    /// The sun's irradiance before the air takes its share; the sky scales with it.
+    #[serde(default = "five")]
+    pub strength: f32,
+    /// Dust in the air: 0 none, 1 a clear day, 5 a hazy one.
+    #[serde(default = "one")]
+    pub dust: f32,
+    /// Linear colour of the ground below the horizon.
+    #[serde(default = "ground")]
+    pub ground: V3,
+    /// Whether the sun shines, or only its sky.
+    #[serde(default = "yes")]
+    pub sun: bool,
+}
+
+fn five() -> f32 {
+    5.0
+}
+
+fn ground() -> V3 {
+    [0.2; 3]
 }
 
 fn one() -> f32 {
@@ -262,8 +306,13 @@ pub struct Light {
     #[serde(default)]
     pub dir: Option<Track>,
     /// Spot: full cone angle in degrees (Blender's Spot Size), constant or keyed.
+    /// Sun: degrees its disc spans, which softens shadows in the photoreal style
+    /// (Blender's Angle; default 0.53).
     #[serde(default)]
     pub angle: Option<Scalar>,
+    /// Point or spot: the lamp's radius in metres, which softens shadows in the photoreal style (0.03).
+    #[serde(default)]
+    pub radius: Option<Scalar>,
     /// Spot: share of the cone, 0..1, over which the edge softens (Blender's Blend).
     #[serde(default)]
     pub blend: Option<Scalar>,
@@ -502,6 +551,12 @@ pub struct MatOverride {
     pub metallic: Option<f32>,
     #[serde(default)]
     pub alpha: Option<f32>,
+    /// Glass, 0..1, in place of the model's (photoreal style).
+    #[serde(default)]
+    pub transmission: Option<f32>,
+    /// Index of refraction, in place of the model's (photoreal style).
+    #[serde(default)]
+    pub ior: Option<f32>,
     /// `"opaque"`, `"mask"` or `"blend"`: how the base colour image's alpha is
     /// used, in place of the model's `alphaMode`.
     #[serde(default)]
@@ -520,6 +575,38 @@ pub struct MatOverride {
     /// Weathering laid over the colour: streaks and grime.
     #[serde(default)]
     pub wear: Option<Wear>,
+    /// Photo textures tiled over the surface; the first is the bottom one.
+    #[serde(default)]
+    pub tiles: Vec<Tile>,
+}
+
+/// A set of photo textures laid over a surface at its real size, projected along the
+/// axes of the part, so the model needs no UVs. Colours multiply what is underneath;
+/// roughness and metalness come from the lowest set that has them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tile {
+    /// Folder with the images, named as ambientCG and Poly Haven do.
+    pub from: std::path::PathBuf,
+    /// Metres one tile covers.
+    #[serde(default = "one")]
+    pub size: f32,
+    /// How deep the normal map looks, 1 as photographed.
+    #[serde(default = "one")]
+    pub bump: f32,
+    /// Metres from the highest to the lowest point of the height image: the view moves into
+    /// its pits and, in the photoreal style, its ridges cast shadows (0 = flat).
+    #[serde(default)]
+    pub depth: f32,
+    /// Turn on the surface, degrees.
+    #[serde(default)]
+    pub angle: f32,
+    /// Linear factor for the colour image; may be above 1.
+    #[serde(default = "white")]
+    pub tint: V3,
+    /// How much colour the colour image keeps before `tint`, 0 (grey)..=1.
+    #[serde(default = "one")]
+    pub saturation: f32,
 }
 
 /// Weathering over a material's colour, after its textures and procedural:
@@ -537,9 +624,14 @@ pub struct Wear {
     #[serde(default = "wear_streak_scale")]
     pub streak_scale: f32,
     /// World heights `[full, none]`: grime covers all below the first and
-    /// nothing above the second, with a ragged edge between.
+    /// nothing above the second, with a ragged edge between. The higher one first turns it
+    /// round: dirt that runs down from the top.
     #[serde(default)]
     pub grime: Option<[f32; 2]>,
+    /// Dirt gathers where something else is nearer than this, in metres: along seams, in
+    /// corners and grooves (photoreal style; 0 = none).
+    #[serde(default)]
+    pub corners: f32,
     /// Roughness where worn (default: the material's own).
     #[serde(default)]
     pub roughness: Option<f32>,
@@ -872,7 +964,7 @@ pub struct Cull {
 }
 
 /// A constant vector, or `[[frame, [x, y, z]], ...]` keys (see [`Keys`]).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Track {
     Const(V3),
     Keys(Keys<V3>),
@@ -1125,8 +1217,8 @@ impl Shot {
         if !(1..=8192).contains(&self.width) || !(1..=8192).contains(&self.height) {
             return Err("width and height must each be in 1..=8192".into());
         }
-        if self.style.is_some() && self.retro.is_none() {
-            return Err("a shot with a style must be loaded with ps1::parse or read_shot".into());
+        if self.style.is_some() && self.retro.is_none() && self.real.is_none() {
+            return Err("a shot with a style must be loaded with parse_shot or read_shot".into());
         }
         if self.frames[1] < self.frames[0] {
             return Err("frames must be [first, last] with last >= first".into());
@@ -1148,6 +1240,9 @@ impl Shot {
             if m.alpha_mode.as_deref().is_some_and(|v| !matches!(v, "opaque" | "mask" | "blend")) {
                 return Err(format!("material {name}: alpha_mode must be opaque|mask|blend"));
             }
+            if m.transmission.is_some_and(|t| !(0.0..=1.0).contains(&t)) || m.ior.is_some_and(|i| !(1.0..=3.0).contains(&i)) {
+                return Err(format!("material {name}: transmission must be in 0..=1 and ior in 1..=3"));
+            }
             if m.alpha_cutoff.is_some_and(|c| !(0.0..=1.0).contains(&c)) {
                 return Err(format!("material {name}: alpha_cutoff must be in 0..=1"));
             }
@@ -1159,12 +1254,15 @@ impl Shot {
                     return Err(format!("material {name}: crack_width must be in 0..=0.5 and crack_depth at least 0"));
                 }
             }
+            if m.tiles.iter().any(|t| t.size <= 0.0 || t.bump < 0.0 || !(0.0..=t.size).contains(&t.depth) || t.tint.iter().any(|&c| c < 0.0) || !(0.0..=1.0).contains(&t.saturation)) {
+                return Err(format!("material {name}: tiles need a size above 0, a depth from 0 to that size, a saturation from 0 to 1, and bump and tint of 0 or more"));
+            }
             if let Some(w) = &m.wear {
-                if !(0.0..=1.0).contains(&w.streaks) || !(0.0..=1.0).contains(&w.strength) || w.streak_scale <= 0.0 {
-                    return Err(format!("material {name}: wear streaks and strength must be in 0..=1 and streak_scale above 0"));
+                if !(0.0..=1.0).contains(&w.streaks) || !(0.0..=1.0).contains(&w.strength) || w.streak_scale <= 0.0 || w.corners < 0.0 {
+                    return Err(format!("material {name}: wear streaks and strength must be in 0..=1, streak_scale above 0 and corners 0 or more"));
                 }
-                if w.grime.is_some_and(|[full, none]| full >= none) {
-                    return Err(format!("material {name}: wear grime is [full, none] heights with full below none"));
+                if w.grime.is_some_and(|[full, none]| full == none) {
+                    return Err(format!("material {name}: wear grime is [full, none], two different heights"));
                 }
             }
         }
@@ -1224,11 +1322,11 @@ impl Shot {
                 "spot" => return Err("a spot light needs pos and one of rot or dir".into()),
                 k => return Err(format!("unknown light type `{k}` (sun, point, spot)")),
             }
-            if l.kind != "spot" && (l.angle.is_some() || l.blend.is_some()) {
-                return Err("angle and blend are for spot lights".into());
+            if (l.kind == "point" && l.angle.is_some()) || (l.kind != "spot" && l.blend.is_some()) {
+                return Err("angle is for spot lights and suns, blend for spot lights".into());
             }
-            if l.kind == "sun" && l.range.is_some() {
-                return Err("range is for point and spot lights".into());
+            if l.kind == "sun" && (l.range.is_some() || l.radius.is_some()) {
+                return Err("range and radius are for point and spot lights".into());
             }
             if let Some(g) = &l.group {
                 if !self.groups.contains_key(g) {
@@ -1236,8 +1334,19 @@ impl Shot {
                 }
             }
         }
+        if let Some(d) = self.world.as_ref().and_then(|w| w.daylight.as_ref()) {
+            if !(-90.0..=90.0).contains(&d.elevation) || d.strength < 0.0 || !(0.0..=20.0).contains(&d.dust) {
+                return Err("world.daylight: elevation must be in -90..=90, strength 0 or more and dust in 0..=20".into());
+            }
+            if self.world.as_ref().is_some_and(|w| w.image.is_some()) {
+                return Err("world takes daylight or an image, not both".into());
+            }
+        }
         if !["linear", "nearest"].contains(&self.texture_filter.as_str()) {
             return Err(format!("texture_filter `{}`: expected linear or nearest", self.texture_filter));
+        }
+        if !(0.1..=4.0).contains(&self.post.contrast) {
+            return Err("post.contrast must be in 0.1..=4".into());
         }
         if !["standard", "agx"].contains(&self.post.view.as_str()) || !["none", "punchy"].contains(&self.post.look.as_str()) {
             return Err("post.view is standard or agx; post.look is none or punchy".into());
@@ -1337,6 +1446,13 @@ pub struct Post {
     /// Stops of exposure, constant or keyed.
     #[serde(default = "zero")]
     pub exposure: Scalar,
+    /// White balance: the sRGB colour of light that should come out neutral, as a
+    /// photographer sets it for a warm lamp or a low sun.
+    #[serde(default)]
+    pub white: Option<V3>,
+    /// Contrast about middle grey: 1 leaves the picture alone, above it shade deepens and lights glare.
+    #[serde(default = "one")]
+    pub contrast: f32,
     #[serde(default)]
     pub bloom: Option<Bloom>,
     /// Darkening towards the corners: 0 (none) to 1 (black corners), constant or keyed.
@@ -1365,6 +1481,8 @@ impl Default for Post {
             view: view_standard(),
             look: look_none(),
             exposure: zero(),
+            white: None,
+            contrast: 1.0,
             bloom: None,
             flare: None,
             vignette: zero(),

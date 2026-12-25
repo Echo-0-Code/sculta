@@ -54,6 +54,7 @@ Run `sculta spec` for the language reference.
 | `--rig <rig.json>` | Script's own rig | Yes | No | Rig JSON that replaces the rig defined in the script. Pose options draw a PNG; see [Pose, rig and clip rendering](#pose-rig-and-clip-rendering). |
 | `--pose <NAME\|FILE[,..]>`, `--time <T[,..]>`, `--frames <N>`, `--cols <N>`, `--frame-to <rest\|union\|BOX>` | see section | Yes | No | Posed PNG renders (need `--render` / `--out` with a `.png` path). Only `eval` and `render`; rejected by `lint` and `draw`. |
 | `--rigged` | Disabled | Yes | No | `eval` only. Write a skinned `.glb` (implies `--scene`). See [Pose, rig and clip rendering](#pose-rig-and-clip-rendering). |
+| `--external-textures` | Disabled | Yes | No | Save the images of a `.glb` as files beside it, so models that share a [texture](../textures.md) share its file. |
 | `--game-ready` | Disabled | Yes | No | With `--rigged`: join all bound parts into one skinned mesh with one material and one colour atlas. See [Game-ready characters](#game-ready-characters). |
 | `--atlas-size <PX>` | `2048` | Yes | No | Atlas side for `--game-ready`: a power of two from `64` to `2048`, else exit `2`. |
 | `--roughness-map` | Disabled | Yes | No | With `--game-ready`: write a second texture that keeps each part's roughness and metalness. |
@@ -161,7 +162,7 @@ sculta eval --rigged --game-ready --atlas-size 1024 --roughness-map -o humanoid.
 
 - All bound parts become one skinned mesh named `Character`, with at most 4 weights per vertex. Positions, normals, weights, bone names and clips are the same as in the multi-part file. Parts with no `bind` stay separate static meshes with their own materials.
 - The parts are unwrapped together and their colours (material and vertex colours) are baked into one PNG inside the `.glb`. Islands do not cross a part or material border.
-- Image textures are drawn into the atlas through the part's own UVs, tinted by the material colour. Existing UVs are replaced, unless the bound parts have images and their UVs together already are one layout from 0 to 1 without overlaps: then the layout stays, and with `--atlas-size` equal to the image size so do its pixels. Normal, roughness and occlusion maps were dropped on import and are not in the result.
+- Image textures are drawn into the atlas through the part's own UVs, tinted by the material colour. Existing UVs are replaced, unless the bound parts have images and their UVs together already are one layout from 0 to 1 without overlaps: then the layout stays, and with `--atlas-size` equal to the image size so do its pixels. Normal, roughness and occlusion maps are not in the result; the export prints a note when a part has them.
 - Vertices keep the order of the multi-part file, part after part; the copies that UV seams add come after all of them. Shapes (morph targets) are carried over, and parts that share a shape name share one target.
 - The vertex count rises, because a vertex on a UV seam is stored once per side. A 69-part figure went from 22,068 to 25,087.
 - One texture holds colour only, so the material gets one roughness and one metalness, averaged over the surface. Glossy parts such as eyes lose some shine. `--roughness-map` keeps the values per part, in a second texture.
@@ -304,6 +305,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | `SELF_INTERSECTION` | warn | Faces of one shell pass through each other. |
 | `PART_INTERSECTION` | warn | Two parts interpenetrate (contact kind `INTERSECTING`). |
 | `GRAZING_GAP` | warn | Two parts do not touch but are closer than 0.03% / 0.05% / 0.05% of the diagonal of their joint bbox, or than `--contact-tolerance LEN` when given (contact kind `NEAR_GAP`). |
+| `COPLANAR_FACES` | warn | Two parts whose colours differ by at least 0.15 (display sRGB distance) have same-facing faces within 0.01% of their joint bbox diagonal of one plane, sharing more than 0.01% of the squared diagonal of the smaller part. They flicker in real-time renderers. At most 5 pairs are listed, largest first. `info` on `scene` if the check stops at its budget. |
 | `CONTACT_CHECK_INCOMPLETE` | warn | More than 4,096 candidate pairs need contact checks. The warning on `scene` reports how many were checked and skipped. “At least” marks a lower bound when counting stops early. With `--report-disjoint`, every pair counts and the total is exact. |
 | `SCULTA_BOOLEAN_APPROXIMATE` | warn | A Boolean operation in the scene history used a shifted tool. The shift distance does not bound the error in the result. Reported on `scene`. |
 | `EMPTY_SCENE` | warn | The scene has no part or instance to check. `eval --critique` omits this warning because the observation already says `parts=0`. |
@@ -327,7 +329,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | In-script `units("mm")` declaration | Yes | Yes | Portable across every runtime surface. |
 | CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
 | CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. Native also accepts `uv`. |
-| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged`, `--game-ready`, `--bone-names` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
+| `inspect`, `shot`, `--camera`, `--rig`, `--pose`, `--time`, `--frames`, `--cols`, `--frame-to`, `--rigged`, `--game-ready`, `--external-textures`, `--bone-names` | Yes | No | Native only (`bin/sculta.mjs` rejects these flags). |
 | `--profile`, `--no-fs`, `--allow-import-dir` / `--fs-root`, `--max-statements`, `--max-macro-calls`, `--report-disjoint`, `--contact-tolerance` | Yes | No | Native only. The npm CLI rejects these as unknown flags. |
 | `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
 | `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |

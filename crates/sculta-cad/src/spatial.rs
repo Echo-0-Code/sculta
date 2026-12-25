@@ -153,15 +153,10 @@ pub fn probe_mesh_surface(
     let mut best_face = 0usize;
     let mut best_pt = Vec3::ZERO;
 
-    for (fi, face) in mesh.faces.iter().enumerate() {
-        if face.verts.len() < 3 {
-            continue;
-        }
-        let p0 = mesh.verts[face.verts[0]];
-        for k in 1..face.verts.len() - 1 {
-            let p1 = mesh.verts[face.verts[k]];
-            let p2 = mesh.verts[face.verts[k + 1]];
-            let c = closest_point_on_triangle(q, p0, p1, p2);
+    for fi in 0..mesh.faces.len() {
+        // Not a fan: on a concave face a fan covers points outside the face.
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            let c = closest_point_on_triangle(q, mesh.verts[a], mesh.verts[b], mesh.verts[c]);
             let d2 = (q - c).len_sq();
             if d2 < best_dist_sq {
                 best_dist_sq = d2;

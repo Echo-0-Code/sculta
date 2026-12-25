@@ -39,8 +39,9 @@ fn print_help() {
          \x20   --weighted-normals                         Exact pre-triangulation Face-Weighted Normals on CAD n-gons\n\
          \x20   --weighted-normal-power <p>                FWN area exponent (default: 2.0)\n\
          \x20   --texture <mat=folder>                     Embed basecolor/normal/orm PNGs on mat (repeatable)\n\
+         \x20   --external-textures                        Save images beside the .glb, so models that share one share its file\n\
          \x20   --variant <Name=mat:r,g,b[:m[:r]];...>     Add KHR_materials_variants finish/theme (repeatable)\n\
-         \x20   --box-uv <meters>                          World-scale UV0 meters per tile (default: 1.0)\n\
+         \x20   --box-uv <meters>                          Replace every UV0 with a world-scale box projection (default: keep the model's UVs; 1.0 for faces without)\n\
          \x20   --uv1 / --no-uv1                           Generate lightmap TEXCOORD_1\n\
          \x20   --uv1-res <px>                             Lightmap resolution for gutter padding (default: 512)\n\
          \x20   --no-tangents                              Skip MikkTSpace TANGENT generation\n\
@@ -74,6 +75,10 @@ fn print_help() {
          \x20 sculta-gamedev --mcp                       Run stdio JSON-RPC 2.0 MCP server\n",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn has_images(mesh: &sculta_core::PolyMesh) -> bool {
+    mesh.materials.iter().any(|m| m.images().iter().any(Option::is_some))
 }
 
 fn warn_godot_quantize(engine: GameEngine, quantize: bool) {
@@ -311,6 +316,7 @@ fn run_compile(args: &[String]) -> ExitCode {
     let mut variants: Vec<MaterialVariant> = Vec::new();
     let mut texture_sets: Vec<TextureSet> = Vec::new();
     let mut no_vcache = false;
+    let mut external_textures = false;
     let mut lods: Vec<f64> = Vec::new();
     let mut collider_override: Option<Option<ColliderKind>> = None;
     let mut max_hulls: usize = 8;
@@ -510,6 +516,7 @@ fn run_compile(args: &[String]) -> ExitCode {
             "--quantize" => quantize = true,
             "--unlit" => unlit = true,
             "--no-vcache" => no_vcache = true,
+            "--external-textures" => external_textures = true,
             "--lods" => match next_arg(args, &mut i, "--lods").and_then(parse_ratios_csv) {
                 Ok(v) => lods = v,
                 Err(msg) => {
@@ -660,6 +667,18 @@ fn run_compile(args: &[String]) -> ExitCode {
         }
     }
 
+    let own_images = match &loaded {
+        LoadedGameInput::Mesh(m) => has_images(m),
+        LoadedGameInput::Scene(s) => s.part_names().iter().any(|n| s.get_part(n).is_ok_and(|m| has_images(m))),
+    };
+    if own_images {
+        if opts.bake_maps_res.is_some() || opts.uv0_mode == Uv0Mode::Palette {
+            eprintln!("warning: the model's own image textures are not used by --bake-maps or --palette-uv, which colour it from its material values");
+        } else if opts.uv0_mode != Uv0Mode::Box || opts.box_uv_meters.is_some() {
+            eprintln!("warning: the model's own image textures no longer line up, because --uv0-mode, --trim-sheet or --box-uv replaces the UVs they were made for");
+        }
+    }
+
     let compiled = match loaded {
         LoadedGameInput::Mesh(m) => compile_game_mesh(&m, &opts),
         LoadedGameInput::Scene(s) => compile_game_scene(&s, &opts),
@@ -684,6 +703,15 @@ fn run_compile(args: &[String]) -> ExitCode {
     if let Err(e) = std::fs::write(p, &compiled.glb) {
         eprintln!("error: failed to write '{out_path}': {e}");
         return ExitCode::from(1);
+    }
+    if external_textures {
+        match sculta_core::map_files::externalize_images(p) {
+            Ok(replaced) => replaced.iter().for_each(|f| eprintln!("NOTE: replaced {f}, which had other contents")),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
     }
     let glb_name = p
         .file_name()

@@ -1,0 +1,30 @@
+# Iron rusted all over, with darker scale and a few patches where metal still shows.
+format 3
+size 512
+meta tile "1"
+expose red 90 r 0 1
+expose green 90 g 0 1
+expose blue 90 b 0 1
+
+node 1 fbm scale=5 octaves=6 seed=3
+node 2 fbm scale=12 octaves=4 seed=8
+node 3 auto_levels in=@1
+node 4 auto_levels in=@2
+node 5 blend bg=@3 fg=@4 mode="copy" opacity=0.35
+node 6 colorize in=@5 p0=0.2 r0=0.42 g0=0.36 b0=0.38 p1=0.42 r1=0.78 g1=0.68 b1=0.62 p2=0.6 r2=1 g2=1 b2=1 p3=0.85 r3=1 g3=1 b3=0.8
+node 90 tint in=@6 r=0.60 g=0.32 b=0.17
+node 7 histogram_scan in=@3 position=0.84 width=0.1
+node 9 colorize in=@4 p0=0 r0=0.32 g0=0.29 b0=0.28 p1=1 r1=0.50 g1=0.46 b1=0.44
+node 10 blend bg=@90 fg=@9 mask=@7 mode="copy" opacity=0.8
+
+node 40 normal in=@5 strength=0.3
+node 41 ao in=@5 radius=5 intensity=0.7
+node 42 levels in=@7 out_low=0.92 out_high=0.55
+node 43 levels in=@7 out_low=0 out_high=0.8
+
+output basecolor 10
+output normal 40
+output ambient_occlusion 41
+output roughness 42
+output metallic 43
+output height 5

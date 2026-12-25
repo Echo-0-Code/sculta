@@ -642,3 +642,20 @@ fn test_heatmap_orient_3mf_deflate_and_step_e2e() {
     assert!(step_str.contains("MANIFOLD_SOLID_BREP"));
     assert!(step_str.trim_end().ends_with("END-ISO-10303-21;"));
 }
+
+#[test]
+fn floating_island_location_is_stable() {
+    let script = "units(\"mm\")\nbase = box(40,30,5,z0=0)\na = box(4,4,4,at=(-12,0,20))\n\
+                  b = box(4,4,4,at=(12,5,20))\nc = box(4,4,4,at=(0,-8,30))\n";
+    let input = load_sculta_script(script, "islands").unwrap();
+    let printer = get_printer("bambu_p1s").unwrap();
+    let mat = get_material("pla").unwrap();
+    let locations = || -> Vec<Option<[f64; 3]>> {
+        let rep = input.audit(printer, mat, &DfmOptions::default());
+        rep.issues.iter().map(|i| i.location_mm).collect()
+    };
+    let first = locations();
+    for _ in 0..24 {
+        assert_eq!(locations(), first);
+    }
+}

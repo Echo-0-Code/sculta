@@ -27,6 +27,7 @@ use crate::bvh4::Bvh4;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{Face, LineageId, PolyMesh, Tag};
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::f64::consts::PI;
 
@@ -1703,6 +1704,8 @@ impl<'a> PreparedCsgA<'a> {
     }
 
     fn run(&mut self, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_id: u32) -> (PolyMesh, usize) {
+        #[cfg(test)]
+        tests::CSG_PASSES.set(tests::CSG_PASSES.get() + 1);
         let b_surf_offset = self.a.surfaces.len() as u32;
         let b_mat_remap: &[u16] = if b.materials.is_empty() && !self.merged_mats.is_empty() {
             // With no palette of its own, B uses the default slot even if a face has a stale ID.
@@ -5016,8 +5019,9 @@ fn boolean_op_owned_step(
     let a_si_eff = a_si
         || (a.faces.len() <= SI_CERTIFY_SMALL_FACES
             && self_intersection_pass(&a, None, OVERLAP_WORLD_BUDGET).0 == OverlapCheck::Clear);
+    let arr_mattered = Cell::new(false);
     let (mut res, mut prov, saved) =
-        match boolean_op_unchecked_core(OperandA::Owned(&mut a), b, op, b_name, op_id, true) {
+        match boolean_op_unchecked_core(OperandA::Owned(&mut a), b, op, b_name, op_id, true, &arr_mattered) {
             Ok(v) => v,
             Err(msg) => return Err(Box::new((a, msg))),
         };
@@ -5063,7 +5067,7 @@ fn boolean_op_owned_step(
 
     let prev_for_cert = restored_a.as_ref().unwrap_or(&a);
     let mut si = certify_from_operand(prev_for_cert, a_si_eff, &res, &prov);
-    if si == SiVerdict::Overlap {
+    if si == SiVerdict::Overlap && arr_mattered.get() {
         ensure_a(&mut a, &mut restored_a, &saved, &res);
         if let Some(ref a_ref) = restored_a {
             if let Ok((alt, alt_prov)) = boolean_op_unchecked(a_ref, b, op, b_name, op_id, false) {
@@ -5108,13 +5112,15 @@ fn boolean_op_with_certs(
     op_id: u32,
     write_certs: bool,
 ) -> Result<(PolyMesh, (bool, bool)), String> {
-    let (mut res, mut prov) = boolean_op_unchecked(a, b, op, b_name, op_id, true)?;
+    let arr_mattered = Cell::new(false);
+    let (mut res, mut prov, _) =
+        boolean_op_unchecked_core(OperandA::Borrowed(a), b, op, b_name, op_id, true, &arr_mattered)?;
     if let Some(msg) = silent_noop_reason(a, b, op, &res) {
         return Err(msg);
     }
     let (a_si, a_manifold) = known_a_certs.unwrap_or_else(|| a.certificates());
     let mut si = certify_from_operand(a, a_si, &res, &prov);
-    if si == SiVerdict::Overlap {
+    if si == SiVerdict::Overlap && arr_mattered.get() {
         // The exact split left faces passing through each other (it proves its own triangles,
         // but cleanup of what it handed to the plane splitter can still fold): redo the boolean
         // with the plane splitter alone, and keep that unless it is proven bad as well.
@@ -5407,7 +5413,7 @@ fn boolean_op_unchecked(
     arrangement: bool,
 ) -> Result<(PolyMesh, Provenance), String> {
     let (res, prov, _) =
-        boolean_op_unchecked_core(OperandA::Borrowed(a), b, op, b_name, op_id, arrangement)?;
+        boolean_op_unchecked_core(OperandA::Borrowed(a), b, op, b_name, op_id, arrangement, &Cell::new(false))?;
     Ok((res, prov))
 }
 
@@ -5426,6 +5432,8 @@ fn boolean_op_unchecked_core(
     b_name: Option<&str>,
     op_id: u32,
     arrangement: bool,
+    // Set when a run with `arrangement` off could differ from this one.
+    arr_mattered: &Cell<bool>,
 ) -> Result<(PolyMesh, Provenance, Option<SavedSplice>), String> {
     let op_id = {
         let a = a_op.as_ref();
@@ -5582,6 +5590,7 @@ fn boolean_op_unchecked_core(
             let Some(lp) = LocalPatch::select(a_ref, tool, &nf_frame, wide) else {
                 return Err(LocalFail::CannotLocalize);
             };
+            arr_mattered.set(true);
             let mut prep = PreparedCsgA::with_faces(a_ref, tool, &nf_frame, Some(&lp));
             prep.arrangement = arr;
             let (m, bad) = prep.run(tool, op, tag_str.as_deref(), op_id);
@@ -5698,6 +5707,9 @@ fn boolean_op_unchecked_core(
             (res, bad)
         };
         let (mut r, mut b0) = global_exact(&mut prep_a, b_ref);
+        if b0 == 0 {
+            arr_mattered.set(true);
+        }
         if b0 != 0 && arrangement {
             // The exact split hands what it cannot prove to the plane splitter triangle by
             // triangle; where the two meet badly, plane-split everything (and keep doing so for
@@ -5713,6 +5725,7 @@ fn boolean_op_unchecked_core(
                 let (candidate, bad) = global_exact(&mut prep_a, &alt);
                 prep_a.arrangement = false;
                 if bad == 0 && !candidate.faces.is_empty() {
+                    arr_mattered.set(true);
                     r = candidate;
                     b0 = 0;
                 }
@@ -7661,6 +7674,26 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
 mod tests {
     use super::*;
 
+    thread_local!(pub(super) static CSG_PASSES: Cell<usize> = const { Cell::new(0) });
+
+    /// A cut that fails every exact and nudged pass used to run them all a second time.
+    #[test]
+    fn failed_boolean_does_not_repeat_identical_plane_split_passes() {
+        let tube = crate::primitives::make_arc_tube(
+            Vec3::ZERO, 0.6735349720693597, -1.0, -17.374106812034707, 92.64067359068562,
+            0.17354391818792203, 0, 6, 1,
+        )
+        .unwrap();
+        // The faces' mean normal, spelled out: it is too short for `extrude` to pick by itself.
+        let sides = crate::selector::FaceSelector::Sides;
+        let mean = sides.select(&tube).iter().fold(Vec3::ZERO, |s, &f| s + tube.face_normal(f));
+        CSG_PASSES.set(0);
+        crate::ops::extrude_faces(&tube, &sides, -0.17143668518937033, Some(mean), 2)
+            .unwrap();
+        // One exact split, one plane split and the four tool nudges.
+        assert_eq!(CSG_PASSES.get(), 6);
+    }
+
     #[test]
     fn nudge_scope_isolation_failure_and_nonfinite_measurement() {
         let event = ToolNudge {
@@ -7748,7 +7781,7 @@ mod tests {
         let mut b = crate::primitives::make_box(0.3, 0.3, 0.3, 2);
         b.translate(Vec3::new(0.1, 0.0, 0.95));
         let (local, prov, _) =
-            boolean_op_unchecked_core(OperandA::Borrowed(&a), &b, BoolOp::Union, Some("box"), 3, true).unwrap();
+            boolean_op_unchecked_core(OperandA::Borrowed(&a), &b, BoolOp::Union, Some("box"), 3, true, &Cell::new(false)).unwrap();
         assert!(prov.kept_prefix > 0, "the local splice ran");
         let mut prep = PreparedCsgA::with_faces(&a, &b, &NormFrame::IDENTITY, None);
         let (global, bad) = prep.run(&b, BoolOp::Union, Some("bool:box"), 3);

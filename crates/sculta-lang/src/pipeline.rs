@@ -1019,6 +1019,12 @@ const RENDER_SCENE_HINT: &str = " (frame a preview with the native CLI `sculta r
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
+    // Meaning beats spelling: `cube` is one edit from `tube`, but it means `box`.
+    match crate::repair::synonym(name) {
+        Some(crate::repair::Synonym::Rename(k)) => return format!(" (did you mean '{k}'?); accepted: {}", known.join(", ")),
+        Some(crate::repair::Synonym::Hint(h)) => return format!(" ({h})"),
+        None => {}
+    }
     let lower = name.to_lowercase();
     let suggestion = if RENDER_SCENE_NAMES.contains(&lower.as_str()) {
         RENDER_SCENE_HINT.to_string()
@@ -1068,6 +1074,7 @@ fn is_bare_selector_kw(id: &str) -> bool {
             | "right"
             | "sides"
             | "side"
+            | "normals"
             | "x"
             | "y"
             | "z"
@@ -1138,7 +1145,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
-        "terrain" => &["size", "cells", "noise", "ridged", "seed", "skirt", "rot", "rotate", "at", "center", "z0"],
+        "terrain" => &["size", "cells", "noise", "ridged", "seed", "skirt", "heightmap", "heights", "anchor", "reach", "rot", "rotate", "at", "center", "z0"],
         "ground_z" => &["ground", "x", "y"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
@@ -1169,7 +1176,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
         "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments"],
         "shell" => &["t", "thickness", "wall", "open_top"],
-        "extrude" => &["faces", "dist", "d"],
+        "extrude" => &["faces", "dist", "d", "along"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
         "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "flat" => &[],
@@ -1191,6 +1198,11 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "transmission",
             "ior",
             "double_sided",
+            "texture",
+            "tile",
+            "texture_size",
+            "seed",
+            "style",
             "faces",
             "tag",
         ],
@@ -1261,6 +1273,9 @@ struct Parser<'a> {
     join_bytes_left: usize,
     macro_depth: usize,
     macro_calls: usize,
+    /// Macro parameters and comprehension variables bound in `vars` right now, each with the
+    /// value it covers.
+    locals: Vec<(String, Option<Val>)>,
     scene: &'a mut Scene,
     vars: HashMap<String, Val>,
     macros: HashMap<String, MacroDef>,
@@ -1316,6 +1331,59 @@ fn is_inplace_refinement_op(name: &str) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    /// The images of `mat(..., texture=, tile=, texture_size=, seed=)`. What the images hold is
+    /// multiplied by the material's colour, metallic and roughness, so those become 1 unless given.
+    fn texture_mat(&mut self, mat: &mut sculta_core::Material, pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<(), String> {
+        let whole = |key: &str| -> Result<Option<u32>, String> {
+            let Some(v) = kw.get(key) else { return Ok(None) };
+            let n = v.as_num(ctx)?;
+            if n.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&n) {
+                return Err(format!("{ctx}: {key}={n} must be a whole number, 0 or more"));
+            }
+            Ok(Some(n as u32))
+        };
+        let Some(source) = kw.get("texture").map(|v| v.as_str(ctx)).transpose()? else {
+            if let Some(key) = ["tile", "texture_size", "seed", "style"].into_iter().find(|k| kw.contains_key(*k)) {
+                return Err(format!("{ctx}: {key}= needs texture="));
+            }
+            return Ok(());
+        };
+        let given = |keys: &[&str], at: usize| pos.len() > at || keys.iter().any(|k| kw.contains_key(*k));
+        let retro = match kw.get("style").map(|v| v.as_str(ctx)).transpose()? {
+            None => false,
+            Some("retro") => true,
+            Some(other) => return Err(format!("{ctx}: style=\"{other}\" is not known; the one style is \"retro\"")),
+        };
+        let colored = given(&["color"], 1);
+        let what = sculta_core::map_files::TextureUse {
+            source,
+            tile: kw.get("tile").map(|v| v.as_num(ctx)).transpose()?,
+            size: whole("texture_size")?.map(|n| n as usize),
+            seed: whole("seed")?.unwrap_or(0),
+            color: colored.then(|| [mat.color[0], mat.color[1], mat.color[2]]),
+            retro,
+        };
+        let done = self.scene.texture_material(mat, &what).map_err(|e| format!("{ctx}: {e}"))?;
+        for note in done.notes {
+            self.scene.push_warning(format!("{ctx}: {note}"));
+        }
+        if mat.base_color_tex.is_some() && (!colored || done.colored) {
+            mat.color = [1.0, 1.0, 1.0, mat.color[3]];
+        }
+        if retro && !given(&["roughness", "r"], 3) {
+            mat.roughness = 1.0;
+        }
+        if mat.metallic_roughness_tex.is_some() {
+            if !given(&["metallic", "m"], 2) {
+                mat.metallic = 1.0;
+            }
+            if !given(&["roughness", "r"], 3) {
+                mat.roughness = 1.0;
+            }
+        }
+        Ok(())
+    }
+
     fn enter(&mut self) -> Result<(), String> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
@@ -1360,7 +1428,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn run(&mut self) -> Result<(), String> {
+    fn run(&mut self, until: Option<std::time::Instant>) -> Result<(), String> {
         while !matches!(self.peek(), Tok::Eof) {
             while matches!(self.peek(), Tok::Newline) {
                 self.bump();
@@ -1374,6 +1442,9 @@ impl<'a> Parser<'a> {
                 return Err(format!(
                     "script exceeds maximum statement limit ({max_stmts})"
                 ));
+            }
+            if until.is_some_and(|t| std::time::Instant::now() > t) {
+                return Err(format!("line {}: {}", self.line(), crate::repair::STOPPED));
             }
             let mark = sculta_core::boolean::tool_nudge_mark();
             self.parse_stmt()?;
@@ -1583,6 +1654,10 @@ impl<'a> Parser<'a> {
                     }
                     other => other,
                 };
+                // Only numbers persist across evals: drop the number this name held before.
+                if !matches!(stored_val, Val::Num(_)) {
+                    self.scene.remove_scalar(&name);
+                }
                 self.vars.insert(name, stored_val);
                 return Ok(());
             }
@@ -2152,10 +2227,11 @@ impl<'a> Parser<'a> {
         };
 
         // Moved out, not cloned: a long list under a loop variable's name is not copied per clause.
-        let prev_vars: Vec<(String, Option<Val>)> = var_names
-            .iter()
-            .map(|n| (n.clone(), self.vars.remove(n)))
-            .collect();
+        let locals_mark = self.locals.len();
+        for n in &var_names {
+            let prev = self.vars.remove(n);
+            self.locals.push((n.clone(), prev));
+        }
         let item_count = items.len();
         let eval_res: Result<Vec<Val>, String> = (|| {
             let mut out = Vec::with_capacity(items.len());
@@ -2220,16 +2296,7 @@ impl<'a> Parser<'a> {
             Ok(out)
         })();
 
-        for (name, prev) in prev_vars.into_iter().rev() {
-            match prev {
-                Some(v) => {
-                    self.vars.insert(name, v);
-                }
-                None => {
-                    self.vars.remove(&name);
-                }
-            }
-        }
+        self.unbind_locals(locals_mark);
         self.pos = after_bracket;
         Ok(Val::List(eval_res?))
     }
@@ -2279,6 +2346,21 @@ impl<'a> Parser<'a> {
         Ok((names, saw_comma))
     }
 
+    /// Exchange a local's value in `vars` with the one it covers.
+    fn swap_local(vars: &mut HashMap<String, Val>, (name, covered): &mut (String, Option<Val>)) {
+        let current = vars.remove(name);
+        if let Some(v) = std::mem::replace(covered, current) {
+            vars.insert(name.clone(), v);
+        }
+    }
+
+    /// Drop every local bound since `mark` and bring back the values they covered.
+    fn unbind_locals(&mut self, mark: usize) {
+        for mut local in self.locals.drain(mark..).rev() {
+            Self::swap_local(&mut self.vars, &mut local);
+        }
+    }
+
     fn eval_macro_call(
         &mut self,
         name: &str,
@@ -2320,7 +2402,11 @@ impl<'a> Parser<'a> {
 
         let saved_pos = self.pos;
         self.macro_depth += 1;
-        let mut shadowed: Vec<(String, Option<Val>)> = Vec::with_capacity(mdef.params.len());
+        // The body sees the script's variables, not its caller's parameters or loop variables.
+        let mut callers = std::mem::take(&mut self.locals);
+        for local in callers.iter_mut().rev() {
+            Self::swap_local(&mut self.vars, local);
+        }
 
         let result: Result<Val, String> = (|| {
             for (i, param) in mdef.params.iter().enumerate() {
@@ -2344,7 +2430,7 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: missing required argument '{}'", param.name));
                 };
                 let old = self.vars.insert(param.name.clone(), val);
-                shadowed.push((param.name.clone(), old));
+                self.locals.push((param.name.clone(), old));
             }
             self.pos = mdef.body_start;
             let val = self.parse_pipe()?;
@@ -2358,16 +2444,11 @@ impl<'a> Parser<'a> {
             Ok(val)
         })();
 
-        for (pname, old) in shadowed.into_iter().rev() {
-            match old {
-                Some(v) => {
-                    self.vars.insert(pname, v);
-                }
-                None => {
-                    self.vars.remove(&pname);
-                }
-            }
+        self.unbind_locals(0);
+        for local in &mut callers {
+            Self::swap_local(&mut self.vars, local);
         }
+        self.locals = callers;
         self.pos = saved_pos;
         self.macro_depth = self.macro_depth.saturating_sub(1);
         result
@@ -4013,6 +4094,27 @@ impl<'a> Parser<'a> {
                     None => Vec::new(),
                 };
                 let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let heights = kw.get("heights").map(|v| point2(v, &ctx)).transpose()?;
+                let heightmap = match (kw.get("heightmap"), heights) {
+                    (Some(v), Some(heights)) => {
+                        let path = v.as_str(&ctx)?;
+                        let fail = |e: String| format!("{ctx}: heightmap '{path}': {e}");
+                        let bytes = self.scene.read_asset_bytes(path, sculta_core::terrain::MAX_HEIGHTMAP_BYTES)
+                            .map_err(|e| format!("{ctx}: heightmap: {e}"))?;
+                        Some((sculta_core::terrain::HeightMap::decode(&bytes).map_err(fail)?, heights))
+                    }
+                    (None, None) => None,
+                    _ => return Err(format!("{ctx}: heightmap=\"file.png\" and heights=(black, white) go together")),
+                };
+                let reach = kw.get("reach").map(|v| v.as_num(&ctx)).transpose()?;
+                let anchor = match kw.get("anchor") {
+                    Some(v) => Some(sculta_core::terrain::Anchor {
+                        at: point2(v, &ctx)?,
+                        reach: reach.unwrap_or(size.0.min(size.1) / 10.0),
+                    }),
+                    None if reach.is_some() => return Err(format!("{ctx}: reach needs anchor=(x, y)")),
+                    None => None,
+                };
                 let spec = sculta_core::terrain::TerrainSpec {
                     size,
                     cells: (
@@ -4024,6 +4126,8 @@ impl<'a> Parser<'a> {
                     seed: whole_count_named(seed, "seed", &ctx)? as u32,
                     skirt: kw.get("skirt").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0),
                     uv_scale: self.scene.unit.meters_per_unit(),
+                    heightmap,
+                    anchor,
                 };
                 sculta_core::terrain::make_terrain(&spec, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -4379,6 +4483,71 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// `front` and `back` are selectors for the -y and +y directions, but `sheet` also uses them
+    /// as face tags. Warn when the bare word picks other faces than the tag does (#920).
+    fn warn_shadowed_tag(&mut self, mesh: &PolyMesh, selector: &str, op: &str, line: usize) {
+        for atom in selector.split([',', '(', ')']) {
+            let atom = atom.trim();
+            let atom = atom
+                .strip_prefix("between:")
+                .or_else(|| atom.strip_prefix("on:"))
+                .unwrap_or(atom)
+                .trim()
+                .to_ascii_lowercase();
+            let (tag, dir, sel) = match atom.as_str() {
+                "front" => ("front", "-y", FaceSelector::Front),
+                "back" => ("back", "+y", FaceSelector::Back),
+                _ => continue,
+            };
+            let tagged = FaceSelector::Tag(tag.to_string()).select(mesh);
+            // A part that also has `left`/`right` tags (box, heightfield) uses all these words as
+            // direction labels, so after a rotation the bare word still reads as a direction.
+            if tagged.is_empty()
+                || tagged == sel.select(mesh)
+                || mesh.faces.iter().any(|f| f.has_tag("left") || f.has_tag("right"))
+            {
+                continue;
+            }
+            let part = match self.current_target.as_deref() {
+                Some(part) => format!(" ('{part}')"),
+                None => String::new(),
+            };
+            self.scene.push_warning(format!(
+                "line {line}{part}: {op}(): '{atom}' selects the faces facing {dir}, not the faces tagged \"{tag}\"; write \"tag:{tag}\" for the tagged faces (or \"{dir}\" to silence this)"
+            ));
+        }
+    }
+
+    /// Run [`Self::warn_shadowed_tag`] on the selector argument of a pipe operation, if it has one.
+    fn warn_shadowed_op_selector(
+        &mut self,
+        mesh: &PolyMesh,
+        op_name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        line: usize,
+    ) {
+        let selector = match op_name {
+            "bevel" => kw.get("edges").or_else(|| kw.get("select")).or_else(|| pos.first()),
+            "extrude" | "inset" => kw.get("faces").or_else(|| pos.first()),
+            "mat" | "material" | "color" => kw.get("faces").or_else(|| kw.get("tag")),
+            "vcolor" | "bake_color" => kw.get("faces"),
+            "uv_project" => kw.get("faces").or_else(|| pos.get(1)),
+            "unwrap" | "uv" => kw.get("islands"),
+            _ => None,
+        };
+        let selectors = match selector {
+            Some(Val::List(items)) => items.as_slice(),
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        for selector in selectors {
+            if let Val::Str(selector) = selector {
+                self.warn_shadowed_tag(mesh, selector, op_name, line);
+            }
+        }
+    }
+
     fn apply_pipe_op(
         &mut self,
         mesh: Arc<PolyMesh>,
@@ -4566,6 +4735,7 @@ impl<'a> Parser<'a> {
         kw: HashMap<String, Val>,
         line: usize,
     ) -> Result<(PolyMesh, Option<(bool, bool)>), String> {
+        self.warn_shadowed_op_selector(&mesh, op_name, &pos, &kw, line);
         let (res, events) = sculta_core::boolean::with_tool_nudge_report(|| {
             if is_boolean_op(op_name) {
                 self.apply_boolean_op_certified(mesh, known_certs, op_name, pos, kw, line)
@@ -4804,8 +4974,14 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .ok_or(format!("{ctx}: missing dist"))?
                     .as_num(&ctx)?;
-                sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))
+                let out = match kw.get("along").map(|v| v.as_str(&ctx)).transpose()? {
+                    None => sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id),
+                    Some("normals") => {
+                        sculta_core::ops::extrude_faces_along_normals(&mesh, &sel, dist, op_id)
+                    }
+                    Some(other) => return Err(format!("{ctx}: along must be normals (got '{other}')")),
+                };
+                out.map_err(|e| format!("{ctx}: {e}"))
             }
             "inset" => {
                 let sel_s = kw
@@ -5081,7 +5257,7 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("tag"))
                     .map(|v| v.as_str(&ctx))
                     .transpose()?;
-                let mat = sculta_core::Material {
+                let mut mat = sculta_core::Material {
                     name: mname,
                     color: rgba,
                     metallic: metallic.clamp(0.0, 1.0),
@@ -5093,6 +5269,7 @@ impl<'a> Parser<'a> {
                     double_sided,
                     ..Default::default()
                 };
+                self.texture_mat(&mut mat, &pos, &kw, &ctx)?;
                 if (pos.len() == 1 || (pos.is_empty() && kw.contains_key("name")))
                     && kw
                         .keys()
@@ -5107,7 +5284,15 @@ impl<'a> Parser<'a> {
                             other_owner: None,
                         });
                 }
+                // `tile=` asks for this size, whatever UVs the faces had.
+                let retiled = kw.contains_key("tile").then(|| mat.clone());
                 mesh.assign_material(mat, tag_filter);
+                if let Some(id) = retiled.and_then(|mat| mesh.materials.iter().position(|m| *m == mat)) {
+                    for f in mesh.faces.iter_mut().filter(|f| usize::from(f.mat_id) == id) {
+                        f.uvs.clear();
+                    }
+                }
+                sculta_core::uv_place::fill_tiled_uvs(&mut mesh);
                 Ok(mesh)
             }
             "color" => {
@@ -5442,14 +5627,22 @@ impl<'a> Parser<'a> {
                 let stats = if kw.contains_key("seams") || kw.contains_key("islands") {
                     // Which side of each seam plane, and which island, a face belongs to.
                     let mut groups = vec![0u64; mesh.faces.len()];
+                    let mut paths = Vec::new();
                     if let Some(v) = kw.get("seams") {
-                        let shape = || format!("{ctx}: seams is a list of up to 32 planes (x, y, z, nx, ny, nz)");
+                        let shape = || format!("{ctx}: seams is a list of planes (x, y, z, nx, ny, nz), up to 32, and edge paths [(x, y, z), ...]");
                         let Val::List(items) = v else { return Err(shape()) };
-                        if items.len() > 32 {
-                            return Err(shape());
-                        }
-                        for (bit, item) in items.iter().enumerate() {
+                        let mut bit = 0;
+                        for item in items {
                             let Val::List(numbers) = item else { return Err(shape()) };
+                            // A list of points is a path over edges; a list of numbers is a plane.
+                            if matches!(numbers.first(), Some(Val::List(_))) {
+                                let points = item.as_vec3_list(&ctx)?;
+                                paths.push(sculta_core::uv::seam_path_edges(&mesh, &points).map_err(|e| format!("{ctx}: {e}"))?);
+                                continue;
+                            }
+                            if bit == 32 {
+                                return Err(shape());
+                            }
                             let n: Vec<f64> = numbers.iter().map(|x| x.as_num(&ctx)).collect::<Result<_, _>>()?;
                             let [x, y, z, nx, ny, nz] = n[..] else { return Err(shape()) };
                             let (point, across) = (Vec3::new(x, y, z), Vec3::new(nx, ny, nz));
@@ -5458,6 +5651,7 @@ impl<'a> Parser<'a> {
                                     *group |= 1 << bit;
                                 }
                             }
+                            bit += 1;
                         }
                     }
                     if let Some(v) = kw.get("islands") {
@@ -5479,7 +5673,22 @@ impl<'a> Parser<'a> {
                         }
                     }
                     let cut = kw.contains_key("angle") || !pos.is_empty();
-                    sculta_core::uv::unwrap_seams(&mut mesh, &groups, cut.then_some(angle), margin)
+                    sculta_core::uv::unwrap_seams_along(&mut mesh, &groups, cut.then_some(angle), margin, &paths).map(
+                        |(stats, added)| {
+                            if stats.inverted_tris > 0 && !paths.is_empty() {
+                                self.scene.push_warning(format!(
+                                    "{ctx}: {} UV triangle(s) are still flipped along these seams; add or lengthen a seam path",
+                                    stats.inverted_tris
+                                ));
+                            }
+                            if added > 0 && !paths.is_empty() {
+                                self.scene.push_warning(format!(
+                                    "{ctx}: a chart could not be flattened along these seams without folding, so {added} more cut(s) were made; add or lengthen a seam path"
+                                ));
+                            }
+                            stats
+                        },
+                    )
                 } else {
                     sculta_core::uv::unwrap_lscm(&mut mesh, angle, margin)
                 }
@@ -5892,7 +6101,7 @@ pub fn eval_pipe_typed(scene: &mut Scene, src: &str) -> Result<(), crate::LangEr
     crate::eval_script_typed(scene, crate::Dialect::Pipe, src).map(|_| ())
 }
 
-pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate::LangError> {
+pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str, until: Option<std::time::Instant>) -> Result<(), crate::LangError> {
     let toks = tokenize(src).map_err(crate::LangError::Message)?;
     let mut vars = HashMap::new();
     for (k, &v) in scene.scalars() {
@@ -5908,6 +6117,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         join_bytes_left: MAX_JOIN_BYTES,
         macro_depth: 0,
         macro_calls: 0,
+        locals: Vec::new(),
         scene,
         vars,
         macros: HashMap::new(),
@@ -5921,7 +6131,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         invariant_err: None,
         name_only_mats: HashMap::new(),
     };
-    p.run().map_err(|msg| {
+    p.run(until).map_err(|msg| {
         p.invariant_err
             .take()
             .unwrap_or(crate::LangError::Message(msg))

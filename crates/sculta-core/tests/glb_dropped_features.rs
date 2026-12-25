@@ -72,6 +72,6 @@ fn scene_warning_reports_dropped_features_for_assets() {
     s.insert_asset("dropped.glb", glb_with_json(&doc, bin));
     assert_eq!(
         warning(&s, "dropped.glb").as_deref(),
-        Some("GLB features not kept on import: normal maps, occlusion maps, metallic-roughness maps, textures sampled from TEXCOORD_1+, extra UV sets TEXCOORD_1+")
+        Some("GLB features not kept on import: textures sampled from TEXCOORD_1+, normal maps, occlusion maps, metallic-roughness maps, extra UV sets TEXCOORD_1+")
     );
 }

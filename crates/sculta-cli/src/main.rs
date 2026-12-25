@@ -28,7 +28,7 @@ fn write_stdout_line(line: &str) -> bool {
     }
 }
 
-const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--max-statements N] [--max-macro-calls N]";
+const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--external-textures] [--max-statements N] [--max-macro-calls N]";
 const SHOT_HELP: &str = r#"OPTIONS:
   --out, -o PATTERN    Frame paths; %04d or #### is the frame number (optional with --sheet)
   --frames A..B|N,..   Frames to render (default: the shot's "frames" range; with --sheet,
@@ -49,6 +49,8 @@ const SHOT_HELP: &str = r#"OPTIONS:
                        (as "texture_filter": "nearest" in the shot file)
   --ps1                PS1 look: snapped vertices, affine textures, dithered 15-bit
                        colour, low resolution (as "style": "ps1")
+  --photoreal          Path tracing: bounced light, reflections, glass, light shafts
+                       (as "style": "photoreal")
   --timings            CPU time per stage (shadows, raster, ao, shade, ...), per frame and on average
   --audio FILE.wav     Mix the shot's "speech" lines to one sound file that starts with the first
                        frame rendered (ffmpeg -framerate FPS -i f_%04d.png -i FILE.wav out.mp4)
@@ -92,7 +94,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
-        "shot" => "SHOT.json ((--out|-o) PATTERN | --sheet FILE.png) [--frames A..B|N[,..]] [--per-camera N] [--cols N] [--cell-width PX] [--threads N] [--changed] [--draft] [--nearest] [--ps1] [--timings] [--audio FILE.wav] [--compare PATTERN]".into(),
+        "shot" => "SHOT.json ((--out|-o) PATTERN | --sheet FILE.png) [--frames A..B|N[,..]] [--per-camera N] [--cols N] [--cell-width PX] [--threads N] [--changed] [--draft] [--nearest] [--ps1|--photoreal] [--timings] [--audio FILE.wav] [--compare PATTERN]".into(),
         "voice" => "ARGS...   (runs $SCULTA_VOICE or lrd-voice: say TEXT -o FILE.wav, lipsync FILE.wav, ...)".into(),
         "motion" => "list [WORDS | FILE.glb] [--json] | show CLIP[,CLIP..] [-o PNG] [--frames N] [--view V] [--size PX] [--on SCRIPT] [--from CLIP[,..]] | mannequin | pack".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
@@ -128,6 +130,7 @@ fn print_help() {
            --atlas-size PX       Atlas side for --game-ready: a power of two from 64 to 2048 (default 2048)\n\
            --roughness-map       With --game-ready: add a second texture that keeps each part's roughness and\n\
                                  metalness (default: one averaged value)\n\
+           --external-textures   Save a .glb's images beside it, so models that share one share its file\n\
            --bone-names NAME     With --rigged: name humanoid bones for keep|godot|unity|unreal|blender|mixamo,\n\
                                  or as a JSON file says (default: keep)\n\
            --rig FILE            Rig JSON (bones, bind, poses, anims); replaces any rig defined in the script\n\
@@ -270,7 +273,7 @@ fn main() {
                     }
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
-                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene|rig|motion|character)");
+                            eprintln!("ERR: --topic requires value (deform|curves|uv|textures|remesh|scene|rig|motion|character)");
                             process::exit(2);
                         }
                         topic = Some(args[i + 1].clone());
@@ -467,6 +470,7 @@ fn main() {
     let mut pose_opts = pose::PoseOptions::default();
     let mut preset_option = false;
     let mut rigged = false;
+    let mut external_textures = false;
     let mut game_ready = false;
     let mut atlas_size: Option<u32> = None;
     let mut roughness_map = false;
@@ -718,6 +722,10 @@ fn main() {
                 }
                 rigged = true;
                 export_scene = true;
+                i += 1;
+            }
+            "--external-textures" => {
+                external_textures = true;
                 i += 1;
             }
             "--game-ready" => {
@@ -980,6 +988,12 @@ fn main() {
                     }
                 } else if let Err(e) = scene.export(out, None) {
                     fail_output(format!("export failed: {e}"));
+                }
+                if external_textures && out.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+                    match sculta_core::map_files::externalize_images(out) {
+                        Ok(replaced) => replaced.iter().for_each(|f| eprintln!("NOTE: replaced {f}, which had other contents")),
+                        Err(e) => fail_output(format!("external textures: {e}")),
+                    }
                 }
             }
             if let Some(ref svg) = draw_path {

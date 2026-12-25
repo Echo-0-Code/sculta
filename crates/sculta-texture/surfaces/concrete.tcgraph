@@ -1,0 +1,31 @@
+# Poured concrete: cloudy, with small air holes.
+format 3
+size 512
+meta tile "2"
+expose red 90 r 0 1
+expose green 90 g 0 1
+expose blue 90 b 0 1
+
+node 1 fbm scale=3 octaves=6 seed=3
+node 2 auto_levels in=@1
+node 3 voronoi scale=22 jitter=1 mode=0 seed=8
+node 4 voronoi scale=22 jitter=1 mode=1 seed=8
+node 5 pixel_processor in=@3 in2=@4 expr="smoothstep(0.08, 0.2, r)"
+node 6 histogram_scan in=@4 position=0.08 width=0.02
+node 7 blend bg=@5 fg=@6 mode="max" opacity=1
+node 10 levels in=@2 out_low=0.8 out_high=1
+node 11 levels in=@7 out_low=0.6 out_high=1
+node 12 blend bg=@10 fg=@11 mode="multiply" opacity=1
+node 90 tint in=@12 r=0.68 g=0.67 b=0.64
+node 20 levels in=@2 out_low=0.85 out_high=1
+node 21 blend bg=@7 fg=@20 mode="multiply" opacity=1
+
+node 40 normal in=@21 strength=0.35
+node 41 ao in=@21 radius=4 intensity=0.8
+node 42 levels in=@2 out_low=0.95 out_high=0.78
+
+output basecolor 90
+output normal 40
+output ambient_occlusion 41
+output roughness 42
+output height 21

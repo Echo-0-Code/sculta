@@ -1,0 +1,645 @@
+{
+  "width": 800,
+  "height": 1000,
+  "frames": [
+    1,
+    1
+  ],
+  "models": [
+    {
+      "glb": "../concrete_stairs/stairs.glb"
+    }
+  ],
+  "cameras": [
+    {
+      "start": 1,
+      "lens": 85,
+      "eye": [
+        0.05,
+        1.5,
+        1.5
+      ],
+      "target": [
+        0.24,
+        3,
+        1.47
+      ],
+      "focus": 1.42,
+      "aperture": 0.01
+    }
+  ],
+  "world": {
+    "image": "../concrete_stairs/textures/kloofendal_43d_clear_puresky.hdr",
+    "turn": 18.6
+  },
+  "style": "photoreal",
+  "photoreal": {
+    "samples": 128,
+    "bounces": 10,
+    "humans": [
+      {
+        "name": "her",
+        "group": "her",
+        "gender": 0,
+        "age": 25,
+        "ancestry": {
+          "caucasian": 1,
+          "asian": 0.3
+        },
+        "weight": 0.42,
+        "muscle": 0.5,
+        "height": 0.55,
+        "proportions": 0.8,
+        "targets": {
+          "head/head-oval": 0.5,
+          "chin/chin-width-decr": 0.25,
+          "chin/chin-bones-decr": 0.3,
+          "nose/nose-scale-horiz-decr": 0.3,
+          "nose/nose-point-width-decr": 0.3,
+          "nose/nose-hump-decr": 0.3,
+          "eyes/l-eye-scale-incr": 0.25,
+          "eyes/r-eye-scale-incr": 0.25,
+          "mouth/mouth-upperlip-volume-incr": 0.3,
+          "mouth/mouth-lowerlip-volume-incr": 0.2,
+          "mouth/mouth-scale-horiz-decr": 0.15,
+          "eyebrows/eyebrows-trans-up": 0.2,
+          "expression/units/caucasian/mouth-corner-puller": 0.12
+        },
+        "pose": {
+          "head": [
+            2,
+            -3,
+            -6
+          ],
+          "neck01": [
+            0,
+            0,
+            -4
+          ],
+          "lowerarm01.R": [
+            -8,
+            0,
+            0
+          ],
+          "upperleg01.L": [
+            -4,
+            -1,
+            0
+          ],
+          "lowerleg01.L": [
+            9,
+            0,
+            0
+          ],
+          "foot.L": [
+            -5,
+            0,
+            6
+          ]
+        },
+        "hair": {
+          "count": 110000,
+          "length": 0.36,
+          "melanin": 0.92,
+          "redness": 0.35,
+          "uneven": 0.35,
+          "curl": 0.003,
+          "turn": 0.16,
+          "frizz": 0.25,
+          "parting": 0.02
+        }
+      }
+    ],
+    "clamp": 0.3
+  },
+  "materials": {
+    "wall": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/concrete_wall_006",
+          "size": 2,
+          "depth": 0.05,
+          "saturation": 0.2,
+          "tint": [
+            1.62,
+            1.8,
+            2.0
+          ],
+          "bump": 1.0
+        },
+        {
+          "from": "../concrete_stairs/textures/Concrete006",
+          "size": 2.3,
+          "tint": [
+            4.1,
+            4.12,
+            4.2
+          ],
+          "bump": 0.8
+        }
+      ],
+      "wear": {
+        "color": [
+          0.045,
+          0.045,
+          0.045
+        ],
+        "corners": 0.25,
+        "strength": 0.6
+      }
+    },
+    "panels": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete030",
+          "size": 2.4,
+          "depth": 0.012,
+          "tint": [
+            0.797,
+            0.849,
+            0.969
+          ],
+          "bump": 1.0
+        },
+        {
+          "from": "../concrete_stairs/textures/Concrete028",
+          "size": 3.4,
+          "tint": [
+            7.1,
+            7.7,
+            8.4
+          ]
+        }
+      ],
+      "wear": {
+        "color": [
+          0.022,
+          0.021,
+          0.02
+        ],
+        "corners": 0.25,
+        "strength": 0.9
+      }
+    },
+    "soffit": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete033",
+          "size": 3,
+          "tint": [
+            1.44,
+            1.262,
+            0.861
+          ],
+          "depth": 0.02,
+          "bump": 1.2
+        },
+        {
+          "from": "../concrete_stairs/textures/Concrete042A",
+          "size": 1.9,
+          "tint": [
+            8.257,
+            9.031,
+            9.849
+          ],
+          "bump": 1.0
+        }
+      ],
+      "wear": {
+        "color": [
+          0.022,
+          0.021,
+          0.02
+        ],
+        "corners": 0.6,
+        "strength": 0.9
+      }
+    },
+    "paving_0": {
+      "color": [
+        0.97,
+        0.97,
+        0.97
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete037",
+          "size": 0.7,
+          "depth": 0.01,
+          "angle": 0,
+          "tint": [
+            0.124,
+            0.122,
+            0.131
+          ],
+          "bump": 2.5
+        }
+      ],
+      "wear": {
+        "color": [
+          0.05,
+          0.05,
+          0.045
+        ],
+        "corners": 0.1,
+        "strength": 0.6
+      }
+    },
+    "paving_1": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete037",
+          "size": 0.7,
+          "depth": 0.01,
+          "angle": 90,
+          "tint": [
+            0.124,
+            0.122,
+            0.131
+          ],
+          "bump": 2.5
+        }
+      ],
+      "wear": {
+        "color": [
+          0.05,
+          0.05,
+          0.045
+        ],
+        "corners": 0.1,
+        "strength": 0.6
+      }
+    },
+    "paving_2": {
+      "color": [
+        0.94,
+        0.94,
+        0.94
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete037",
+          "size": 0.7,
+          "depth": 0.01,
+          "angle": 180,
+          "tint": [
+            0.124,
+            0.122,
+            0.131
+          ],
+          "bump": 2.5
+        }
+      ],
+      "wear": {
+        "color": [
+          0.05,
+          0.05,
+          0.045
+        ],
+        "corners": 0.1,
+        "strength": 0.6
+      }
+    },
+    "step_0": {
+      "color": [
+        0.97,
+        0.97,
+        0.97
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete037",
+          "size": 0.7,
+          "depth": 0.01,
+          "angle": 0,
+          "tint": [
+            0.195,
+            0.192,
+            0.205
+          ],
+          "bump": 2.5
+        }
+      ],
+      "wear": {
+        "color": [
+          0.05,
+          0.05,
+          0.045
+        ],
+        "corners": 0.1,
+        "strength": 0.6
+      }
+    },
+    "step_1": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete037",
+          "size": 0.7,
+          "depth": 0.01,
+          "angle": 90,
+          "tint": [
+            0.195,
+            0.192,
+            0.205
+          ],
+          "bump": 2.5
+        }
+      ],
+      "wear": {
+        "color": [
+          0.05,
+          0.05,
+          0.045
+        ],
+        "corners": 0.1,
+        "strength": 0.6
+      }
+    },
+    "step_2": {
+      "color": [
+        0.94,
+        0.94,
+        0.94
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete037",
+          "size": 0.7,
+          "depth": 0.01,
+          "angle": 180,
+          "tint": [
+            0.195,
+            0.192,
+            0.205
+          ],
+          "bump": 2.5
+        }
+      ],
+      "wear": {
+        "color": [
+          0.05,
+          0.05,
+          0.045
+        ],
+        "corners": 0.1,
+        "strength": 0.6
+      }
+    },
+    "paving_out": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete037",
+          "size": 0.9,
+          "tint": [
+            0.574,
+            0.619,
+            0.733
+          ],
+          "depth": 0.008
+        }
+      ],
+      "wear": {
+        "color": [
+          0.022,
+          0.021,
+          0.02
+        ],
+        "corners": 0.2,
+        "strength": 0.9
+      }
+    },
+    "yellow": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Concrete025",
+          "size": 0.6,
+          "tint": [
+            0.454,
+            0.314,
+            0.025
+          ],
+          "bump": 2
+        },
+        {
+          "from": "../concrete_stairs/textures/Concrete037",
+          "size": 0.45,
+          "tint": [
+            3,
+            3.2,
+            3.8
+          ],
+          "depth": 0.006
+        }
+      ],
+      "wear": {
+        "color": [
+          0.022,
+          0.021,
+          0.02
+        ],
+        "corners": 0.05,
+        "strength": 0.9
+      }
+    },
+    "cream": {
+      "wear": {
+        "color": [
+          0.022,
+          0.021,
+          0.02
+        ],
+        "corners": 0.05,
+        "strength": 0.9
+      },
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Metal016",
+          "size": 0.9,
+          "tint": [
+            1.344,
+            1.41,
+            1.404
+          ],
+          "bump": 0.6
+        }
+      ]
+    },
+    "iron": {
+      "wear": {
+        "color": [
+          0.022,
+          0.021,
+          0.02
+        ],
+        "corners": 0.06,
+        "strength": 0.7
+      },
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Metal024",
+          "size": 0.6,
+          "tint": [
+            5.44,
+            5.622,
+            5.733
+          ]
+        }
+      ]
+    },
+    "grey_pipe": {
+      "wear": {
+        "color": [
+          0.022,
+          0.021,
+          0.02
+        ],
+        "corners": 0.06,
+        "strength": 0.7
+      },
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/Metal016",
+          "size": 0.4,
+          "tint": [
+            1.344,
+            1.41,
+            1.404
+          ]
+        }
+      ]
+    },
+    "parapet": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "tiles": [
+        {
+          "from": "../concrete_stairs/textures/concrete_wall_006",
+          "size": 2,
+          "depth": 0.05,
+          "saturation": 0.2,
+          "tint": [
+            1.62,
+            1.8,
+            2.0
+          ],
+          "bump": 1.0
+        },
+        {
+          "from": "../concrete_stairs/textures/Concrete006",
+          "size": 2.3,
+          "tint": [
+            4.1,
+            4.12,
+            4.2
+          ],
+          "bump": 0.8
+        }
+      ],
+      "wear": {
+        "color": [
+          0.05,
+          0.049,
+          0.047
+        ],
+        "corners": 0.25,
+        "strength": 0.7,
+        "grime": [
+          0.98,
+          0.05
+        ]
+      }
+    }
+  },
+  "post": {
+    "view": "agx",
+    "look": "punchy",
+    "exposure": 5.1,
+    "vignette": 0.4,
+    "bloom": {
+      "strength": 0.12,
+      "threshold": 1.5
+    },
+    "chromatic": 1.5,
+    "grain": 0.015,
+    "grain_size": 1.5,
+    "white": [
+      1,
+      0.97,
+      0.92
+    ],
+    "contrast": 1.25
+  },
+  "lights": [
+    {
+      "type": "point",
+      "pos": [
+        -6.2,
+        3.6,
+        1.6
+      ],
+      "energy": 26,
+      "color": [
+        1,
+        0.62,
+        0.32
+      ],
+      "radius": 0.4
+    }
+  ],
+  "ao": {
+    "radius": 0.45,
+    "strength": 1
+  },
+  "groups": {
+    "her": {
+      "loc": [
+        0.25,
+        3.0,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -12
+      ]
+    }
+  }
+}

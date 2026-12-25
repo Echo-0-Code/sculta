@@ -1,0 +1,31 @@
+# Plain weave, 32 threads each way.
+format 3
+size 512
+meta tile "0.2"
+expose red 90 r 0 1
+expose green 90 g 0 1
+expose blue 90 b 0 1
+
+# Red: thread height. Green: 1 on threads that run across.
+node 1 voronoi scale=32 jitter=0 mode=1 seed=3
+node 2 pixel_processor in=@1 expr="mix(sin(pi*fract(u*32))^0.4*(0.7+0.3*sin(pi*fract(v*32))), sin(pi*fract(v*32))^0.4*(0.7+0.3*sin(pi*fract(u*32))), (floor(u*32)+floor(v*32))%2)" expr_g="mix(tex((floor(u*32)+0.5)/32,0.02),tex(0.52,(floor(v*32)+0.5)/32),(floor(u*32)+floor(v*32))%2)" expr_b="0" expr_a="1"
+node 3 channel in=@2 ch=0
+node 4 channel in=@2 ch=1
+node 5 fbm scale=4 octaves=3 seed=9
+node 6 auto_levels in=@5
+node 10 levels in=@3 out_low=0.6 out_high=1
+node 11 levels in=@4 out_low=0.8 out_high=1
+node 12 blend bg=@10 fg=@11 mode="multiply" opacity=1
+node 13 levels in=@6 out_low=0.85 out_high=1
+node 14 blend bg=@12 fg=@13 mode="multiply" opacity=1
+node 90 tint in=@14 r=0.42 g=0.50 b=0.66
+
+node 40 normal in=@3 strength=0.25
+node 41 ao in=@3 radius=4 intensity=0.8
+node 42 color r=0.95 g=0.95 b=0.95
+
+output basecolor 90
+output normal 40
+output ambient_occlusion 41
+output roughness 42
+output height 3

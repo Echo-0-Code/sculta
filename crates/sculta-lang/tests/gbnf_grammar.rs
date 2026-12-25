@@ -495,6 +495,7 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
         r#"p = box(1,1,1) | mat("a\b")"#,
         "p = box(1,1,1) | mat(\"a\\b\nc\")",
         "pairs = [(7,2)] + [(4,3)]\na = [i // j for (i,j,) in pairs]",
+        "a = [i + j for i in range(2) for j in [0, 5]]",
         "p = icosphere(1) | mat(\"tile_\" + 1)",
         "p = box(2,2,2) \\\n  | move(5,0,0)",
         "p = box(2,2, \\\r\n 2)",

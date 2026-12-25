@@ -121,7 +121,7 @@ fn tools_schema() -> Value {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["deform", "curves", "uv", "normals", "remesh", "scene", "rig", "motion", "character"],
+                        "enum": ["deform", "curves", "uv", "textures", "normals", "remesh", "scene", "rig", "motion", "character"],
                         "description": "Spec topic."
                     },
                     "part": { "type": "string" },
@@ -562,6 +562,7 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
         return Err("ERR: tool arguments must be an object".into());
     }
     check_known_arguments(name, args)?;
+    scene.bounded_text = true;
     match name {
         "eval" => {
             let code = args
@@ -574,7 +575,13 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
             scene.strict_manifold = opt_bool(args, "strict")?.unwrap_or(true);
             let obs = eval_script(scene, Dialect::Pipe, code).map_err(|e| format!("ERR: {e}"))?;
             let mut lines = vec![obs.text];
-            if let Some(crit) = scene.lint(sculta_core::LintOptions::default()).critique_text() {
+            let rep = scene.lint(sculta_core::LintOptions::default());
+            let crit = if scene.bounds_lint_text() {
+                rep.critique_text_bounded()
+            } else {
+                rep.critique_text()
+            };
+            if let Some(crit) = crit {
                 lines.push(crit);
             }
             if out_paths.is_empty() {
@@ -592,7 +599,16 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                     .map_err(|e| format!("ERR: {e}"))
             } else if lint {
                 let rep = scene.lint(sculta_core::LintOptions::default());
-                Ok(ToolOk::text(rep.full_text()))
+                let text = if scene.bounds_lint_text() {
+                    rep.bounded_text(part)
+                } else {
+                    rep.full_text()
+                };
+                // An unknown name matters only when the report was narrowed to it.
+                if let Some(part) = part.filter(|_| text.starts_with("lint for part ")) {
+                    scene.observe_part(part).map_err(|e| format!("ERR: {e}"))?;
+                }
+                Ok(ToolOk::text(text))
             } else if let Some(part) = part {
                 let mut text = scene.observe_part(part).map_err(|e| format!("ERR: {e}"))?;
                 if let Ok((name, feats)) = scene.features(Some(part)) {
@@ -1114,7 +1130,7 @@ mod tests {
         let topic_prop = &inspect["inputSchema"]["properties"]["topic"];
         assert_eq!(
             topic_prop["enum"],
-            json!(["deform", "curves", "uv", "normals", "remesh", "scene", "rig", "motion", "character"])
+            json!(["deform", "curves", "uv", "textures", "normals", "remesh", "scene", "rig", "motion", "character"])
         );
         assert!(topic_prop["description"].as_str().is_some());
 
@@ -2073,5 +2089,77 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         let mut r = reader(b"0123456789", 4);
         assert!(matches!(read(&mut r, 8), Frame::TooLong));
         assert!(matches!(read(&mut r, 8), Frame::Eof));
+    }
+
+    /// `n` bars in a row, each touching the next; `len` 10 makes them trip EXTREME_ASPECT.
+    fn issue_919_bars(n: usize, len: f64) -> String {
+        (0..n)
+            .map(|i| format!("p{i:03} = box({len}, 0.2, 0.2, at=(0, {:.1}, 0))\n", i as f64 * 0.2))
+            .collect()
+    }
+
+    #[test]
+    fn issue_919_large_scene_text_is_bounded_with_exact_counts() {
+        let mut scene = Scene::new();
+        let ev = handle_tool_call(&mut scene, "eval", &json!({ "code": issue_919_bars(400, 10.0) }));
+        assert!(!ev.is_error, "{}", ev.text);
+        assert!(ev.text.len() < 5_000, "{}", ev.text.len());
+        for want in [
+            "parts=400",
+            "+388 more parts (all WT=ok); inspect(part=\"<name>\") shows one",
+            "; +388 more changes",
+            "lint[WARN|EXTREME_ASPECT]: +388 more; inspect(part=\"<name>\", lint=true)",
+        ] {
+            assert!(ev.text.contains(want), "missing {want:?}:\n{}", ev.text);
+        }
+
+        let lint = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true })).text;
+        assert!(lint.len() < 3_000, "{}", lint.len());
+        assert!(lint.starts_with("LINT: 400 finding(s)"), "{lint}");
+        assert!(lint.contains("- [WARN|EXTREME_ASPECT] +388 more;"), "{lint}");
+        assert!(lint.contains("+387 more CONTACT;"), "{lint}");
+
+        // A part that the summary left out can be asked for.
+        assert!(!lint.contains("p200"), "{lint}");
+        let one = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true, "part": "p200" })).text;
+        assert!(one.contains("EXTREME_ASPECT] p200:") && one.contains("p199<->p200=CONTACT"), "{one}");
+        assert!(one.contains("p200<->p201=CONTACT") && !one.contains("p300"), "{one}");
+        let bad = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true, "part": "nope" }));
+        assert!(bad.is_error, "{}", bad.text);
+
+        let plain = handle_tool_call(&mut scene, "inspect", &json!({})).text;
+        assert!(plain.len() < 3_000 && plain.contains("+388 more parts"), "{plain}");
+    }
+
+    #[test]
+    fn issue_919_bad_parts_are_never_left_out() {
+        let mut scene = Scene::new();
+        for i in 0..30 {
+            let mut open = sculta_core::primitives::make_box(0.5, 1.0, 0.5, 1);
+            open.translate(sculta_core::math::Vec3::new(f64::from(i), 0.0, 5.0));
+            open.faces.pop();
+            scene.set_part(format!("q{i:02}"), open).expect("open part");
+        }
+        let code = issue_919_bars(40, 1.0);
+        let ev = handle_tool_call(&mut scene, "eval", &json!({ "code": code, "strict": false }));
+        assert!(ev.text.starts_with("ERR"), "{}", ev.text);
+        let lint = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true })).text;
+        for i in 0..30 {
+            assert!(ev.text.contains(&format!("- q{i:02}: ")), "part line q{i:02}");
+            assert!(ev.text.contains(&format!("part 'q{i:02}' invalid solid")), "warning q{i:02}");
+            assert!(lint.contains(&format!("INVALID_SOLID] q{i:02}:")), "lint q{i:02}:\n{lint}");
+        }
+    }
+
+    #[test]
+    fn issue_919_small_scene_text_is_unchanged() {
+        // 24 touching bars have more than 24 contacts, but the scene itself is small.
+        let mut scene = Scene::new();
+        let ev = handle_tool_call(&mut scene, "eval", &json!({ "code": issue_919_bars(24, 10.0) }));
+        assert!(!ev.text.contains(" more"), "{}", ev.text);
+        let lint = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true })).text;
+        assert_eq!(lint, scene.lint(sculta_core::LintOptions::default()).full_text());
+        let with_part = handle_tool_call(&mut scene, "inspect", &json!({ "lint": true, "part": "p001" }));
+        assert_eq!(with_part.text, lint);
     }
 }

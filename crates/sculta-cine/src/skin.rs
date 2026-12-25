@@ -443,6 +443,32 @@ pub(crate) fn materials(bytes: &[u8]) -> Result<Vec<Value>, String> {
     Ok(Glb::parse(bytes)?.json["materials"].as_array().cloned().unwrap_or_default())
 }
 
+/// The normal and metallic-roughness images of a `.glb`'s materials, by material name.
+pub(crate) fn relief(bytes: &[u8]) -> Result<Vec<(String, crate::tex::PbrMaps)>, String> {
+    let g = Glb::parse(bytes)?;
+    let (mut cut, mut out) = (Vec::new(), Vec::new());
+    for m in g.json["materials"].as_array().into_iter().flatten() {
+        let pbr = &m["pbrMetallicRoughness"];
+        // The mesh's UVs went through the transform of the first of these it has.
+        let moved = [&pbr["baseColorTexture"], &m["emissiveTexture"]].into_iter().find(|t| !t.is_null());
+        let mut read = |info: &Value| {
+            (texture_transform(Some(info)) == texture_transform(moved)).then(|| g.image(info, &mut cut)).flatten()
+        };
+        let name = m["name"].as_str().unwrap_or("default").to_string();
+        let (normal, mr) = (read(&m["normalTexture"]), read(&pbr["metallicRoughnessTexture"]));
+        if normal.is_none() && mr.is_none() {
+            continue;
+        }
+        let factor = |v: &Value| v.as_f64().unwrap_or(1.0) as f32;
+        let maps = crate::tex::PbrMaps::relief(
+            normal.as_ref().map(|(d, _)| (&**d, factor(&m["normalTexture"]["scale"]))),
+            mr.as_ref().map(|(d, _)| (&**d, factor(&pbr["roughnessFactor"]), factor(&pbr["metallicFactor"]))),
+        );
+        out.push((name.clone(), maps.map_err(|e| format!("material {name}: {e}"))?));
+    }
+    Ok(out)
+}
+
 /// Read `bytes` as an animated model: one part per mesh node, posed at
 /// `frame`, and the record to pose them again later. Without a `clip` it stays at rest.
 pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32, group: Option<String>, fps: f32, frame: f32) -> Result<(), String> {
@@ -609,10 +635,15 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             double_sided: m["doubleSided"].as_bool().unwrap_or(false),
             maps,
             procedural: None,
+            tiles: Vec::new(),
+            relief: None,
             fade: None,
             emissive_map,
             wear: None,
             alpha_mode: crate::AlphaMode::Opaque,
+            transmission: m["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().map_or(0.0, |t| t.clamp(0.0, 1.0) as f32),
+            ior: m["extensions"]["KHR_materials_ior"]["ior"].as_f64().map_or(1.5, |i| i.max(1.0) as f32),
+            flesh: None,
         });
     }
     // Primitives without a material, or a model without any, get the default.
@@ -629,10 +660,15 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             double_sided: false,
             maps: None,
             procedural: None,
+            tiles: Vec::new(),
+            relief: None,
             fade: None,
             emissive_map: None,
             wear: None,
             alpha_mode: crate::AlphaMode::Opaque,
+            transmission: 0.0,
+            ior: 1.5,
+            flesh: None,
         });
     }
     let first = scene.posed.len();
@@ -755,11 +791,20 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             radius: 0.0,
             lo: [0.0; 3],
             hi: [0.0; 3],
+            rest: None,
+            hollow: None,
         }));
         scene.posed.push(posed);
     }
     pose_range(scene, first, fps, frame);
     Ok(())
+}
+
+/// The corners of a posed part as its mesh has them, sized as the part is now.
+pub(crate) fn resting(p: &Posed, now: &Part) -> Vec<V3> {
+    let size = |v: &[V3]| v.chunks_exact(3).map(|c| f64::from(math::len(math::cross(math::sub(c[1], c[0]), math::sub(c[2], c[0]))))).sum::<f64>();
+    let k = (size(&now.pos) / size(&p.pos).max(1e-30)).sqrt() as f32;
+    p.pos.iter().map(|&q| math::scale(zup(q), k)).collect()
 }
 
 /// Pose every animated part for frame time `f`.

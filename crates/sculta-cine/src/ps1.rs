@@ -29,6 +29,22 @@ pub struct Ps1 {
     /// The PS1's 4x4 ordered dither.
     #[serde(default = "yes")]
     pub dither: bool,
+    /// Where the light from lamps and suns is worked out.
+    #[serde(default)]
+    pub lighting: Lighting,
+}
+
+/// Where the light from lamps and suns, shadows included, is worked out. Textures,
+/// vertex colours and emission are per pixel in every case.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lighting {
+    /// At each triangle's corners, then blended across it (Gouraud).
+    Vertex,
+    /// Once at each triangle's centre (flat).
+    Face,
+    #[default]
+    Pixel,
 }
 
 fn one() -> f32 {
@@ -44,7 +60,7 @@ fn yes() -> bool {
 }
 
 /// The style resolved against its shot, whose `width` and `height` are then the rendered size.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Retro {
     pub snap: f32,
     pub affine: f32,
@@ -53,6 +69,21 @@ pub struct Retro {
     pub upscale: usize,
     /// Size of the frames written.
     pub out: [usize; 2],
+    pub lighting: Lighting,
+}
+
+/// `--changed` keys hash this text, so per-pixel lighting is left out of it:
+/// frames keyed before there was a choice stay current.
+impl std::fmt::Debug for Retro {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Retro { snap, affine, color_bits, dither, upscale, out, lighting } = self;
+        let mut s = f.debug_struct("Retro");
+        s.field("snap", snap).field("affine", affine).field("color_bits", color_bits).field("dither", dither).field("upscale", upscale).field("out", out);
+        if *lighting != Lighting::Pixel {
+            s.field("lighting", lighting);
+        }
+        s.finish()
+    }
 }
 
 /// Parse a shot file's text. With `"style": "ps1"`, or `force`, set the style up:
@@ -63,7 +94,7 @@ pub fn parse(text: &str, force: bool) -> Result<Shot, String> {
     match shot.style.as_deref() {
         None if !force => return Ok(shot),
         None | Some("ps1") => {}
-        Some(other) => return Err(format!("style `{other}`: expected ps1")),
+        Some(other) => return Err(format!("the file asks for style `{other}`, not `ps1`")),
     }
     let file: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if file.get("samples").is_none() {
@@ -100,7 +131,7 @@ pub fn parse(text: &str, force: bool) -> Result<Shot, String> {
     }
     [shot.width, shot.height] = render;
     shot.style = Some("ps1".into());
-    shot.retro = Some(Retro { snap: set.snap, affine: set.affine, color_bits: set.color_bits, dither: set.dither, upscale, out });
+    shot.retro = Some(Retro { snap: set.snap, affine: set.affine, color_bits: set.color_bits, dither: set.dither, upscale, out, lighting: set.lighting });
     Ok(shot)
 }
 

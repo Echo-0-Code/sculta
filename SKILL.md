@@ -90,7 +90,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `cyl(r, h, segs=32, axis=x\|y\|z, at=, z0=)` | Cylinder (`axis=x`, `y`, or `z` unquoted, default `z`; `segs=6` gives hex vertices at `k*60°`) |
 | `cone(r0, r1, h)` | Frustum / cone |
 | `sphere(r, segs=32, rings=)` | UV sphere (`rings` = latitude bands, default `max(segs/2, 12)`; set both low for a faceted ball) |
-| `terrain(size=(x,y), cells=(nx,ny), noise=[(freq,height),...], seed=0)` | Height field ground with a closed skirt; `\| flatten(path, width, z)`, `raise`/`dig(at, radius, h)`, `ground_color()`; place props with `ground_z(ground, x, y)` |
+| `terrain(size=(x,y), cells=(nx,ny), noise=[(freq,height),...], seed=0)` | Height field ground with a closed skirt; `heightmap="h.png", heights=(lo,hi)` reads an image, `anchor=(x,y)` makes cells finer there; `\| flatten(path, width, z)`, `raise`/`dig(at, radius, h)`, `ground_color()`; place props with `ground_z(ground, x, y)` |
 | `icosphere(r, subdiv=1)` | Icosphere: near-equal triangles with no poles, `20 * 4^subdiv` faces (subdiv 0..5; the shape Blender calls Ico Sphere) |
 | `torus(R, r, segs=32, rings=)` | Major radius `R` and tube radius `r` must satisfy `0 < r < R`. Use `segs` around the ring and `rings` around the tube (default `max(segs/2, 12)`). Try `segs=6, rings=4` for a low-poly ring. |
 | `pipe(ro, ri, h)` | Hollow cylindrical tube (`segs=32`, 3..128) |
@@ -129,6 +129,8 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
 - **Materials, State & Spatial Queries:**
   - `mat("name", color=(r,g,b[,a]), metallic=0.0, roughness=0.5, alpha=1.0, emissive=(r,g,b), emissive_strength=1.0, transmission=0.0, ior=1.5, double_sided=false, faces=)` | `color(r,g,b[,a], alpha=)`
+    - `mat("crate", texture="wood")` covers a part with a repeating surface: wood, stone, brick, metal, paint, rust, leather, cloth, concrete or ground. `color=` recolours it, `seed=` varies it, `tile=1.5` sets the size of a repeat, `style="retro"` gives a small 16-colour version (`sculta spec --topic textures`).
+    - `texture=` can also be a `.tcgraph` recipe, a folder of `*basecolor.png`/`*normal.png`/`*orm.png`, or one PNG/JPEG. Parts need no `unwrap`. `sculta render` shows the plain colour; export a `.glb` and use `sculta shot` to see the images. See `docs/textures.md`.
     - `mat("wood")` creates a default grey material. Repeat the original arguments to reuse its appearance. Sculta warns if both definitions remain on scene faces.
     - Two definitions under one name keep that name on export (valid glTF, but Blender renames the second `name.001`). For a colour palette, pass or build a distinct name per colour: `def book(c, n) = box(1,1,1) | mat("book_" + n, color=c)` — `+` joins strings and numbers (`"tile_" + i` → `tile_0`).
     - Colors are display **sRGB** (`0..1`; values outside are clamped with a warning, so divide 0-255 by 255) and automatically converted to linear RGB in glTF `.glb` export (matching Sculta's PNG preview).

@@ -18,51 +18,17 @@ pub struct TextureSet {
 }
 
 impl TextureSet {
-    /// Reads `*basecolor.png` (or `*albedo.png`), `*normal.png` and `*orm.png` from `dir`.
+    /// Reads `*basecolor.png` (or `*albedo.png`), `*normal.png` and `*orm.png` (or
+    /// `*occlusionroughnessmetallic.png`, the name glTF export presets use) from `dir`.
     pub fn from_dir(material: &str, dir: &Path) -> Result<Self, String> {
-        let mut files: Vec<_> = std::fs::read_dir(dir)
-            .map_err(|e| format!("texture folder '{}': {e}", dir.display()))?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .collect();
-        files.sort();
-        let find = |suffixes: &[&str]| -> Result<Option<Vec<u8>>, String> {
-            let mut hits = files.iter().filter(|p| {
-                let name = p
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase();
-                suffixes.iter().any(|s| name.ends_with(s))
-            });
-            let Some(path) = hits.next() else {
-                return Ok(None);
-            };
-            if hits.next().is_some() {
-                return Err(format!(
-                    "texture folder '{}' has more than one {} file",
-                    dir.display(),
-                    suffixes[0]
-                ));
-            }
-            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                return Err(format!("{} is not a PNG", path.display()));
-            }
-            Ok(Some(bytes))
-        };
-        let set = Self {
+        let files = sculta_core::map_files::MapFiles::from_dir(dir)?;
+        let owned = |map: Option<std::sync::Arc<[u8]>>| map.map(|bytes| bytes.to_vec());
+        Ok(Self {
             material: material.to_string(),
-            base_color: find(&["basecolor.png", "albedo.png"])?,
-            normal: find(&["normal.png"])?,
-            orm: find(&["orm.png"])?,
-        };
-        if set.base_color.is_none() && set.normal.is_none() && set.orm.is_none() {
-            return Err(format!(
-                "texture folder '{}' has no *basecolor.png, *normal.png or *orm.png",
-                dir.display()
-            ));
-        }
-        Ok(set)
+            base_color: owned(files.base_color),
+            normal: owned(files.normal),
+            orm: owned(files.orm),
+        })
     }
 
     /// Parses a `material=folder` command-line value.
