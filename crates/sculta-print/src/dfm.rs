@@ -1140,7 +1140,10 @@ pub fn audit_mesh(
             }
         }
 
-        for p_verts in plateau_verts.values() {
+        // Lowest vertex index first, so the reported island location is stable.
+        let mut plateaus: Vec<Vec<usize>> = plateau_verts.into_values().collect();
+        plateaus.sort_unstable_by_key(|p| p[0]);
+        for p_verts in &plateaus {
             let z_p = p_verts
                 .iter()
                 .map(|&vi| mesh.verts[vi].z)
