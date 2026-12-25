@@ -1,0 +1,23 @@
+# Red brick wall, two metres wide. Cook it with:
+#   sculta-texture cook examples/textures/brick.tcgraph --out brick
+format 3
+size 1024
+expose rows 1 rows 2 32
+expose wear 3 opacity 0 1
+
+# Height: bricks with rounded edges, roughened by noise.
+node 1 bricks rows=26 cols=8 mortar=0.06 bevel=0.12 offset=0.5 lum_var=0.25 seed=2
+node 2 fbm scale=16 octaves=6 seed=7
+node 3 blend bg=@1 fg=@2 mode="multiply" opacity=0.35
+
+# Colour: a gradient over the height, so mortar, brick and worn edges differ.
+node 4 colorize in=@3 p0=0 r0=0.42 g0=0.40 b0=0.37 p1=0.12 r1=0.40 g1=0.36 b1=0.32 p2=0.25 r2=0.30 g2=0.11 b2=0.07 p3=1 r3=0.62 g3=0.27 b3=0.18
+node 5 normal in=@3 strength=0.6
+node 6 ao in=@3 radius=6 intensity=1.2
+node 7 levels in=@2 out_low=0.75 out_high=0.98
+
+output basecolor 4
+output normal 5
+output ambient_occlusion 6
+output roughness 7
+output height 3

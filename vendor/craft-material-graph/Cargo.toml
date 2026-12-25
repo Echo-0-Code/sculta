@@ -1,0 +1,14 @@
+# Written for this copy; the original uses craft-libs' workspace settings. See README.md.
+[package]
+name = "craft-material-graph"
+description = "Text material graphs with a CPU reference evaluator and GPU acceleration interfaces"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+repository = "https://github.com/storytold/craft-libs"
+publish = false
+
+[dependencies]
+libm = "0.2.16"
+rayon = "1"

@@ -11,7 +11,9 @@ members = [
     "crates/sculta-cad",
     "crates/sculta-gamedev",
     "crates/sculta-cine",
+    "crates/sculta-texture",
 ]
+exclude = ["vendor/craft-material-graph"]
 default-members = [
     "crates/sculta-core",
     "crates/sculta-lang",

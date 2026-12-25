@@ -6,7 +6,7 @@ First-pass models are made in Sculta, then exported for Godot 4.7. This is Lost 
 | --- | --- |
 | Model, UVs, LODs, colliders, sockets | `sculta`, `sculta-gamedev compile` |
 | Pre-broken chunks for destructible props (lrd_destruction) | `fracture("part", n=8)`, then `LRDFractureBake.from_scene()` |
-| Tiling PBR materials | `tools/lrd/material_maps.py` (MaterialCraft), then `--texture <material>=<folder>` |
+| Tiling PBR materials | `sculta-texture cook` ([textures.md](textures.md)) or `tools/lrd/material_maps.py` (MaterialCraft), then `--texture <material>=<folder>` |
 | Baked lighting and AO atlas per room | `sculta-gamedev bake-light` |
 | Skinned models with animation clips | `sculta eval --rigged`, or `sculta-gamedev rigged` for a Godot character (also writes a `.tscn`) |
 | Humanoid clips to start from (KayKit, Quaternius, or any humanoid `.glb`) | `motion("walk", "kaykit/Walking_A")`, `sculta motion list` and `show` |

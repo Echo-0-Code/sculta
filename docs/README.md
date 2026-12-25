@@ -17,6 +17,7 @@ flowchart LR
   subgraph Addons["Addon Crates"]
     CINE["sculta-cine (sculta shot)"]
     GAME["sculta-gamedev (game assets, bake-light)"]
+    TEX["sculta-texture (tiling PBR textures)"]
     PRT["sculta-print (3D printing)"]
     CAD["sculta-cad (CAD and STEP import)"]
   end
