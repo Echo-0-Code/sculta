@@ -35,6 +35,7 @@ use crate::vcache::{analyze_vertex_cache, build_vertex_fetch_remap, optimize_ver
 use crate::vcolor::{bake_vertex_colors, srgb_to_linear_f32, BakeOptions};
 use crate::{GameError, Result};
 use sculta_core::math::Vec3;
+use sculta_core::mesh::{Texture, TextureAlpha};
 use sculta_core::{Material, PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -51,9 +52,10 @@ pub struct CompileOptions {
     /// Scale so the model is this many units tall (Z extent), overriding `scale`. Games read glTF as metres.
     #[serde(default)]
     pub target_height: Option<f64>,
-    /// UV0 strategy: `Box` (world-scale tiling) or `Atlas` (Hullyeah adaptive non-overlapping `[0,1]^2`).
+    /// UV0 strategy: `Box` (the mesh's own UVs, world-scale tiling where it has none) or `Atlas` (Hullyeah adaptive non-overlapping `[0,1]^2`).
     pub uv0_mode: Uv0Mode,
-    /// Meters per UV tile for world-scale box UV0 (`None` preserves existing mesh UVs if present).
+    /// Meters per UV tile for world-scale box UV0 on every face. `None` keeps the UVs faces already
+    /// have and box-projects the rest at the engine's default scale.
     pub box_uv_meters: Option<f64>,
     /// Emit non-overlapping lightmap `TEXCOORD_1`.
     pub generate_uv1: bool,
@@ -119,7 +121,7 @@ impl CompileOptions {
             scale: 1.0,
             target_height: None,
             uv0_mode: Uv0Mode::Box,
-            box_uv_meters: Some(preset.default_box_uv_meters),
+            box_uv_meters: None,
             generate_uv1: preset.default_lightmap_uv1,
             uv1_res: 512,
             uv1_gutter_px: 4.0,
@@ -211,6 +213,25 @@ fn sculta_to_gltf_norm(n: Vec3) -> [f32; 3] {
     [nu.x as f32, nu.z as f32, -nu.y as f32]
 }
 
+/// UVs of a mesh, which run up the image, as glTF stores them: down it.
+fn v_down(mut uvs: Vec<Vec<[f32; 2]>>) -> Vec<Vec<[f32; 2]>> {
+    for uv in uvs.iter_mut().flatten() {
+        uv[1] = 1.0 - uv[1];
+    }
+    uvs
+}
+
+/// Slot in `out` for `m`: one of `alike` (slots whose values equal `m`'s) with the same images, or a new one.
+fn shared_material(out: &mut PolyMesh, alike: &mut Vec<u16>, m: &Material) -> u16 {
+    if let Some(&id) = alike.iter().find(|&&id| out.materials[id as usize].images() == m.images()) {
+        return id;
+    }
+    let id = out.materials.len() as u16;
+    out.materials.push(m.clone());
+    alike.push(id);
+    id
+}
+
 /// Combine multiple scene parts non-destructively (no CSG boolean!) into one merged `PolyMesh`
 /// preserving every face's material (deduplicated by material properties) and tags.
 #[must_use]
@@ -218,7 +239,8 @@ pub fn merge_parts_non_boolean(parts: &[&PolyMesh]) -> PolyMesh {
     let mut out = PolyMesh::new();
     out.materials.clear();
 
-    let mut mat_lookup: HashMap<String, u16> = HashMap::new();
+    // Materials with the same values are one only if they use the same images as well.
+    let mut mat_lookup: HashMap<String, Vec<u16>> = HashMap::new();
     let mat_key = |m: &Material| -> String {
         format!(
             "{}|{:.4},{:.4},{:.4},{:.4}|{:.4}|{:.4}|{:.4},{:.4},{:.4}|{:.4}|{:.4}|{:.4}|{}",
@@ -252,21 +274,11 @@ pub fn merge_parts_non_boolean(parts: &[&PolyMesh]) -> PolyMesh {
         if part.materials.is_empty() {
             let def = Material::default();
             let k = mat_key(&def);
-            let gid = *mat_lookup.entry(k).or_insert_with(|| {
-                let id = out.materials.len() as u16;
-                out.materials.push(def);
-                id
-            });
-            local_to_global.push(gid);
+            local_to_global.push(shared_material(&mut out, mat_lookup.entry(k).or_default(), &def));
         } else {
             for m in &part.materials {
                 let k = mat_key(m);
-                let gid = *mat_lookup.entry(k).or_insert_with(|| {
-                    let id = out.materials.len() as u16;
-                    out.materials.push(m.clone());
-                    id
-                });
-                local_to_global.push(gid);
+                local_to_global.push(shared_material(&mut out, mat_lookup.entry(k).or_default(), m));
             }
         }
 
@@ -352,6 +364,8 @@ struct GlbBuilder {
     texture_sets: Vec<TextureSet>,
     /// glTF texture indices per texture set, filled on first use.
     set_textures: Vec<Option<[Option<usize>; 3]>>,
+    /// Images that came with the model's own materials, and their glTF texture indices.
+    model_textures: Vec<(Texture, usize)>,
 }
 
 impl GlbBuilder {
@@ -371,6 +385,59 @@ impl GlbBuilder {
             variant_names: Vec::new(),
             texture_sets: Vec::new(),
             set_textures: Vec::new(),
+            model_textures: Vec::new(),
+        }
+    }
+
+    /// Texture index of an image the model came with, written once however many materials use it.
+    fn model_texture(&mut self, t: &Texture) -> usize {
+        // The alpha mode belongs to the material, not to the glTF texture.
+        let t = Texture { alpha: TextureAlpha::Opaque, ..t.clone() };
+        if let Some((_, tex)) = self.model_textures.iter().find(|(known, _)| *known == t) {
+            return *tex;
+        }
+        let tex = self.push_png_texture(&t.name, &t.data);
+        if let Some(image) = self.images.last_mut() {
+            image["mimeType"] = json!(t.mime);
+        }
+        let sampler: Map<String, Value> = ["magFilter", "minFilter", "wrapS", "wrapT"]
+            .iter()
+            .zip(t.sampler)
+            .filter(|(_, v)| *v != 0)
+            .map(|(k, v)| ((*k).to_string(), json!(v)))
+            .collect();
+        self.textures[tex]["sampler"] = json!(self.samplers.len());
+        self.samplers.push(Value::Object(sampler));
+        self.model_textures.push((t, tex));
+        tex
+    }
+
+    /// Point `obj` at the images `m` came with. A texture set for the material goes on top.
+    fn attach_model_textures(&mut self, obj: &mut Map<String, Value>, m: &Material) {
+        if let Some(t) = &m.base_color_tex {
+            obj["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": self.model_texture(t) });
+            match t.alpha {
+                TextureAlpha::Opaque => {}
+                TextureAlpha::Blend => {
+                    obj.insert("alphaMode".into(), json!("BLEND"));
+                }
+                TextureAlpha::Mask(cutoff) => {
+                    obj.insert("alphaMode".into(), json!("MASK"));
+                    obj.insert("alphaCutoff".into(), json!(f32::from_bits(cutoff)));
+                }
+            }
+        }
+        if let Some(t) = &m.metallic_roughness_tex {
+            obj["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({ "index": self.model_texture(t) });
+        }
+        for (key, map) in [
+            ("normalTexture", &m.normal_tex),
+            ("occlusionTexture", &m.occlusion_tex),
+            ("emissiveTexture", &m.emissive_tex),
+        ] {
+            if let Some(t) = map {
+                obj.insert(key.into(), json!({ "index": self.model_texture(t) }));
+            }
         }
     }
 
@@ -845,6 +912,7 @@ impl GlbBuilder {
             obj.insert("extensions".into(), Value::Object(exts));
         }
 
+        self.attach_model_textures(&mut obj, m);
         if let Some(i) = self.texture_sets.iter().position(|s| s.material == m.name) {
             let [base, normal, orm] = self.textures_for_set(i);
             let pbr = &mut obj["pbrMetallicRoughness"];
@@ -1447,18 +1515,16 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
                 let uvs = match opts.box_uv_meters {
                     Some(scale) => project_box_uv0(&working, scale),
                     None => {
-                        let has_all = working
-                            .faces
-                            .iter()
-                            .all(|f| f.uvs.len() == f.verts.len() && !f.uvs.is_empty());
-                        if has_all {
-                            working.faces.iter().map(|f| f.uvs.clone()).collect()
-                        } else {
-                            project_box_uv0(&working, opts.engine.preset().default_box_uv_meters)
+                        let mut uvs = project_box_uv0(&working, opts.engine.preset().default_box_uv_meters);
+                        for (uv, f) in uvs.iter_mut().zip(&working.faces) {
+                            if f.uvs.len() == f.verts.len() {
+                                uv.clone_from(&f.uvs);
+                            }
                         }
+                        uvs
                     }
                 };
-                (uvs, None)
+                (v_down(uvs), None)
             }
         };
     for (f, uv) in working.faces.iter_mut().zip(lod0_uv0.iter()) {
@@ -1650,7 +1716,7 @@ pub fn compile_game_mesh(mesh: &PolyMesh, opts: &CompileOptions) -> Result<Compi
             let scale = opts
                 .box_uv_meters
                 .unwrap_or_else(|| opts.engine.preset().default_box_uv_meters);
-            project_box_uv0(&lvl.mesh, scale)
+            v_down(project_box_uv0(&lvl.mesh, scale))
         };
         let lod_vcol = opts
             .bake_vcolor

@@ -108,7 +108,10 @@ pub fn tools_list_json() -> Value {
             "split_parts",
             json!({ "type": "boolean", "description": "Split multi-part .sculta scene into individually grounded .glb tiles inside 'out' directory" }),
         ),
-        ("box_uv_meters", json!({ "type": "number" })),
+        (
+            "box_uv_meters",
+            json!({ "type": "number", "description": "Replace every UV0 with a box projection of this many metres per tile (default: keep the model's UVs; 1.0 for faces without)" }),
+        ),
         ("generate_uv1", json!({ "type": "boolean" })),
         ("uv1_res", json!({ "type": "integer" })),
         ("generate_tangents", json!({ "type": "boolean" })),

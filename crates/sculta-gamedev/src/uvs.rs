@@ -77,6 +77,7 @@ impl Vec2 {
 ///
 /// Projection planes keep Z-up upright on all vertical walls (`+X`, `-X`, `+Y`, `-Y`) so bricks,
 /// wood grain, and paneling never rotate sideways across corners, and project `+Z`/`-Z` onto `XY`.
+/// They are UVs as meshes hold them, V up; glTF's V runs down.
 #[must_use]
 pub fn project_box_uv0(mesh: &PolyMesh, scale_per_uv: f64) -> Vec<Vec<[f32; 2]>> {
     let inv = if scale_per_uv.is_finite() && scale_per_uv > 1e-9 {
@@ -1303,7 +1304,8 @@ fn relax_chart_arap(
 }
 
 /// Compute Lengyel / MikkTSpace-compatible per-vertex orthogonalized tangents `[tx, ty, tz, w]`
-/// where `w ∈ {-1.0, +1.0}` encodes bitangent handedness `B = w * (N × T)`.
+/// where `w ∈ {-1.0, +1.0}` encodes bitangent handedness `B = w * (N × T)`. `uvs` are as glTF
+/// stores them (V down the image) and `B` points up the image, as its +Y-up normal maps need.
 ///
 /// Called on seam-split shading vertices (preserving hard normal seams per Hullyeah PR #8)
 /// and **before** vertex-cache reordering (per `zeux/meshoptimizer#527`).
@@ -1385,7 +1387,7 @@ pub fn compute_triangle_tangents(
         let (t_unit, handedness) = if t_orth.len_sq() > 1e-12 {
             let tu = t_orth.normalized();
             let b_raw = Vec3::new(tan2[i][0], tan2[i][1], tan2[i][2]);
-            let w = if n_unit.cross(tu).dot(b_raw) < 0.0 {
+            let w = if n_unit.cross(tu).dot(b_raw) > 0.0 {
                 -1.0_f32
             } else {
                 1.0_f32

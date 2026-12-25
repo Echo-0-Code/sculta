@@ -76,10 +76,22 @@ pub fn export_rigged(
     names: Option<&BoneNames>,
 ) -> Result<Vec<String>, SceneError> {
     let rig = load_rig(scene, opts)?;
-    match names {
+    let mut notes = match names {
         Some(names) => scene.export_rigged_glb_path_named(&rig, glb, game, names),
         None => scene.export_rigged_glb_path_with(&rig, glb, game),
+    }?;
+    if game.is_some() {
+        let mapped = |name: &String| {
+            scene.get_part(name).is_ok_and(|mesh| {
+                mesh.materials.iter().any(|m| m.normal_tex.is_some() || m.metallic_roughness_tex.is_some() || m.occlusion_tex.is_some())
+            })
+        };
+        let parts: Vec<String> = scene.part_names().into_iter().filter(mapped).collect();
+        if !parts.is_empty() {
+            notes.push(format!("game-ready: normal, roughness and occlusion maps are not in the atlas: {}", parts.join(", ")));
+        }
     }
+    Ok(notes)
 }
 
 /// `--bone-names`: a built-in scheme, or a JSON file with names of your own.

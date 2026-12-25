@@ -148,6 +148,15 @@ impl<'a> GlbTextures<'a> {
         if let Some(t) = &mat.emissive_tex {
             obj["emissiveTexture"] = serde_json::json!({ "index": self.index(t) });
         }
+        if let Some(t) = &mat.normal_tex {
+            obj["normalTexture"] = serde_json::json!({ "index": self.index(t) });
+        }
+        if let Some(t) = &mat.metallic_roughness_tex {
+            obj["pbrMetallicRoughness"]["metallicRoughnessTexture"] = serde_json::json!({ "index": self.index(t) });
+        }
+        if let Some(t) = &mat.occlusion_tex {
+            obj["occlusionTexture"] = serde_json::json!({ "index": self.index(t) });
+        }
     }
 
     fn index(&mut self, t: &'a Texture) -> usize {
@@ -483,7 +492,8 @@ fn compute_group_tangents(
             ];
             let b = tan2[k];
             let handed = n_cross_t[0] * b[0] + n_cross_t[1] * b[1] + n_cross_t[2] * b[2];
-            let w = if handed < 0.0 { -1.0f32 } else { 1.0f32 };
+            // glTF UVs run down the image, and the bitangent of a +Y-up normal map points up it.
+            let w = if handed > 0.0 { -1.0f32 } else { 1.0f32 };
             out.push([tu[0] as f32, tu[1] as f32, tu[2] as f32, w]);
         } else {
             let fb = ortho_unit_f32(normals[k]);
@@ -1368,9 +1378,12 @@ pub(crate) fn write_grouped_scene_glb(
                 textures.attach(&mut obj, mat, !p.uvs.is_empty());
                 // Same factors but different images (or none) must stay separate materials.
                 let key = format!(
-                    "{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}:{}:{}:{}",
                     gltf_material_dedup_key(mat),
                     obj["pbrMetallicRoughness"]["baseColorTexture"],
+                    obj["pbrMetallicRoughness"]["metallicRoughnessTexture"],
+                    obj["normalTexture"],
+                    obj["occlusionTexture"],
                     obj["emissiveTexture"],
                     obj["alphaMode"],
                     obj["alphaCutoff"]

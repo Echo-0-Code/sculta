@@ -40,7 +40,7 @@ fn print_help() {
          \x20   --weighted-normal-power <p>                FWN area exponent (default: 2.0)\n\
          \x20   --texture <mat=folder>                     Embed basecolor/normal/orm PNGs on mat (repeatable)\n\
          \x20   --variant <Name=mat:r,g,b[:m[:r]];...>     Add KHR_materials_variants finish/theme (repeatable)\n\
-         \x20   --box-uv <meters>                          World-scale UV0 meters per tile (default: 1.0)\n\
+         \x20   --box-uv <meters>                          Replace every UV0 with a world-scale box projection (default: keep the model's UVs; 1.0 for faces without)\n\
          \x20   --uv1 / --no-uv1                           Generate lightmap TEXCOORD_1\n\
          \x20   --uv1-res <px>                             Lightmap resolution for gutter padding (default: 512)\n\
          \x20   --no-tangents                              Skip MikkTSpace TANGENT generation\n\
@@ -74,6 +74,10 @@ fn print_help() {
          \x20 sculta-gamedev --mcp                       Run stdio JSON-RPC 2.0 MCP server\n",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn has_images(mesh: &sculta_core::PolyMesh) -> bool {
+    mesh.materials.iter().any(|m| m.images().iter().any(Option::is_some))
 }
 
 fn warn_godot_quantize(engine: GameEngine, quantize: bool) {
@@ -657,6 +661,18 @@ fn run_compile(args: &[String]) -> ExitCode {
             eprintln!(
                 "warning: Godot draws every LOD mesh at once without --tscn visibility ranges"
             );
+        }
+    }
+
+    let own_images = match &loaded {
+        LoadedGameInput::Mesh(m) => has_images(m),
+        LoadedGameInput::Scene(s) => s.part_names().iter().any(|n| s.get_part(n).is_ok_and(|m| has_images(m))),
+    };
+    if own_images {
+        if opts.bake_maps_res.is_some() || opts.uv0_mode == Uv0Mode::Palette {
+            eprintln!("warning: the model's own image textures are not used by --bake-maps or --palette-uv, which colour it from its material values");
+        } else if opts.uv0_mode != Uv0Mode::Box || opts.box_uv_meters.is_some() {
+            eprintln!("warning: the model's own image textures no longer line up, because --uv0-mode, --trim-sheet or --box-uv replaces the UVs they were made for");
         }
     }
 

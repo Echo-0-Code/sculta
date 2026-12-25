@@ -18,7 +18,8 @@ pub struct TextureSet {
 }
 
 impl TextureSet {
-    /// Reads `*basecolor.png` (or `*albedo.png`), `*normal.png` and `*orm.png` from `dir`.
+    /// Reads `*basecolor.png` (or `*albedo.png`), `*normal.png` and `*orm.png` (or
+    /// `*occlusionroughnessmetallic.png`, the name glTF export presets use) from `dir`.
     pub fn from_dir(material: &str, dir: &Path) -> Result<Self, String> {
         let mut files: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("texture folder '{}': {e}", dir.display()))?
@@ -54,7 +55,7 @@ impl TextureSet {
             material: material.to_string(),
             base_color: find(&["basecolor.png", "albedo.png"])?,
             normal: find(&["normal.png"])?,
-            orm: find(&["orm.png"])?,
+            orm: find(&["orm.png", "occlusionroughnessmetallic.png"])?,
         };
         if set.base_color.is_none() && set.normal.is_none() && set.orm.is_none() {
             return Err(format!(
