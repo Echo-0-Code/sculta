@@ -90,7 +90,6 @@ pub enum GameError {
 pub type Result<T> = std::result::Result<T, GameError>;
 
 #[derive(Debug, Clone)]
-#[expect(clippy::large_enum_variant, reason = "one short-lived value per loaded file")]
 pub enum LoadedGameInput {
     Mesh(PolyMesh),
     Scene(Scene),

@@ -81,7 +81,6 @@ pub enum PrintError {
 pub type Result<T> = std::result::Result<T, PrintError>;
 
 #[derive(Debug, Clone)]
-#[expect(clippy::large_enum_variant, reason = "one short-lived value per loaded file")]
 pub enum LoadedGeometry {
     Mesh(PolyMesh),
     Scene(Scene),

@@ -165,7 +165,7 @@ struct SceneSnapshot {
     markers: BTreeMap<String, SceneMarker>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
-    consumed_operands: BTreeSet<String>,
+    consumed_operands: Arc<BTreeSet<String>>,
     part_order: Vec<String>,
     op_counter: u32,
     unit: Unit,
@@ -217,7 +217,8 @@ pub struct Scene {
     markers: BTreeMap<String, SceneMarker>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
-    consumed_operands: BTreeSet<String>,
+    /// Shared, so snapshots are cheap and `Scene` stays compact in enums.
+    consumed_operands: Arc<BTreeSet<String>>,
     /// Live part names in assignment order, newest last.
     part_order: Vec<String>,
     history: Box<SceneHistory>,
@@ -282,7 +283,7 @@ impl Scene {
             markers: BTreeMap::new(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
-            consumed_operands: BTreeSet::new(),
+            consumed_operands: Arc::default(),
             part_order: Vec::new(),
             history: Box::new(SceneHistory::default()),
             op_counter: 0,
@@ -1317,7 +1318,7 @@ impl Scene {
             markers: self.markers.clone(),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
-            consumed_operands: self.consumed_operands.clone(),
+            consumed_operands: Arc::clone(&self.consumed_operands),
             part_order: self.part_order.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
@@ -1701,7 +1702,7 @@ impl Scene {
         }
         self.part_order.push(name.clone());
         self.scalars.remove(&name);
-        self.consumed_operands.remove(&name);
+        Arc::make_mut(&mut self.consumed_operands).remove(&name);
         let entry = Arc::new(CachedPart::new(
             Arc::new(mesh),
             inv.clone(),
@@ -1718,13 +1719,13 @@ impl Scene {
     /// Consumed helper parts are skipped by default in `Scene::lint` unless `include_consumed_helpers` is set.
     pub fn mark_consumed_operand(&mut self, name: &str) {
         if self.parts.contains_key(name) {
-            self.consumed_operands.insert(name.to_string());
+            Arc::make_mut(&mut self.consumed_operands).insert(name.to_string());
         }
     }
 
     /// Promote a previously consumed helper back to an active scene part.
     pub fn unmark_consumed_operand(&mut self, name: &str) {
-        self.consumed_operands.remove(name);
+        Arc::make_mut(&mut self.consumed_operands).remove(name);
     }
 
     /// True if `name` has been consumed as a boolean/refinement operand of a downstream part.
@@ -1749,7 +1750,7 @@ impl Scene {
         let removed_part = self.parts.remove(name).is_some();
         let removed_inst = self.instances.remove(name).is_some();
         self.part_groups.remove(name);
-        self.consumed_operands.remove(name);
+        Arc::make_mut(&mut self.consumed_operands).remove(name);
         if removed_part || removed_inst {
             if removed_part {
                 self.part_order.retain(|part| part != name);
@@ -1949,7 +1950,7 @@ impl Scene {
         let clean = Self::group_path(group.as_ref());
         let mut found = false;
         if self.parts.contains_key(name) {
-            self.consumed_operands.remove(name);
+            Arc::make_mut(&mut self.consumed_operands).remove(name);
             if clean.is_empty() {
                 self.part_groups.remove(name);
             } else {
