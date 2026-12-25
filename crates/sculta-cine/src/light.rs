@@ -661,6 +661,99 @@ pub struct Surface {
     pub ao: f32,
 }
 
+/// Direction to `l` from `p` and the light arriving from it, before shadows and the
+/// surface's angle; none where it is too faint to show (`peak` bounds the highlight).
+#[inline]
+fn arriving(l: &FrameLight, p: V3, peak: f32) -> Option<(V3, V3)> {
+    Some(if l.point {
+        let d = sub(l.vec, p);
+        let r2 = dot(d, d).max(1e-4);
+        let mut rgb = scale(l.rgb, 1.0 / r2);
+        if rgb[0].max(rgb[1]).max(rgb[2]) * peak < FAINT {
+            return None;
+        }
+        let ldir = scale(d, 1.0 / r2.sqrt());
+        let mut k = range_window(l.range, r2);
+        if let Some(c) = &l.cone {
+            k *= c.mask(scale(ldir, -1.0));
+        }
+        if k <= 0.0 {
+            return None;
+        }
+        if k < 1.0 {
+            rgb = scale(rgb, k);
+        }
+        (ldir, rgb)
+    } else {
+        (l.vec, l.rgb)
+    })
+}
+
+/// Direct light at a point, kept apart from the surface's colour and metalness so
+/// that those stay per pixel when the light is per vertex or face (PS1 look).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Direct {
+    /// What a matte white surface would scatter.
+    diffuse: V3,
+    /// The highlight, by the parts that the surface's own reflectance and white scale.
+    own: V3,
+    white: V3,
+}
+
+impl Direct {
+    /// As the second of [`shade`]'s two values, at a point of roughness `roughness`.
+    pub(crate) fn at(p: V3, n: V3, v: V3, roughness: f32, lights: &[FrameLight]) -> Direct {
+        let a = (roughness * roughness).max(0.002);
+        let a2 = a * a;
+        let nv = dot(n, v).max(1e-4);
+        let peak = 1.0 + 1.0 / (4.0 * (0.25 * a2) * std::f32::consts::PI * a2);
+        let mut sum = Direct::default();
+        for l in lights {
+            let Some((ldir, rgb)) = arriving(l, p, peak) else { continue };
+            let nl = dot(n, ldir);
+            if nl <= 0.0 {
+                continue;
+            }
+            let vis = l.shadow.as_ref().map_or(1.0, |m| m.lit(p, n));
+            if vis <= 0.0 {
+                continue;
+            }
+            let h = norm(add(ldir, v));
+            let nh = dot(n, h).max(0.0);
+            let fw = (1.0 - dot(v, h).max(0.0)).powi(5);
+            let dd = nh * nh * (a2 - 1.0) + 1.0;
+            let d = a2 / (std::f32::consts::PI * dd * dd);
+            let k = a * 0.5;
+            let g = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
+            let spec = d * g / (4.0 * nl * nv).max(1e-4);
+            let e = scale(rgb, nl * vis);
+            sum.diffuse = add(sum.diffuse, scale(e, (1.0 - fw) / std::f32::consts::PI));
+            sum.own = add(sum.own, scale(e, spec * (1.0 - fw)));
+            sum.white = add(sum.white, scale(e, spec * fw));
+        }
+        sum
+    }
+
+    /// The blend of three corners' light at weights `w`.
+    pub(crate) fn mix(c: &[Direct; 3], w: [f32; 3]) -> Direct {
+        let of = |v: [V3; 3]| add(add(scale(v[0], w[0]), scale(v[1], w[1])), scale(v[2], w[2]));
+        Direct { diffuse: of([c[0].diffuse, c[1].diffuse, c[2].diffuse]), own: of([c[0].own, c[1].own, c[2].own]), white: of([c[0].white, c[1].white, c[2].white]) }
+    }
+
+    /// What `s` sends back of it.
+    pub(crate) fn on(&self, s: &Surface) -> V3 {
+        let f0 = add(scale([0.04; 3], 1.0 - s.metallic), scale(s.base, s.metallic));
+        let matte = (1.0 - s.metallic) * (1.0 - (f0[0] + f0[1] + f0[2]) / 3.0);
+        add(add(scale(mul(s.base, self.diffuse), matte), mul(f0, self.own)), self.white)
+    }
+}
+
+/// The first of [`shade`]'s two values: the flat ambient term, the same from every side.
+pub(crate) fn ambient_on(s: &Surface, ambient: V3) -> V3 {
+    let f0 = add(scale([0.04; 3], 1.0 - s.metallic), scale(s.base, s.metallic));
+    scale(add(mul(scale(s.base, 1.0 - s.metallic), ambient), mul(f0, scale(ambient, 0.5))), s.ao)
+}
+
 /// Principled-style light: a flat ambient term, then direct light with Lambert
 /// diffuse plus GGX specular. Returned apart, as occlusion treats them differently.
 pub fn shade(s: &Surface, p: V3, n: V3, v: V3, lights: &[FrameLight], ambient: V3) -> (V3, V3) {
@@ -669,34 +762,13 @@ pub fn shade(s: &Surface, p: V3, n: V3, v: V3, lights: &[FrameLight], ambient: V
     let a = (s.roughness * s.roughness).max(0.002);
     let a2 = a * a;
     let nv = dot(n, v).max(1e-4);
-    let amb = scale(add(mul(scale(s.base, 1.0 - s.metallic), ambient), mul(f0, scale(ambient, 0.5))), s.ao);
+    let amb = ambient_on(s, ambient);
     let mut col = [0.0; 3];
     // Most the specular lobe can send back per unit of light, to skip lamps too far to matter.
     let k2 = 0.25 * a2;
     let peak = 1.0 + 1.0 / (4.0 * k2 * std::f32::consts::PI * a2);
     for l in lights {
-        let (ldir, rgb) = if l.point {
-            let d = sub(l.vec, p);
-            let r2 = dot(d, d).max(1e-4);
-            let mut rgb = scale(l.rgb, 1.0 / r2);
-            if rgb[0].max(rgb[1]).max(rgb[2]) * peak < FAINT {
-                continue;
-            }
-            let ldir = scale(d, 1.0 / r2.sqrt());
-            let mut k = range_window(l.range, r2);
-            if let Some(c) = &l.cone {
-                k *= c.mask(scale(ldir, -1.0));
-            }
-            if k <= 0.0 {
-                continue;
-            }
-            if k < 1.0 {
-                rgb = scale(rgb, k);
-            }
-            (ldir, rgb)
-        } else {
-            (l.vec, l.rgb)
-        };
+        let Some((ldir, rgb)) = arriving(l, p, peak) else { continue };
         let nl = dot(n, ldir);
         if nl <= 0.0 {
             continue;

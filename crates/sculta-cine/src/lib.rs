@@ -747,6 +747,8 @@ struct Target {
     /// Translucent triangles of the current sample: view depth, part, triangle.
     translucent: Vec<(f32, u32, u32)>,
     cache: reuse::Cache,
+    /// PS1 per-vertex or per-face lighting: the light of each triangle seen in this sample.
+    lit: std::collections::HashMap<u32, [light::Direct; 3]>,
     time: Timings,
 }
 
@@ -1275,7 +1277,31 @@ impl<'a> Renderer<'a> {
 
     /// Whether sub-frames share shading.
     fn reuses(&self, frame: &Frame) -> bool {
-        self.shot.shading == "adaptive" && frame.subs.len() > 4
+        self.shot.shading == "adaptive" && frame.subs.len() > 4 && self.per_triangle().is_none()
+    }
+
+    /// The shot's lighting where it is per vertex or per face, not per pixel.
+    fn per_triangle(&self) -> Option<ps1::Lighting> {
+        self.shot.retro.as_ref().map(|r| r.lighting).filter(|&l| l != ps1::Lighting::Pixel)
+    }
+
+    /// The direct light on triangle `ti` of part `pi`, one value per corner: worked out
+    /// at the corners with their own normals, so hard edges stay hard, or once for all
+    /// three at the centre with the face's normal. Bumps and roughness maps play no part.
+    fn corner_light(&self, how: ps1::Lighting, view: &View, s: &Sub, lights: &[light::FrameLight], pi: usize, ti: usize) -> [light::Direct; 3] {
+        let (part, xp) = (s.part(self.scene, pi), &s.xf[pi]);
+        let k = 3 * ti;
+        let roughness = self.scene.mats[part.tri_mat[ti] as usize].roughness;
+        let pos = [0, 1, 2].map(|c| xp.point(part.pos[k + c]));
+        // The side of the triangle the camera is on.
+        let face = norm(cross(sub(pos[1], pos[0]), sub(pos[2], pos[0])));
+        let towards = if dot(face, sub(view.eye, pos[0])) < 0.0 { -1.0 } else { 1.0 };
+        let at = |p: V3, n: V3| light::Direct::at(p, scale(n, towards), norm(sub(view.eye, p)), roughness, lights);
+        if how == ps1::Lighting::Face {
+            [at(scale(add(add(pos[0], pos[1]), pos[2]), 1.0 / 3.0), face); 3]
+        } else {
+            [0, 1, 2].map(|c| at(pos[c], norm(xp.dir(part.nrm[k + c]))))
+        }
     }
 
     /// Fill the visibility buffer, and list the translucent triangles.
@@ -1477,6 +1503,7 @@ impl<'a> Renderer<'a> {
             let hdr = &mut t.hdr;
             let sky_ambient = look.ambient;
             let affine = self.shot.retro.as_ref().map_or(0.0, |r| r.affine);
+            let corners = self.per_triangle().map(|how| self.corner_light(how, view, s, lights, pi, ti));
             let mut blend = |i: usize, b: [f32; 4]| {
                 if b[3] <= inv_z[i] {
                     return;
@@ -1523,7 +1550,10 @@ impl<'a> Renderer<'a> {
                     base = math::mul(base, mix(c));
                 }
                 let surf = light::Surface { base, metallic: m.metallic, roughness: m.roughness, ao: 1.0 };
-                let (amb, direct) = light::shade(&surf, p, n, v, lights, sky_ambient);
+                let (amb, direct) = match &corners {
+                    Some(c) => (light::ambient_on(&surf, sky_ambient), light::Direct::mix(c, [b[0], b[1], b[2]]).on(&surf)),
+                    None => light::shade(&surf, p, n, v, lights, sky_ambient),
+                };
                 let glow = match &m.emissive_map {
                     Some(em) => math::mul(m.emissive, self.texel(&em.0, mix_uv(uvs, tb), 0.0)),
                     None => m.emissive,
@@ -1807,6 +1837,9 @@ impl<'a> Renderer<'a> {
         let inv_f = 1.0 / view.focal;
         let moves = if self.reuses(frame) { self.to_middle(view, s, frame) } else { Vec::new() };
         let mut cache = std::mem::take(&mut t.cache);
+        let per_triangle = self.per_triangle();
+        // Moved parts and jittered views differ between samples.
+        t.lit.clear();
         // The part the last pixel showed, and the triangle ids it owns.
         let (mut pi, mut ids) = (0usize, 0u32..0u32);
         for i in t.span() {
@@ -1868,7 +1901,16 @@ impl<'a> Renderer<'a> {
                 Some(reuse::Found::Colour(a, d)) => (a, d),
                 other => {
                     t.time.shaded += 1;
-                    let (a, d, side_on) = self.surface(view, s, frame, pi, ti, t.bary[i], textured_at, ray());
+                    let (a, d, side_on) = match per_triangle {
+                        None => self.surface(view, s, frame, pi, ti, t.bary[i], textured_at, ray()),
+                        Some(how) => {
+                            let corners = t.lit.entry(id).or_insert_with(|| self.corner_light(how, view, s, &frame.lights, pi, ti));
+                            let [b1, b2] = t.bary[i];
+                            let surf = self.spot(view, s, look, pi, ti, t.bary[i], textured_at, ray()).2;
+                            let d = light::Direct::mix(corners, [1.0 - b1 - b2, b1, b2]).on(&surf);
+                            (light::ambient_on(&surf, look.ambient), d, false)
+                        }
+                    };
                     if let Some(reuse::Found::Shade(at)) = other {
                         cache.put(at, a, d, frame.subs.len(), side_on);
                     }
