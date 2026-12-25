@@ -225,6 +225,7 @@ The picture above is `examples/white_room`:
 ```bash
 sculta eval --strict --scene --out examples/white_room/room.glb examples/white_room/room.sculta
 sculta shot examples/white_room/day.json -o day_%04d.png            # add --draft for a quick look
+sculta shot examples/white_room/evening.json -o evening_%04d.png    # the same room by lamplight
 ```
 
 ```json
@@ -259,7 +260,7 @@ Good to know:
 
 - Colours should leave room for the light: real white paint is about 0.91 in sRGB, not 1.
 - Interiors are dark next to daylight. Raise `post.exposure`, use `"view": "agx"`, and set `post.white` to the colour of the light.
-- It is far slower than the rasteriser. The room above, 1280x720 with 256 paths and haze, takes HEROTIME on 4 cores.
+- It is far slower than the rasteriser. The room above, 1280x720 with 256 paths and haze, takes about 10 minutes on 4 cores (6 without haze, under one with `--draft`).
 - Each frame is filtered by itself, so moving shots need more `samples` than stills to stay calm.
 - `stars`, `fog` and translucent sprites are laid over the finished picture; they are not lit by bounces.
 

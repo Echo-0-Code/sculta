@@ -16,5 +16,5 @@
     "oak_3": {"procedural": {"scale": 5, "detail_scale": 60, "bump": 0.02, "colors": [[0.484, 0.363, 0.248], [0.627, 0.495, 0.358]]}},
     "oak_4": {"procedural": {"scale": 5, "detail_scale": 60, "bump": 0.02, "colors": [[0.418, 0.314, 0.214], [0.541, 0.427, 0.309]]}}
   },
-  "post": {"view": "agx", "look": "punchy", "exposure": 3.6, "white": [1.0, 0.94, 0.86], "bloom": {"strength": 0.12, "threshold": 2.0}, "vignette": 0.12}
+  "post": {"view": "agx", "look": "punchy", "exposure": 4.0, "white": [1.0, 0.925, 0.815], "bloom": {"strength": 0.12, "threshold": 2.0}, "vignette": 0.12}
 }
