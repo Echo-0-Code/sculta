@@ -26,11 +26,19 @@ pub struct Photoreal {
     pub haze: Option<Haze>,
     /// Openings that the sky shines in through.
     pub portals: Vec<Portal>,
+    /// People, made from MakeHuman's files.
+    pub humans: Vec<crate::human::Human>,
+    /// Strands of hair on parts.
+    pub hair: Vec<crate::strands::Hair>,
+    /// Layered eyes on parts.
+    pub eyes: Vec<crate::eye::Look>,
+    /// Materials that are skin, by name.
+    pub skin: std::collections::BTreeMap<String, crate::flesh::Flesh>,
 }
 
 impl Default for Photoreal {
     fn default() -> Self {
-        Photoreal { samples: 64, bounces: 8, cache: true, denoise: true, clamp: 10.0, seed: 0, haze: None, portals: Vec::new() }
+        Photoreal { samples: 64, bounces: 8, cache: true, denoise: true, clamp: 10.0, seed: 0, haze: None, portals: Vec::new(), humans: Vec::new(), hair: Vec::new(), eyes: Vec::new(), skin: Default::default() }
     }
 }
 
@@ -89,6 +97,12 @@ pub(crate) fn set_up(shot: &mut Shot) -> Result<(), String> {
     for (i, p) in set.portals.iter().enumerate() {
         if p.size.iter().any(|&s| s <= 0.0) || crate::math::len(p.dir) < 1e-6 {
             return Err(format!("photoreal.portals {i}: size must be above 0 and dir not zero"));
+        }
+    }
+    for (i, h) in set.humans.iter().enumerate() {
+        h.check(&format!("photoreal.humans {i}"))?;
+        if set.humans[..i].iter().any(|o| o.name == h.name) {
+            return Err(format!("photoreal.humans {i}: there is a `{}` already; give each their own name", h.name));
         }
     }
     shot.style = Some("photoreal".into());

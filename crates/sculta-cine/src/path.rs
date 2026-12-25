@@ -8,8 +8,11 @@
 
 use crate::math::{add, cross, dot, len, lerp, mul, norm, scale, sub, V3};
 use crate::cache::{Cache, Spot};
+use crate::eye::Ball;
+use crate::flesh::Strain;
 use crate::photoreal::Photoreal;
 use crate::sky::Glow;
+use crate::strands::{Placed, Strand};
 use crate::timing::Stage;
 use crate::trace::{Bvh, Hit, Tri};
 use crate::{denoise, light, Canvas, Look, Renderer, Sub, Target, View};
@@ -28,6 +31,11 @@ const PASSES: usize = 32;
 /// Least roughness after a dull bounce: glints found that way are mostly noise. From there on
 /// a path may also end in the cache.
 const SOFT: f32 = 0.3;
+/// Strands of hair a path may bounce between, and turns it may take under the skin.
+const STRANDS: usize = 64;
+const TURNS: usize = 256;
+/// How far red, green and blue light wander in the white of an eye.
+const SCLERA: V3 = [0.0014, 0.0009, 0.0007];
 
 fn sum(c: V3) -> f32 {
     c[0] + c[1] + c[2]
@@ -210,6 +218,10 @@ struct Skin {
     base: V3,
     /// Chance of following the reflection.
     p: f32,
+    /// Light wanders below the surface rather than coming back where it went in.
+    deep: bool,
+    /// An eye: the normal of what lies under the cornea, and how that gathers light.
+    under_glass: Option<(V3, V3)>,
 }
 
 impl Skin {
@@ -227,7 +239,7 @@ impl Skin {
         let under = [(1.0 - coat).max(0.0) * (1.0 - metal); 3];
         let (s, d) = (sum(mirrored), sum(mul(under, base)));
         let p = if d <= 0.0 { 1.0 } else { (s / (s + d)).clamp(0.1, 0.9) };
-        Skin { n, face, frame: basis(n), v, nv, a: alpha(rough), f0, gain, mirrored, under, base, p }
+        Skin { n, face, frame: basis(n), v, nv, a: alpha(rough), f0, gain, mirrored, under, base, p, deep: false, under_glass: None }
     }
 
     /// Light sent on from direction `l`, times its cosine: diffuse without the base
@@ -243,8 +255,16 @@ impl Skin {
         let f = (1.0 - vh).powi(5);
         let k = d * beyond(self.nv, nl, self.a) / (4.0 * self.nv);
         let mirrored = [0, 1, 2].map(|c| (self.f0[c] + (1.0 - self.f0[c]) * f) * self.gain[c] * k);
-        let density = self.p * d * seen(self.nv, self.a) / (4.0 * self.nv) + (1.0 - self.p) * nl / PI;
-        (scale(self.under, nl / PI), mirrored, density)
+        let shine = self.p * d * seen(self.nv, self.a) / (4.0 * self.nv);
+        if self.deep {
+            return ([0.0; 3], mirrored, shine);
+        }
+        let density = shine + (1.0 - self.p) * nl / PI;
+        let lit = match self.under_glass {
+            Some((low, lens)) => dot(low, l).max(0.0) * (1.0 + dot(lens, l)).max(0.0),
+            None => nl,
+        };
+        (scale(self.under, lit / PI), mirrored, density)
     }
 
     fn pick(&self, which: f32, at: [f32; 2]) -> V3 {
@@ -258,6 +278,73 @@ impl Skin {
             let [x, y] = disc(at);
             norm(world([x, y, (1.0 - x * x - y * y).max(1e-6).sqrt()]))
         }
+    }
+}
+
+/// What a ray meets first.
+#[derive(Clone, Copy)]
+enum Met {
+    Face(Hit),
+    Hair(Strand),
+}
+
+impl Met {
+    fn t(&self) -> f32 {
+        match self {
+            Met::Face(h) => h.t,
+            Met::Hair(h) => h.t,
+        }
+    }
+}
+
+/// A part that light wanders through: its own triangles, and how it is stretched.
+struct Flesh {
+    tree: Bvh,
+    strain: Option<Vec<Strain>>,
+}
+
+/// The hair, eyes and flesh of a sub-frame. Empty lists where there are none.
+#[derive(Default)]
+struct Extras {
+    hair: Vec<Placed>,
+    /// Per part.
+    eyes: Vec<Option<Ball>>,
+    flesh: Vec<Option<Flesh>>,
+}
+
+impl Extras {
+    fn new(r: &Renderer, look: &Look, s: &Sub, time: f32) -> Extras {
+        let scene = r.scene;
+        let shown = |pi: usize| look.alpha[pi] > 0.5 && s.xf[pi].scale > 0.0;
+        let hair = scene.grooms.iter().filter(|g| shown(g.part)).map(|g| g.placed(s.part(scene, g.part), s.xf[g.part])).collect();
+        let mut out = Extras { hair, ..Extras::default() };
+        if !scene.eyes.is_empty() {
+            out.eyes.resize_with(scene.parts.len(), || None);
+            for e in &scene.eyes {
+                out.eyes[e.part] = Some(e.placed(s.part(scene, e.part), &s.xf[e.part], time));
+            }
+        }
+        let skin = |part: &crate::Part| part.tri_mat.iter().any(|&m| scene.mats[m as usize].flesh.is_some());
+        let deep: Vec<bool> = scene.parts.iter().enumerate().map(|(pi, p)| shown(pi) && (skin(p) || out.eyes.get(pi).is_some_and(Option::is_some))).collect();
+        if deep.contains(&true) {
+            out.flesh = deep
+                .iter()
+                .enumerate()
+                .map(|(pi, &deep)| {
+                    let part = s.part(scene, pi);
+                    deep.then(|| {
+                        let tris: Vec<Tri> = (0..part.tri_mat.len())
+                            .filter(|&ti| !part.hollow.as_ref().is_some_and(|h| h[ti]))
+                            .map(|ti| (ti, corners(r, s, pi, ti)))
+                            .filter(|(_, [_, e1, e2])| cross(*e1, *e2) != [0.0; 3])
+                            .map(|(ti, [v0, e1, e2])| Tri { v0, e1, e2, part: pi as u32, tri: ti as u32, solid: true })
+                            .collect();
+                        Flesh { tree: Bvh::new(&tris), strain: Strain::over(part) }
+                    })
+                })
+                .collect();
+        }
+        out
     }
 }
 
@@ -385,6 +472,8 @@ struct World<'a> {
     look: Look,
     subs: Vec<Sub>,
     trees: Vec<Bvh>,
+    /// Per sub-frame.
+    extras: Vec<Extras>,
     lamps: Vec<Lamp>,
     glowing: Glowing,
     glow: Option<Glow>,
@@ -462,6 +551,9 @@ struct Walk {
     known: Option<V3>,
     /// Where it bounced, when someone wants to know.
     trail: Option<Vec<Spot>>,
+    /// The strand of hair it is leaving, which it does not meet again, and how many it has met.
+    leaving: Option<(u32, u32)>,
+    strands: usize,
 }
 
 impl Walk {
@@ -483,6 +575,8 @@ impl Walk {
             found: Found::default(),
             known: None,
             trail: None,
+            leaving: None,
+            strands: 0,
         }
     }
 
@@ -523,7 +617,8 @@ impl<'a> World<'a> {
         let mut subs = vec![r.sub_frame(f, time, [0.0; 2], &look)];
         if shot.shutter > 0.0 {
             let poses: Vec<Sub> = (0..POSES).map(|k| r.sub_frame(f, at(k, POSES), [0.0; 2], &look)).collect();
-            let still = poses.iter().all(|s| s.bent.is_none() && s.xf.iter().zip(&subs[0].xf).all(|(a, b)| a.rot == b.rot && a.t == b.t && a.scale == b.scale));
+            let watching = scene.eyes.iter().any(|e| e.look.target.is_some());
+            let still = !watching && poses.iter().all(|s| s.bent.is_none() && s.xf.iter().zip(&subs[0].xf).all(|(a, b)| a.rot == b.rot && a.t == b.t && a.scale == b.scale));
             if !still {
                 subs = poses;
             }
@@ -534,17 +629,18 @@ impl<'a> World<'a> {
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(s) = subs.get(i) else { return out };
-                out.push((i, Bvh::new(&triangles(r, &look, s))));
+                let when = if subs.len() > 1 { at(i, POSES) } else { time };
+                out.push((i, (Bvh::new(&triangles(r, &look, s)), Extras::new(r, &look, s, when))));
             }
         };
-        let mut trees: Vec<(usize, Bvh)> = std::thread::scope(|s| {
+        let mut trees: Vec<(usize, (Bvh, Extras))> = std::thread::scope(|s| {
             let others: Vec<_> = (1..threads.min(subs.len())).map(|_| s.spawn(work)).collect();
             let mut all = work();
             all.extend(others.into_iter().flat_map(|h| h.join().expect("building a tree does not panic")));
             all
         });
         trees.sort_by_key(|t| t.0);
-        let trees: Vec<Bvh> = trees.into_iter().map(|t| t.1).collect();
+        let (trees, extras): (Vec<Bvh>, Vec<Extras>) = trees.into_iter().map(|t| t.1).unzip();
 
         let lamps: Vec<Lamp> = light::light_state(shot, time)
             .into_iter()
@@ -571,7 +667,7 @@ impl<'a> World<'a> {
         });
         let glow = if windows.is_empty() { Glow::new(&scene.sky) } else { None };
         let aims = lamps.len() + usize::from(!glowing.tris.is_empty()) + usize::from(glow.is_some() || !windows.is_empty());
-        World { r, set, look, subs, trees, lamps, glowing, glow, windows, haze, cache: None, aims }
+        World { r, set, look, subs, trees, extras, lamps, glowing, glow, windows, haze, cache: None, aims }
     }
 
     fn sky(&self, d: V3) -> V3 {
@@ -657,10 +753,26 @@ impl<'a> World<'a> {
         &self.r.scene.mats[self.r.scene.parts[pi as usize].tri_mat[ti as usize] as usize]
     }
 
-    /// Light that gets through between a point and something aimed at.
-    fn clear(&self, s: usize, o: V3, aim: &Aim) -> V3 {
+    /// The first thing within `far` on a ray that leaves the strand `leaving`.
+    fn meet(&self, s: usize, o: V3, d: V3, far: f32, leaving: Option<(u32, u32)>) -> Option<Met> {
+        let mut met = self.trees[s].closest(o, d, far).map(Met::Face);
+        for (g, hair) in (0..).zip(&self.extras[s].hair) {
+            let far = met.as_ref().map_or(far, Met::t);
+            let skip = leaving.filter(|l| l.0 == g).map_or(u32::MAX, |l| l.1);
+            met = hair.closest(g, o, d, far, skip).map(Met::Hair).or(met);
+        }
+        met
+    }
+
+    /// Light that gets through between a point and something aimed at. Hair stops it: what
+    /// goes through a strand is left to the paths.
+    fn clear(&self, s: usize, o: V3, aim: &Aim, leaving: Option<(u32, u32)>) -> V3 {
         if aim.ghost {
             return [1.0; 3];
+        }
+        let skip = |g: u32| leaving.filter(|l| l.0 == g).map_or(u32::MAX, |l| l.1);
+        if (0..).zip(&self.extras[s].hair).any(|(g, hair)| hair.blocks(o, aim.d, aim.far, skip(g))) {
+            return [0.0; 3];
         }
         let left = self.trees[s].clear(o, aim.d, aim.far, |h| {
             let cover = self.cover(s, h);
@@ -712,7 +824,7 @@ impl<'a> World<'a> {
     /// and `hides` tells, for light from a direction and whether that is a lamp, which share
     /// of it counts at all, and which share of that the surface's texture keeps out.
     #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
-    fn aim_all(&self, s: usize, o: V3, n: V3, all: bool, dice: &mut Dice, hides: impl Fn(V3, bool) -> (f32, f32), mut send: impl FnMut(V3) -> (V3, V3, f32)) -> Aimed {
+    fn aim_all(&self, s: usize, o: V3, n: V3, leaving: Option<(u32, u32)>, all: bool, dice: &mut Dice, hides: impl Fn(V3, bool) -> (f32, f32), mut send: impl FnMut(V3) -> (V3, V3, f32)) -> Aimed {
         let mut out = Aimed::default();
         if self.aims == 0 {
             return out;
@@ -731,7 +843,7 @@ impl<'a> World<'a> {
             }
             let aimed = aim.density / times;
             let w = if aim.density > 0.0 { aimed / (aimed + density) } else { 1.0 };
-            let l = scale(mul(aim.light, self.clear(s, o, &aim)), w * times);
+            let l = scale(mul(aim.light, self.clear(s, o, &aim, leaving)), w * times);
             if sum(l) <= 0.0 {
                 continue;
             }
@@ -756,7 +868,7 @@ impl<'a> World<'a> {
             1.0
         } else if w.blind && density > 0.0 {
             0.0
-        } else { 
+        } else {
             w.density / (w.density + density * w.aimed)
         }
     }
@@ -767,7 +879,7 @@ impl<'a> World<'a> {
         let all = w.bounces == 0;
         let d = w.d;
         let known = self.cache.as_ref().filter(|_| all || w.least_rough >= SOFT).and_then(|c| c.haze(w.o, d, haze.g));
-        let lit = self.aim_all(s, w.o, d, all, dice, |_, _| (1.0, 0.0), |l| {
+        let lit = self.aim_all(s, w.o, d, None, all, dice, |_, _| (1.0, 0.0), |l| {
             let p = phase(dot(d, l), haze.g);
             ([p; 3], [0.0; 3], if known.is_some() { 0.0 } else { p })
         });
@@ -786,14 +898,14 @@ impl<'a> World<'a> {
 
     /// Follow `w` until it ends. `hit` is what its first stretch meets, when that is known;
     /// no air is looked for on that stretch.
-    fn follow(&self, s: usize, view: &View, w: &mut Walk, mut hit: Option<Option<Hit>>, dice: &mut Dice) {
+    fn follow(&self, s: usize, view: &View, w: &mut Walk, mut hit: Option<Option<Met>>, dice: &mut Dice) {
         let clamp = self.set.clamp;
         let mut passes = 0;
         loop {
             let known = hit.is_some();
-            let met = hit.take().unwrap_or_else(|| self.trees[s].closest(w.o, w.d, f32::INFINITY));
+            let met = hit.take().unwrap_or_else(|| self.meet(s, w.o, w.d, f32::INFINITY, w.leaving));
             if let (Some(haze), false) = (&self.haze, known) {
-                let (a, b) = haze.span(w.o, w.d, met.as_ref().map_or(f32::INFINITY, |h| h.t));
+                let (a, b) = haze.span(w.o, w.d, met.as_ref().map_or(f32::INFINITY, Met::t));
                 let t = a - (1.0 - dice.one()).max(1e-9).ln() / haze.density;
                 if t < b {
                     if w.bounces > self.set.bounces {
@@ -809,11 +921,21 @@ impl<'a> World<'a> {
                     return;
                 }
             }
-            let Some(h) = met else {
+            let Some(met) = met else {
                 let k = if w.density > 0.0 { self.weigh(w, self.sky_density(w.from, w.d)) } else { 1.0 };
                 w.add(scale(self.sky(w.d), k), clamp);
                 return;
             };
+            let h = match met {
+                Met::Face(h) => h,
+                Met::Hair(h) => {
+                    if self.through_hair(s, view, w, &h, dice) {
+                        continue;
+                    }
+                    return;
+                }
+            };
+            w.leaving = None;
             let (pi, ti) = (h.tri.part as usize, h.tri.tri as usize);
             let m = self.mat(h.tri.part, h.tri.tri);
             let p = add(w.o, scale(w.d, h.t));
@@ -850,6 +972,24 @@ impl<'a> World<'a> {
             if dot(n, face) < 0.0 {
                 n = scale(n, -1.0);
             }
+            let extras = &self.extras[s];
+            // Skin and eyes show their layers until a path has been scattered by something dull.
+            let layered = w.least_rough < SOFT && !inside;
+            let flesh = extras.flesh.get(pi).and_then(Option::as_ref).filter(|_| layered);
+            let ball = extras.eyes.get(pi).and_then(Option::as_ref).filter(|_| layered);
+            let skinned = flesh.zip(m.flesh.as_deref());
+            let pixel = h.t / from.focal / dot(n, w.d).abs().max(0.25);
+            if let Some((f, set)) = skinned {
+                n = self.pores(s, f, set, &h, n, pixel, &mut surf);
+                surf.roughness = if dice.one() < set.oil { set.oil_roughness } else { set.roughness };
+            }
+            let spot = ball.map(|b| b.spot(p, w.d));
+            if let (Some(spot), Some(ball)) = (&spot, ball) {
+                (n, surf.base, surf.roughness, surf.metallic) = (spot.n, spot.base, spot.roughness, 0.0);
+                if w.bounces == 0 {
+                    n = self.tears(s, ball, add(p, scale(face, nudge)), n);
+                }
+            }
             let v = scale(w.d, -1.0);
             // A smoothed or mapped normal can face away from the viewer: lean it back.
             let nv = dot(n, v);
@@ -866,7 +1006,11 @@ impl<'a> World<'a> {
             if let Some(dirt) = m.wear.as_ref().filter(|d| d.corners > 0.0 && w.bounces == 0) {
                 self.soil(s, dirt, p, add(p, scale(face, nudge)), face, &mut surf, dice);
             }
-            let skin = Skin::new(&surf, m.ior, n, face, v, w.least_rough);
+            let mut skin = Skin::new(&surf, m.ior, n, face, v, w.least_rough);
+            if let Some(spot) = &spot {
+                skin.under_glass = Some((spot.under, spot.lens));
+            }
+            skin.deep = flesh.is_some() && (m.flesh.is_some() || spot.as_ref().is_some_and(|e| dice.one() < e.white));
             let start = w.bounces == 0;
             // Behind a reflection in glass the filter knows the glass, not this surface.
             let shown = start && w.first.is_none();
@@ -882,7 +1026,7 @@ impl<'a> World<'a> {
             if let Some(cache) = self.cache.as_ref().filter(|c| w.least_rough >= SOFT && len(sub(p, w.from)) > c.width(p)) {
                 let ([a, b], c) = (dice.two(), dice.one());
                 if let Some(known) = cache.surface(p, face, [a - 0.5, b - 0.5, c - 0.5]) {
-                    let lit = self.aim_all(s, o, n, false, dice, |_, _| (1.0, 0.0), |l| {
+                    let lit = self.aim_all(s, o, n, None, false, dice, |_, _| (1.0, 0.0), |l| {
                         let (a, b, _) = skin.send(l);
                         (a, b, 0.0)
                     });
@@ -920,7 +1064,7 @@ impl<'a> World<'a> {
                 _ => shut,
             };
             let keep = |lamp: bool| 1.0 - dim[usize::from(lamp)];
-            let lit = self.aim_all(s, o, n, start, dice, |l, lamp| (keep(lamp), hides(l, lamp)), |l| skin.send(l));
+            let lit = self.aim_all(s, o, n, None, start, dice, |l, lamp| (keep(lamp), hides(l, lamp)), |l| skin.send(l));
             // On the first surface diffuse light is kept apart from the colour under it.
             if shown {
                 w.found.direct = add(w.found.direct, mul(w.through, lit.first));
@@ -931,6 +1075,12 @@ impl<'a> World<'a> {
                 w.add(add(mul(lit.first, skin.base), lit.second), clamp);
             }
             let which = dice.one();
+            if let Some(f) = flesh.filter(|_| skin.deep && which >= skin.p) {
+                if self.under_skin(s, f, m.flesh.as_deref(), &skin, w, p, nudge, start, shown, dice) {
+                    continue;
+                }
+                return;
+            }
             let l = skin.pick(which, dice.two());
             let (diffuse, shine, density) = skin.send(l);
             if density <= 0.0 {
@@ -952,6 +1102,130 @@ impl<'a> World<'a> {
                 return;
             }
         }
+    }
+
+    /// Scatter off a strand of hair: aim at the lights, then go on. Returns whether it does.
+    fn through_hair(&self, s: usize, view: &View, w: &mut Walk, h: &Strand, dice: &mut Dice) -> bool {
+        if w.bounces > self.set.bounces || w.strands >= STRANDS {
+            return false;
+        }
+        let hair = &self.extras[s].hair[h.groom as usize];
+        let (p, v) = (add(w.o, scale(w.d, h.t)), scale(w.d, -1.0));
+        let (way, off) = hair.at(h, p, v);
+        let seen = hair.groom.fibre.seen(way, v, off, hair.groom.absorb(h.strand as usize));
+        let start = w.bounces == 0;
+        // The side of the strand that faces the viewer.
+        let n = norm(sub(v, scale(way, dot(v, way))));
+        if start && w.first.is_none() {
+            // To the filter a head of hair is one surface: strands show by how bright they are.
+            let plain = scale(view.fwd, -1.0);
+            w.first = Some(First { base: None, n: plain, smooth: plain, inv_z: 1.0 / dot(sub(p, view.eye), view.fwd).max(1e-6) });
+        }
+        let me = Some((h.groom, h.strand));
+        let lit = self.aim_all(s, p, n, me, start, dice, |_, _| (1.0, 0.0), |l| {
+            let (light, density) = seen.send(l);
+            ([0.0; 3], light, density)
+        });
+        w.add(lit.second, self.set.clamp);
+        let l = seen.pick(dice.one(), dice.two(), dice.one());
+        let (light, density) = seen.send(l);
+        if density <= 0.0 {
+            return false;
+        }
+        w.through = mul(w.through, scale(light, 1.0 / density));
+        (w.o, w.d, w.from, w.density, w.aimed, w.blind) = (p, l, p, density, self.aimed(start), false);
+        (w.leaving, w.strands) = (me, w.strands + 1);
+        // Light passes many strands before it leaves pale hair: they count as one bounce.
+        w.bounces = w.bounces.max(1);
+        w.least_rough = w.least_rough.max(SOFT);
+        w.goes_on(dice)
+    }
+
+    /// The skin's normal at a hit with its pores and wrinkles, and its colour in detail.
+    #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
+    fn pores(&self, s: usize, f: &Flesh, set: &crate::flesh::Flesh, h: &Hit, n: V3, pixel: f32, surf: &mut light::Surface) -> V3 {
+        let (pi, k) = (h.tri.part as usize, 3 * h.tri.tri as usize);
+        let part = self.subs[s].part(self.r.scene, pi);
+        let rest = part.rest.as_deref().unwrap_or(&part.pos);
+        let w = [1.0 - h.b[0] - h.b[1], h.b[0], h.b[1]];
+        let size = self.subs[s].xf[pi].scale.max(1e-9);
+        let at = add(add(scale(rest[k], w[0]), scale(rest[k + 1], w[1])), scale(rest[k + 2], w[2]));
+        let was = [sub(rest[k + 1], rest[k]), sub(rest[k + 2], rest[k])];
+        let now = [h.tri.e1, h.tri.e2].map(|e| scale(e, 1.0 / size));
+        let strain = f.strain.as_ref().map(|e| Strain::mix([&e[k], &e[k + 1], &e[k + 2]], w));
+        set.detail(at, was, now, strain.as_ref(), n, pixel / size, surf)
+    }
+
+    /// The normal of an eye at `o`, bent up to the lid where that is close: a line of tears.
+    fn tears(&self, s: usize, ball: &Ball, o: V3, n: V3) -> V3 {
+        if ball.tears <= 0.0 {
+            return n;
+        }
+        let up = norm(sub(ball.up, scale(n, dot(ball.up, n))));
+        for way in [up, scale(up, -1.0)] {
+            if let Some(h) = self.trees[s].closest(o, way, ball.tears) {
+                let near = 1.0 - h.t / ball.tears;
+                return norm(sub(n, scale(way, 0.9 * near * near)));
+            }
+        }
+        n
+    }
+
+    /// Let a path wander through what lies below the skin until it comes out again, and aim at
+    /// the lights from there. Returns whether it goes on.
+    #[expect(clippy::too_many_arguments, reason = "one call site; the inputs are independent")]
+    fn under_skin(&self, s: usize, f: &Flesh, set: Option<&crate::flesh::Flesh>, skin: &Skin, w: &mut Walk, p: V3, nudge: f32, start: bool, shown: bool, dice: &mut Dice) -> bool {
+        let white;
+        let set = match set {
+            Some(set) => set,
+            None => {
+                white = crate::flesh::Flesh { scatter: SCLERA, ..Default::default() };
+                &white
+            }
+        };
+        let pi = f.tree.part();
+        let (keep, per) = set.inside(skin.base, self.subs[s].xf[pi].scale);
+        let way = {
+            let ([x, y], (t, b)) = (disc(dice.two()), basis(skin.face));
+            norm(sub(add(scale(t, x), scale(b, y)), scale(skin.face, (1.0 - x * x - y * y).max(1e-6).sqrt())))
+        };
+        let Some((h, d, share)) = wander(&f.tree, sub(p, scale(skin.face, nudge)), way, keep, per, dice) else { return false };
+        let out = add(h.0, scale(d, h.1.t));
+        // It comes out of the skin as it does out of anything dull.
+        let (tri, b) = (h.1.tri, h.1.b);
+        let face = norm(cross(tri.e1, tri.e2));
+        let mut n = self.r.unbumped(&self.subs[s], pi, tri.tri as usize, b);
+        if set.pore_depth > 0.0 && self.mat(tri.part, tri.tri).flesh.is_some() {
+            let mut unused = light::Surface { base: [0.0; 3], metallic: 0.0, roughness: 0.0, ao: 1.0 };
+            n = self.pores(s, f, set, &h.1, n, nudge, &mut unused);
+        }
+        if dot(n, face) <= 0.0 {
+            n = face;
+        }
+        let o = add(out, scale(face, nudge));
+        w.through = mul(w.through, mul(share, scale(skin.under, 1.0 / (1.0 - skin.p).max(1e-6))));
+        let send = |l: V3| if dot(face, l) > 0.0 { dot(n, l).max(0.0) / PI } else { 0.0 };
+        let lit = self.aim_all(s, o, n, None, start, dice, |_, _| (1.0, 0.0), |l| ([send(l); 3], [0.0; 3], send(l)));
+        if shown {
+            // The filter keeps light apart from the colour above it.
+            let bare = skin.base.map(|c| 1.0 / c.max(1e-3));
+            w.found.direct = add(w.found.direct, mul(mul(w.through, bare), lit.first));
+            w.split = (bare, [0.0; 3]);
+        } else {
+            w.add(lit.first, self.set.clamp);
+        }
+        let l = {
+            let ([x, y], (t, b)) = (disc(dice.two()), basis(n));
+            norm(add(add(scale(t, x), scale(b, y)), scale(n, (1.0 - x * x - y * y).max(1e-6).sqrt())))
+        };
+        let density = send(l);
+        if density <= 0.0 {
+            return false;
+        }
+        (w.o, w.d, w.from, w.density, w.aimed, w.blind) = (o, l, out, density, self.aimed(start), false);
+        w.least_rough = w.least_rough.max(SOFT);
+        w.bounces += 1;
+        w.goes_on(dice)
     }
 
     /// How much of what is around `o` on a surface facing `face` is close by: 0 where nothing
@@ -1040,11 +1314,11 @@ impl<'a> World<'a> {
         let along = dot(d, view.fwd).max(1e-3);
         let skip = view.near / along;
         let o = add(eye, scale(d, skip));
-        let hit = self.trees[s].closest(o, d, view.far / along);
+        let hit = self.meet(s, o, d, view.far / along, None);
         let mut left = 1.0;
         let mut air = [[0.0; 3]; 2];
         if let Some(haze) = &self.haze {
-            let (a, b) = haze.span(o, d, hit.as_ref().map_or(f32::INFINITY, |h| h.t));
+            let (a, b) = haze.span(o, d, hit.as_ref().map_or(f32::INFINITY, Met::t));
             left = (-haze.density * (b - a)).exp();
             if b > a {
                 // Always scatter once along the stretch, weighed by how likely that was.
@@ -1066,6 +1340,50 @@ impl<'a> World<'a> {
         self.follow(s, view, &mut w, Some(hit), dice);
         (w.found, air, w.first.unwrap_or_default())
     }
+}
+
+/// A walk through something cloudy from `o`, first along `d`, in which `keep` of the light goes
+/// on at each turn and `per` turns happen per metre: where its last stretch starts and what it
+/// meets there, the way it goes, and the share of the light that gets so far. Colours that
+/// are stopped sooner than others share one walk, each weighed by how likely it was for any
+/// of them (Wilkie et al. 2014, "Hero Wavelength Spectral Sampling").
+fn wander(tree: &Bvh, mut o: V3, mut d: V3, keep: V3, per: V3, dice: &mut Dice) -> Option<((V3, Hit), V3, V3)> {
+    let mut share = [1.0; 3];
+    for turn in 0..TURNS {
+        let chance = mul(share, keep);
+        let chance = scale(chance, 1.0 / sum(chance).max(1e-20));
+        let which = dice.one();
+        let k = if which < chance[0] { 0 } else if which < chance[0] + chance[1] { 1 } else { 2 };
+        let t = -(1.0 - dice.one()).max(1e-9).ln() / per[k];
+        let mut from = o;
+        let mut left = t;
+        // Backs of folds that lie within others do not end it.
+        while let Some(h) = tree.closest(from, d, left) {
+            if dot(cross(h.tri.e1, h.tri.e2), d) > 0.0 {
+                let gone = per.map(|p| (-p * (t - left + h.t)).exp());
+                share = scale(mul(share, gone), 1.0 / dot(chance, gone).max(1e-20));
+                return Some(((from, h), d, share));
+            }
+            let on = h.t + 1e-6;
+            from = add(from, scale(d, on));
+            left -= on;
+            if left <= 0.0 {
+                break;
+            }
+        }
+        let gone = per.map(|p| p * (-p * t).exp());
+        share = scale(mul(mul(share, gone), keep), 1.0 / dot(chance, gone).max(1e-20));
+        if turn > 8 {
+            let on = most(share).min(1.0);
+            if dice.one() >= on {
+                return None;
+            }
+            share = scale(share, 1.0 / on);
+        }
+        o = add(o, scale(d, t));
+        d = ball(dice.two());
+    }
+    None
 }
 
 /// Paths that find out which patches there are, paths per patch and pass, and in the last pass.
@@ -1329,6 +1647,30 @@ mod tests {
                     hits[(y * ny as f32) as usize * nx + (x * nx as f32) as usize] += 1;
                 }
                 assert!(hits.iter().all(|&h| h == 1), "seed {seed}, {nx} by {ny}");
+            }
+        }
+    }
+
+    #[test]
+    fn light_comes_back_out_of_skin_in_the_colour_asked_for() {
+        // A deep slab seen from above, evenly lit: what leaves is the skin's colour.
+        let c = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]];
+        let tris: Vec<Tri> = [[0, 1, 2], [0, 2, 3]].iter().map(|t| Tri { v0: c[t[0]], e1: sub(c[t[1]], c[t[0]]), e2: sub(c[t[2]], c[t[0]]), part: 0, tri: 0, solid: true }).collect();
+        let tree = Bvh::new(&tris);
+        let set = crate::flesh::Flesh::default();
+        for base in [[0.8, 0.5, 0.35], [0.3, 0.1, 0.05]] {
+            let (keep, per) = set.inside(base, 1.0);
+            let (mut got, count) = ([0.0; 3], 40_000);
+            for index in 0..count {
+                let mut dice = Dice { index, seed: 3, uses: 0 };
+                let [x, y] = disc(dice.two());
+                let way = norm([x, y, -(1.0 - x * x - y * y).max(1e-6).sqrt()]);
+                if let Some((_, _, share)) = wander(&tree, [0.0, 0.0, -1e-6], way, keep, per, &mut dice) {
+                    got = add(got, scale(share, 1.0 / count as f32));
+                }
+            }
+            for k in 0..3 {
+                assert!((got[k] - base[k]).abs() < 0.05 + 0.05 * base[k], "{got:?} for {base:?}");
             }
         }
     }

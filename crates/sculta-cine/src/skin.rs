@@ -643,6 +643,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             alpha_mode: crate::AlphaMode::Opaque,
             transmission: m["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().map_or(0.0, |t| t.clamp(0.0, 1.0) as f32),
             ior: m["extensions"]["KHR_materials_ior"]["ior"].as_f64().map_or(1.5, |i| i.max(1.0) as f32),
+            flesh: None,
         });
     }
     // Primitives without a material, or a model without any, get the default.
@@ -667,6 +668,7 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             alpha_mode: crate::AlphaMode::Opaque,
             transmission: 0.0,
             ior: 1.5,
+            flesh: None,
         });
     }
     let first = scene.posed.len();
@@ -789,11 +791,20 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
             radius: 0.0,
             lo: [0.0; 3],
             hi: [0.0; 3],
+            rest: None,
+            hollow: None,
         }));
         scene.posed.push(posed);
     }
     pose_range(scene, first, fps, frame);
     Ok(())
+}
+
+/// The corners of a posed part as its mesh has them, sized as the part is now.
+pub(crate) fn resting(p: &Posed, now: &Part) -> Vec<V3> {
+    let size = |v: &[V3]| v.chunks_exact(3).map(|c| f64::from(math::len(math::cross(math::sub(c[1], c[0]), math::sub(c[2], c[0]))))).sum::<f64>();
+    let k = (size(&now.pos) / size(&p.pos).max(1e-30)).sqrt() as f32;
+    p.pos.iter().map(|&q| math::scale(zup(q), k)).collect()
 }
 
 /// Pose every animated part for frame time `f`.
