@@ -390,6 +390,11 @@ impl Scene {
         self.scalars.insert(name.into(), val);
     }
 
+    /// Forget a persisted scalar variable.
+    pub fn remove_scalar(&mut self, name: &str) {
+        self.scalars.remove(name);
+    }
+
     /// Look up a persisted scalar variable on the scene.
     pub fn get_scalar(&self, name: &str) -> Option<f64> {
         self.scalars.get(name).copied()

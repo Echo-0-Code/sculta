@@ -1583,6 +1583,10 @@ impl<'a> Parser<'a> {
                     }
                     other => other,
                 };
+                // Only numbers persist across evals: drop the number this name held before.
+                if !matches!(stored_val, Val::Num(_)) {
+                    self.scene.remove_scalar(&name);
+                }
                 self.vars.insert(name, stored_val);
                 return Ok(());
             }
