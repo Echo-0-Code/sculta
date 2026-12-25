@@ -2800,6 +2800,86 @@ impl Scene {
         Ok(lines.join("\n"))
     }
 
+    /// `COPLANAR_FACES` for touching pairs, largest shared area first, at most `MAX_LISTED`.
+    fn coplanar_findings(
+        &self,
+        entries: &[ContactMesh<'_>],
+        pairs: &[(usize, usize)],
+        contacts: &[Option<(crate::spatial::ContactKind, f64)>],
+        findings: &mut Vec<crate::invariants::LintFinding>,
+    ) {
+        const MAX_LISTED: usize = 5;
+        const TRIANGLE_PAIR_BUDGET: usize = 20_000_000;
+        let tris: Vec<crate::coplanar::PartTris> =
+            entries.iter().map(|_| Default::default()).collect();
+        let mut budget = TRIANGLE_PAIR_BUDGET;
+        let mut shared = Vec::new();
+        for (&(ia, ib), res) in pairs.iter().zip(contacts) {
+            let (a, b) = (&entries[ia], &entries[ib]);
+            // Disjoint parts share nothing, and instances of one prototype share their colours.
+            if matches!(res, Some((crate::spatial::ContactKind::Disjoint, _)))
+                || std::ptr::eq(a.source, b.source)
+            {
+                continue;
+            }
+            if let Some(found) = crate::coplanar::shared_faces(
+                (a.mesh(), a.bounds, &tris[ia]),
+                (b.mesh(), b.bounds, &tris[ib]),
+                &mut budget,
+            ) {
+                shared.push((ia, ib, found));
+            }
+        }
+        shared.sort_by(|x, y| y.2.total.total_cmp(&x.2.total));
+        let more = shared.len().saturating_sub(MAX_LISTED);
+        let listed = shared.len() - more;
+        for (n, (ia, ib, s)) in shared.into_iter().take(MAX_LISTED).enumerate() {
+            let unit = self.unit;
+            let area = if s.total >= 0.01 {
+                format!("{:.2}", s.total)
+            } else {
+                format!("{:.1e}", s.total)
+            };
+            let dir = s.normal.to_array();
+            let facing = match (0..3).find(|&i| dir[i].abs() > 0.9999) {
+                Some(i) => format!(
+                    "{}{}",
+                    if dir[i] > 0.0 { '+' } else { '-' },
+                    ['x', 'y', 'z'][i]
+                ),
+                None => format!("({:.2}, {:.2}, {:.2})", dir[0], dir[1], dir[2]),
+            };
+            let planes = if s.planes > 1 {
+                format!(" on {} planes, largest", s.planes)
+            } else {
+                " in a plane".to_string()
+            };
+            // Keep rounding noise from printing as "-0.000".
+            let at = s.at.to_array().map(|v| if v.abs() < 5e-4 { 0.0 } else { v });
+            let mut message = format!(
+                "{area} {unit}2 shared{planes} facing {facing} near ({:.3}, {:.3}, {:.3}); may flicker in real-time renderers (offset one part)",
+                at[0], at[1], at[2]
+            );
+            if more > 0 && n + 1 == listed {
+                message.push_str(&format!("; {more} more part pairs not listed"));
+            }
+            findings.push(crate::invariants::LintFinding {
+                severity: crate::invariants::LintSeverity::Warn,
+                code: "COPLANAR_FACES".into(),
+                part: format!("{}<->{}", entries[ia].name, entries[ib].name),
+                message,
+            });
+        }
+        if budget == 0 {
+            findings.push(crate::invariants::LintFinding {
+                severity: crate::invariants::LintSeverity::Info,
+                code: "COPLANAR_FACES".into(),
+                part: "scene".into(),
+                message: "coplanar check stopped at its triangle-pair budget".into(),
+            });
+        }
+    }
+
     /// Run deterministic Layer A geometric craftsmanship lint & pairwise assembly contact graph.
     pub fn lint(&self, opts: crate::invariants::LintOptions) -> crate::invariants::LintReport {
         use crate::invariants::{lint_part, LintFinding, LintReport, LintSeverity};
@@ -3008,7 +3088,8 @@ impl Scene {
         });
 
         let mut contacts = Vec::new();
-        for (ia, ib) in candidate_pairs {
+        let mut pair_results = Vec::with_capacity(candidate_pairs.len());
+        for &(ia, ib) in &candidate_pairs {
             let a = &entries[ia];
             let b = &entries[ib];
             let (kind, dist) = classify_contact(
@@ -3017,6 +3098,7 @@ impl Scene {
                 opts.grazing_ratio,
                 opts.contact_tolerance,
             );
+            pair_results.push(Some((kind, dist)));
             if kind != ContactKind::Disjoint || opts.report_disjoint {
                 contacts.push(PartContact {
                     a: a.name.into(),
@@ -3043,6 +3125,7 @@ impl Scene {
                 ContactKind::FlushContact | ContactKind::Disjoint => {}
             }
         }
+        self.coplanar_findings(&entries, &candidate_pairs, &pair_results, &mut findings);
         if skipped > 0 {
             let counts = if truncated {
                 format!("{PAIR_BUDGET} candidate pairs checked, at least {skipped} skipped")

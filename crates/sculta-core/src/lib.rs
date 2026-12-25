@@ -15,6 +15,7 @@ pub mod boolean;
 #[doc(hidden)]
 pub mod bvh4;
 mod cdt;
+mod coplanar;
 pub mod curves;
 pub mod deform;
 pub mod export;
