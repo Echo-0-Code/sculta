@@ -159,7 +159,9 @@ Mesh origins and animation are not preserved.
 | Selector kind | Built-in selectors |
 | --- | --- |
 | Edge selectors (`bevel`) | `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `sharp:<deg>`, `boundary`, `all` |
-| Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all` |
+| Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all`, `"tag:<name>"` |
+
+A bare direction word selects faces by their normal (`front` is -y, `back` is +y), not by tag. `"tag:<name>"` (quoted) selects the faces carrying that tag. This matters for `sheet`, which tags its two large faces `front` and `back` whichever way they point: use `"tag:front"` or `"tag:back"` for them. `eval` warns when `front` or `back` picks other faces than the tag of that name, unless the part also has `left` or `right` tags, as a box does.
 
 `extrude(faces, d)` moves all selected faces one way, along their average normal; faces whose normals cancel (`sides` of a box, `rim` of a `sheet`) are rejected. `extrude(faces, d, along=normals)` moves each vertex along the normals of the selected faces around it, mitred so every selected face moves out by `d` (`d > 0` only): `box(1,1,1) | extrude(sides, 0.1, along=normals)` is 1.2 x 1.2 x 1.
 

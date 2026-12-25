@@ -4393,6 +4393,71 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// `front` and `back` are selectors for the -y and +y directions, but `sheet` also uses them
+    /// as face tags. Warn when the bare word picks other faces than the tag does (#920).
+    fn warn_shadowed_tag(&mut self, mesh: &PolyMesh, selector: &str, op: &str, line: usize) {
+        for atom in selector.split([',', '(', ')']) {
+            let atom = atom.trim();
+            let atom = atom
+                .strip_prefix("between:")
+                .or_else(|| atom.strip_prefix("on:"))
+                .unwrap_or(atom)
+                .trim()
+                .to_ascii_lowercase();
+            let (tag, dir, sel) = match atom.as_str() {
+                "front" => ("front", "-y", FaceSelector::Front),
+                "back" => ("back", "+y", FaceSelector::Back),
+                _ => continue,
+            };
+            let tagged = FaceSelector::Tag(tag.to_string()).select(mesh);
+            // A part that also has `left`/`right` tags (box, heightfield) uses all these words as
+            // direction labels, so after a rotation the bare word still reads as a direction.
+            if tagged.is_empty()
+                || tagged == sel.select(mesh)
+                || mesh.faces.iter().any(|f| f.has_tag("left") || f.has_tag("right"))
+            {
+                continue;
+            }
+            let part = match self.current_target.as_deref() {
+                Some(part) => format!(" ('{part}')"),
+                None => String::new(),
+            };
+            self.scene.push_warning(format!(
+                "line {line}{part}: {op}(): '{atom}' selects the faces facing {dir}, not the faces tagged \"{tag}\"; write \"tag:{tag}\" for the tagged faces (or \"{dir}\" to silence this)"
+            ));
+        }
+    }
+
+    /// Run [`Self::warn_shadowed_tag`] on the selector argument of a pipe operation, if it has one.
+    fn warn_shadowed_op_selector(
+        &mut self,
+        mesh: &PolyMesh,
+        op_name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        line: usize,
+    ) {
+        let selector = match op_name {
+            "bevel" => kw.get("edges").or_else(|| kw.get("select")).or_else(|| pos.first()),
+            "extrude" | "inset" => kw.get("faces").or_else(|| pos.first()),
+            "mat" | "material" | "color" => kw.get("faces").or_else(|| kw.get("tag")),
+            "vcolor" | "bake_color" => kw.get("faces"),
+            "uv_project" => kw.get("faces").or_else(|| pos.get(1)),
+            "unwrap" | "uv" => kw.get("islands"),
+            _ => None,
+        };
+        let selectors = match selector {
+            Some(Val::List(items)) => items.as_slice(),
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        for selector in selectors {
+            if let Val::Str(selector) = selector {
+                self.warn_shadowed_tag(mesh, selector, op_name, line);
+            }
+        }
+    }
+
     fn apply_pipe_op(
         &mut self,
         mesh: Arc<PolyMesh>,
@@ -4580,6 +4645,7 @@ impl<'a> Parser<'a> {
         kw: HashMap<String, Val>,
         line: usize,
     ) -> Result<(PolyMesh, Option<(bool, bool)>), String> {
+        self.warn_shadowed_op_selector(&mesh, op_name, &pos, &kw, line);
         let (res, events) = sculta_core::boolean::with_tool_nudge_report(|| {
             if is_boolean_op(op_name) {
                 self.apply_boolean_op_certified(mesh, known_certs, op_name, pos, kw, line)
