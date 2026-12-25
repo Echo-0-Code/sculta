@@ -12,6 +12,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut style = None;
     let mut compare = None;
     let mut audio = None;
+    let (mut sheet_path, mut cols, mut per_camera, mut cell_width) = (None, None, None, None);
     let mut i = 0;
     while i < args.len() {
         let value = |i: usize| args.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", args[i]));
@@ -22,6 +23,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--frames" => {
                 range = Some(value(i)?);
+                i += 1;
+            }
+            "--sheet" => {
+                sheet_path = Some(value(i)?);
+                i += 1;
+            }
+            "--cols" => {
+                cols = Some(count(&args[i], &value(i)?, usize::MAX)?);
+                i += 1;
+            }
+            "--per-camera" => {
+                per_camera = Some(count(&args[i], &value(i)?, 100)?);
+                i += 1;
+            }
+            "--cell-width" => {
+                cell_width = Some(count(&args[i], &value(i)?, 8192)?);
                 i += 1;
             }
             "--threads" => {
@@ -53,9 +70,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let shot_path = shot_path.ok_or(
-        "usage: sculta shot SHOT.json -o f_%04d.png [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--ps1|--photoreal] [--timings] [--audio MIX.wav] [--compare REF_%04d.png]",
+        "usage: sculta shot SHOT.json (-o f_%04d.png | --sheet SHEET.png) [--frames A..B] [--threads N] [--changed] [--draft] [--nearest] [--ps1|--photoreal] [--timings] [--audio MIX.wav] [--compare REF_%04d.png]",
     )?;
-    let out = out.ok_or("--out PATTERN is required, e.g. -o frames/f_%04d.png")?;
+    if sheet_path.is_none() {
+        if out.is_none() {
+            return Err("--out PATTERN is required, e.g. -o frames/f_%04d.png (or --sheet SHEET.png)".into());
+        }
+        if cols.is_some() || per_camera.is_some() || cell_width.is_some() {
+            return Err("--cols, --per-camera and --cell-width go with --sheet".into());
+        }
+    } else {
+        if changed {
+            return Err("--changed skips frames, which a --sheet needs; leave one out".into());
+        }
+        if per_camera.is_some() && range.is_some() {
+            return Err("--per-camera picks frames itself; leave out --frames".into());
+        }
+        if compare.is_some() && out.is_none() {
+            return Err("--compare reads the written frames; add -o".into());
+        }
+    }
     let t0 = Instant::now();
     let (mut shot, root) = sculta_cine::read_shot_styled(Path::new(&shot_path), style)?;
     if draft {
@@ -70,9 +104,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if nearest {
         shot.texture_filter = "nearest".into();
     }
-    let frames: Vec<i32> = match range.as_deref() {
+    let per_camera = per_camera.unwrap_or(2);
+    let mut frames: Vec<i32> = match range.as_deref() {
+        None if sheet_path.is_some() => sculta_cine::sheet::pick_frames(&shot, per_camera),
         None => (shot.frames[0]..=shot.frames[1]).collect(),
-        Some(r) => parse_frames(r)?,
+        Some(r) => parse_frames(r, if sheet_path.is_some() { MAX_SHEET_FRAMES } else { usize::MAX })?,
+    };
+    // Laid out before the models load, so a bad request fails at once.
+    let sheet = match &sheet_path {
+        Some(path) => {
+            let group = if range.is_some() { 1 } else { per_camera };
+            let sheet = sculta_cine::sheet::Sheet::new(&shot, &frames, cell_width.unwrap_or(270), cols, group)?;
+            let pictures = frames.len();
+            // The sheet keeps the order given; a frame asked for twice renders once.
+            let mut seen = std::collections::HashSet::new();
+            frames.retain(|&f| seen.insert(f));
+            make_parent(path)?;
+            Some((sheet, path, pictures))
+        }
+        None => None,
     };
     if let Some(wav) = &audio {
         let (first, last) = (frames.iter().min().copied().unwrap_or(0), frames.iter().max().copied().unwrap_or(0));
@@ -81,13 +131,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let scene = sculta_cine::load_scene(&shot, &root)?;
     let load = t0.elapsed().as_secs_f64();
-    if let Some(dir) = Path::new(&out).parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        }
+    if let Some(out) = &out {
+        make_parent(out)?;
     }
     let all = frames.len();
-    let keys_path = sculta_cine::keys::keys_path(&out);
+    // `--changed` never comes without `-o`.
+    let pattern = out.clone().unwrap_or_default();
+    let keys_path = sculta_cine::keys::keys_path(&pattern);
     let mut keys = std::collections::HashMap::new();
     let frames = if changed {
         let r = sculta_cine::Renderer::bare(&shot, &scene);
@@ -96,7 +146,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let todo: Vec<i32> = frames
             .iter()
             .copied()
-            .filter(|f| old.get(f) != keys.get(f) || !sculta_cine::frame_path(&out, *f).exists())
+            .filter(|f| old.get(f) != keys.get(f) || !sculta_cine::frame_path(&pattern, *f).exists())
             .collect();
         println!("--changed: {} of {} frames to render, {} unchanged", todo.len(), all, all - todo.len());
         todo
@@ -108,7 +158,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         None
     });
-    let (secs, time) = sculta_cine::render_frames(&shot, &scene, &frames, &out, threads, &|f, t| {
+    let each = |f: i32, t: &sculta_cine::timing::Timings| {
         if timings {
             println!("frame {f}: {}", t.line(1));
         }
@@ -119,7 +169,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let _ = writeln!(file, "{f} {k:016x}");
             }
         }
-    })?;
+    };
+    let (secs, time) = match &sheet {
+        Some((sheet, path, _)) => sculta_cine::render_sheet(&shot, &scene, sheet, &frames, Path::new(path), out.as_deref(), threads, &each)?,
+        None => sculta_cine::render_frames(&shot, &scene, &frames, &pattern, threads, &each)?,
+    };
     let tris: usize = scene.parts.iter().map(|p| p.tri_mat.len()).sum();
     println!(
         "OK frames={} parts={} tris={} load={:.2}s render={:.2}s ({:.1} ms/frame wall, {} threads)",
@@ -134,10 +188,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if timings && !frames.is_empty() {
         println!("mean CPU per frame: {}", time.line(frames.len()));
     }
+    if let Some((sheet, path, pictures)) = &sheet {
+        let [w, h] = sheet.size;
+        println!("sheet: {path} {w}x{h}, {pictures} pictures of {}x{}, {} per row", sheet.picture[0], sheet.picture[1], sheet.cols);
+        let unused = sculta_cine::sheet::unused_cameras(&shot);
+        if range.is_none() && !unused.is_empty() {
+            let list: Vec<String> = unused.iter().map(usize::to_string).collect();
+            println!("sheet: camera {} never on in frames {}..{}, so not shown", list.join(", "), shot.frames[0], shot.frames[1]);
+        }
+    }
     if let Some(reference) = compare {
         let mut worst: Option<(i32, sculta_cine::Diff)> = None;
         for &f in &frames {
-            let d = sculta_cine::compare_png(&sculta_cine::frame_path(&out, f), &sculta_cine::frame_path(&reference, f))?;
+            let d = sculta_cine::compare_png(&sculta_cine::frame_path(&pattern, f), &sculta_cine::frame_path(&reference, f))?;
             println!("compare frame {f}: psnr={:.1} dB worst={} off>4={:.3}%", d.psnr, d.worst, 100.0 * d.off);
             if worst.is_none_or(|(_, w)| d.psnr < w.psnr) {
                 worst = Some((f, d));
@@ -150,17 +213,35 @@ pub fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `A..B` (inclusive), `N`, or a comma list of either.
-fn parse_frames(s: &str) -> Result<Vec<i32>, String> {
+const MAX_SHEET_FRAMES: usize = 10_000;
+
+fn count(option: &str, value: &str, most: usize) -> Result<usize, String> {
+    match value.parse() {
+        Ok(n) if (1..=most).contains(&n) => Ok(n),
+        _ if most == usize::MAX => Err(format!("{option} takes a number from 1 up")),
+        _ => Err(format!("{option} takes a number from 1 to {most}")),
+    }
+}
+
+fn make_parent(path: &str) -> Result<(), String> {
+    match Path::new(path).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display())),
+        _ => Ok(()),
+    }
+}
+
+/// `A..B` (inclusive), `N`, or a comma list of either; at most `most` frames.
+fn parse_frames(s: &str, most: usize) -> Result<Vec<i32>, String> {
     let mut out = Vec::new();
     for item in s.split(',') {
         let bad = || format!("bad --frames item `{item}`");
-        if let Some((a, b)) = item.split_once("..") {
-            let (a, b): (i32, i32) = (a.trim().parse().map_err(|_| bad())?, b.trim().parse().map_err(|_| bad())?);
-            out.extend(a..=b);
-        } else {
-            out.push(item.trim().parse().map_err(|_| bad())?);
+        let (a, b) = item.split_once("..").unwrap_or((item, item));
+        let (a, b): (i32, i32) = (a.trim().parse().map_err(|_| bad())?, b.trim().parse().map_err(|_| bad())?);
+        let n = usize::try_from(i64::from(b) - i64::from(a) + 1).unwrap_or(0);
+        if n > most.saturating_sub(out.len()) {
+            return Err(format!("sheet: over {most} frames asked for"));
         }
+        out.extend(a..=b);
     }
     Ok(out)
 }

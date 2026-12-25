@@ -25,6 +25,7 @@ pub mod photoreal;
 pub mod post;
 pub mod ps1;
 mod reuse;
+pub mod sheet;
 pub mod shot;
 pub mod skin;
 pub mod speech;
@@ -2491,6 +2492,59 @@ pub fn render_frames(
     threads: usize,
     each: &(dyn Fn(i32, &Timings) + Sync),
 ) -> Result<(f64, Timings), String> {
+    let write = |f: i32, rgb: &[u8]| write_frame(shot, pattern, f, rgb);
+    render_to(shot, scene, frames, threads, &write, each)
+}
+
+/// Write the finished pixels of frame `f` to its place in `pattern`.
+fn write_frame(shot: &Shot, pattern: &str, f: i32, rgb: &[u8]) -> Result<(), String> {
+    let [w, h] = shot.retro.as_ref().map_or([shot.width, shot.height], |r| r.out);
+    write_png(&frame_path(pattern, f), &encode_png(w, h, rgb)?)
+}
+
+/// Never leave half a picture behind if the render is stopped.
+fn write_png(path: &Path, png: &[u8]) -> Result<(), String> {
+    let part = path.with_extension("part");
+    std::fs::write(&part, png).and_then(|()| std::fs::rename(&part, path)).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// As [`render_frames`], but into `sheet`, which is then written to `path`; with
+/// a `pattern` the same frames are written there too. Each frame renders once.
+#[expect(clippy::too_many_arguments, reason = "render_frames with a sheet")]
+pub fn render_sheet(
+    shot: &Shot,
+    scene: &Scene,
+    sheet: &sheet::Sheet,
+    frames: &[i32],
+    path: &Path,
+    pattern: Option<&str>,
+    threads: usize,
+    each: &(dyn Fn(i32, &Timings) + Sync),
+) -> Result<(f64, Timings), String> {
+    let start = Instant::now();
+    let add = |f: i32, rgb: &[u8]| {
+        if let Some(pattern) = pattern {
+            write_frame(shot, pattern, f, rgb)?;
+        }
+        sheet.add(f, rgb)
+    };
+    let (_, time) = render_to(shot, scene, frames, threads, &add, each)?;
+    write_png(path, &sheet.png()?)?;
+    Ok((start.elapsed().as_secs_f64(), time))
+}
+
+/// Takes the number and the finished 8-bit pixels of a frame, on any thread.
+type Done<'a> = dyn Fn(i32, &[u8]) -> Result<(), String> + Sync + 'a;
+
+/// Render `frames` and hand the finished 8-bit pixels of each to `done`.
+fn render_to(
+    shot: &Shot,
+    scene: &Scene,
+    frames: &[i32],
+    threads: usize,
+    done: &Done,
+    each: &(dyn Fn(i32, &Timings) + Sync),
+) -> Result<(f64, Timings), String> {
     let start = Instant::now();
     // With a clip playing, each worker poses its own copy of the scene per frame.
     let posing = !scene.posed.is_empty();
@@ -2523,12 +2577,7 @@ pub fn render_frames(
                 return Ok(sum);
             }
             let mut clock = Instant::now();
-            let [w, h] = shot.retro.as_ref().map_or([t.w, t.h], |r| r.out);
-            let png = encode_png(w, h, &t.rgb)?;
-            let path = frame_path(pattern, f);
-            // Never leave half a frame behind if the render is stopped.
-            let part = path.with_extension("part");
-            std::fs::write(&part, png).and_then(|()| std::fs::rename(&part, &path)).map_err(|e| format!("write {}: {e}", path.display()))?;
+            done(f, &t.rgb)?;
             t.time.lap(Stage::Png, &mut clock);
             each(f, &t.time);
             sum.merge(&std::mem::take(&mut t.time));

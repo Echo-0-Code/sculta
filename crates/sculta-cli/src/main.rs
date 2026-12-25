@@ -30,8 +30,16 @@ fn write_stdout_line(line: &str) -> bool {
 
 const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--external-textures] [--max-statements N] [--max-macro-calls N]";
 const SHOT_HELP: &str = r#"OPTIONS:
-  --out, -o PATTERN    Frame paths; %04d or #### is the frame number
-  --frames A..B|N,..   Frames to render (default: the shot's "frames" range)
+  --out, -o PATTERN    Frame paths; %04d or #### is the frame number (optional with --sheet)
+  --frames A..B|N,..   Frames to render (default: the shot's "frames" range; with --sheet,
+                       the frames it picks)
+  --sheet FILE.png     One contact sheet of the frames, each labelled with its frame and camera
+                       number: two per camera, 35% and 85% through its time on screen.
+                       With -o, those same frames are written too
+  --per-camera N       Pictures per camera on the sheet (default 2)
+  --cols N             Pictures per row (default: a sheet near 16:9)
+  --cell-width PX      Widest a picture on the sheet may be (default 270). The PS1 look shrinks
+                       by a whole number that keeps its pixels square; otherwise smoothly
   --threads N          Worker threads (default: all cores); with fewer frames than threads,
                        each frame is split into bands
   --changed            Skip frames whose inputs are unchanged and whose file exists
@@ -86,7 +94,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
-        "shot" => "SHOT.json (--out|-o) PATTERN [--frames A..B|N[,..]] [--threads N] [--changed] [--draft] [--nearest] [--ps1|--photoreal] [--timings] [--audio FILE.wav] [--compare PATTERN]".into(),
+        "shot" => "SHOT.json ((--out|-o) PATTERN | --sheet FILE.png) [--frames A..B|N[,..]] [--per-camera N] [--cols N] [--cell-width PX] [--threads N] [--changed] [--draft] [--nearest] [--ps1|--photoreal] [--timings] [--audio FILE.wav] [--compare PATTERN]".into(),
         "voice" => "ARGS...   (runs $SCULTA_VOICE or lrd-voice: say TEXT -o FILE.wav, lipsync FILE.wav, ...)".into(),
         "motion" => "list [WORDS | FILE.glb] [--json] | show CLIP[,CLIP..] [-o PNG] [--frames N] [--view V] [--size PX] [--on SCRIPT] [--from CLIP[,..]] | mannequin | pack".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
