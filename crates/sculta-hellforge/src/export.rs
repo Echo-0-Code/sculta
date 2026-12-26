@@ -3,7 +3,8 @@
 use crate::atlas;
 use crate::check::{check, Checks};
 use crate::glb::{index, read, split, Writer};
-use crate::bake::{bake, Part, TextureReport, Textures};
+use crate::hidden::{drop_hidden, Hidden};
+use crate::bake::{bake, Part, TextureReport, Textures, ZoneMap};
 use crate::math::{apply, cross, determinant, distance, dot, inverse, mul, sub, Mat4, Trs, IDENTITY};
 use crate::skeleton::{check_names, Skeleton};
 use sculta_core::{Scene, MAX_ATLAS_SIZE};
@@ -29,11 +30,15 @@ pub struct Options {
     pub atlas_size: u32,
     /// Bake the textures too. Every material must be named after a zone then.
     pub textures: bool,
+    /// Drop faces that cannot be seen, and turn faces that only show their back.
+    pub drop_hidden: bool,
+    /// Zones for materials of other names, when textures are baked.
+    pub zones: ZoneMap,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { material: "m_weapon".into(), body: None, atlas_size: MAX_ATLAS_SIZE, textures: false }
+        Self { material: "m_weapon".into(), body: None, atlas_size: MAX_ATLAS_SIZE, textures: false, drop_hidden: false, zones: ZoneMap::new() }
     }
 }
 
@@ -76,6 +81,8 @@ pub struct Report {
     pub textures: Option<TextureReport>,
     /// Animation clips of the script; this format has none.
     pub clips_left_out: usize,
+    /// What was done about faces that cannot be seen.
+    pub hidden: Option<Hidden>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +98,15 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
     if let Some((part, _)) = scene.rig.bind.iter().find(|(_, b)| b.bones().len() != 1) {
         return Err(format!("part '{part}' is bound to several bones; a moving part here follows one joint"));
     }
+    let mut seen;
+    let mut hidden = None;
+    let scene = if options.drop_hidden {
+        seen = scene.clone();
+        hidden = Some(drop_hidden(&mut seen)?);
+        &seen
+    } else {
+        scene
+    };
     let mut atlas = AtlasReport::default();
     let mut laid = Vec::new();
     let metres = scene.unit.meters_per_unit();
@@ -110,7 +126,7 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
     let (json, bin) = split(&rigged.bytes)?;
 
     let mut skeleton = skeleton.clone();
-    let mut report = Report { atlas, checks: check(scene), clips_left_out: rigged.clips, ..Report::default() };
+    let mut report = Report { atlas, checks: check(scene), clips_left_out: rigged.clips, hidden, ..Report::default() };
     add_joints(scene, &json, &mut skeleton, &mut report)?;
     report.joints = skeleton.joints.len();
     if let Some(body) = options.body.as_deref().filter(|b| skeleton.find(b).is_none()) {
@@ -161,7 +177,7 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
                 joint: scene.rig.bind.get(name).and_then(|b| b.bones().first()).map_or("", String::as_str),
             })
             .collect();
-        let (images, spread) = bake(&parts, options.atlas_size, metres)?;
+        let (images, spread) = bake(&parts, options.atlas_size, metres, &options.zones)?;
         textures = Some(images);
         report.textures = Some(spread);
     }
