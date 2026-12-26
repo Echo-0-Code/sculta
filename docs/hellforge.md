@@ -1,8 +1,11 @@
 # HellForge export
 
-`sculta-hellforge` writes a script's model onto the joints of a skeleton file. The joints keep their exact place, turn and scale, and each moving part is a rigid mesh under its joint.
+`sculta-hellforge` writes a script's model for the HellForge mod loader:
 
-Use it when the joints already exist and animations rely on them. `sculta eval --rigged` builds its own joints from `bone(...)` instead, and writes a skinned mesh.
+- onto the joints of a skeleton file, which keep their exact place, turn and scale (weapons, vehicles, suits), or
+- onto joints made from the script's own bones (creatures).
+
+A part on one joint is a rigid mesh under it. Parts that bend over several joints become one skinned mesh. Clips are written into the model and as HellForge's `animations` file.
 
 ```bash
 cargo build --release -p sculta-hellforge
@@ -11,9 +14,12 @@ cargo build --release -p sculta-hellforge
 sculta-hellforge joints skeleton.gltf > gun.sculta
 
 sculta-hellforge export gun.sculta --skeleton skeleton.gltf --out gun.glb --body boss
+
+# A creature with joints and clips of its own: bug.glb and bug_anims.json
+sculta-hellforge export bug.sculta --out bug.glb --loop idle,walk
 ```
 
-`export` prints a JSON report: joints, added joints, moved joints, and the triangles per mesh, and what the checks found.
+`export` prints a JSON report: joints, added joints, moved joints, the triangles and bones per mesh, the clips, and what the checks found.
 
 ```bash
 # Only the checks, without a skeleton
@@ -34,7 +40,9 @@ bind("knob", "bolt")
 
 - Model every part where it sits in the finished model. The export moves it into the space of its joint.
 - Only joints that a part is bound to need a `bone(...)` line. All others come from the skeleton file.
-- Every part must be bound to exactly one bone. An unbound part or a part that bends over several bones is an error.
+- Every part must be bound. An unbound part is an error.
+- A part bound to several bones bends: `bind("tail", ["hips", "tail1", "tail2"])`. Give it enough rings to bend, for example with `tube([...])`. `falloff=`, `influences=`, `smooth=` and `weight(...)` shape the weights; see [Weights](lrd-pipeline.md#weights).
+- `load_rig("old.glb")` starts from a finished model with its weights and clips. It reads files of up to 200,000 triangles and computes the normals again.
 - If a bone or marker has the name of a joint but another place, the joint wins. A difference over 0.1 mm is listed under `moved`.
 - A bone or marker that the skeleton lacks becomes a new joint under its parent, on the model's axes. The report lists it under `added_joints`.
 - Animation clips are not written. The report counts them.
@@ -47,20 +55,48 @@ bind("knob", "bolt")
 | Starts at | the node named `root`; the helper nodes above it are left out | every top node |
 | Axes | Z-up | Y-up |
 
-`--root` and `--axes` change this. Nodes that only carry a mesh are left out. A joint written as a `matrix` is an error, and so is a scale of 0.
+`--root` and `--axes` change this. Nodes that only carry a mesh are left out, unless a skin follows them. Suits often move such nodes themselves: `--keep "suit_*"` keeps those as joints. A joint written as a `matrix` is an error, and so is a scale of 0.
 
 To give a joint another transform, for example a scale of 0.001 to hide what the game attaches there, change it in the skeleton file.
 
 ## The model file
 
-- One node per joint, and under it at most one mesh node: `mesh_<joint>`, or `body` for the joint given with `--body`.
-- One material, `m_weapon` unless `--material` says otherwise, and no images inside. `--textures` writes them next to the model.
+- One node per joint, and under it at most one mesh node: `mesh_<joint>`, or `body` for the joint given with `--body`. Parts that bend are in `skin`.
+- One material, `m_weapon` unless `--material` says otherwise (`--own-uvs` keeps the script's), and no images inside. `--textures` writes them next to the model.
 - UV set 0 is one atlas over all parts, with 4 pixels between islands. See below.
 - UV set 1 is the same layout, scaled per island to 1 unit per metre for tiling detail.
 - UV set 2 is (2, 2) everywhere. The weapon material draws decals inside 0..1 only.
 - Two nodes with the same name are an error, also when they differ only by an ending like `.001`.
 
+## Parts that bend
+
+- All parts that bend go into one mesh node, `skin`, at the top of the file. Parts whose vertices all follow the same joint stay rigid.
+- `--one-mesh` puts the rigid parts into `skin` too. Use it for a creature with many plates.
+- A vertex follows up to four joints. The skin lists only the joints that it uses.
+- For several levels of detail, export one script per level onto the same skeleton. The exporter does not thin out a mesh.
+- Shapes (morph targets) are left out, since the game's models have none. The report counts them under `shapes_left_out`.
+
+## Joints from the script
+
+Without `--skeleton`, every bone and marker becomes a joint at its place, on the model's axes.
+
+A clip holds positions of up to 10 m from a joint to its parent. If a clip needs more, the export stops and says so. `--joint-scale 8` then hangs the joints from a joint `model_scale` with scale 8 and writes all below it at an eighth. The model keeps its size. Take no more than needed: the game stores positions in steps of 0.3 mm times the scale. With `--skeleton`, scale a joint in that file instead.
+
+## Clips
+
+`key(...)`, `reach_key(...)`, `spin(...)`, `motion(...)` and the clips of `load_rig` all come along. `gun_anims.json`, next to `gun.glb`, is the file for HellForge's `animations` resource. It needs HellForge SDK 113 or newer, where a key at 0 is the clip's own start pose.
+
+- Each joint makes the same change from its rest as the script's bone makes from its own, so turned and scaled joints move the model the way the script does. This also holds if the skeleton file has another parent for a joint.
+- A joint that a clip does not move has no keys. Joints that the script does not know follow their parent.
+- Keys lie on whole milliseconds, and a clip starts at its first key.
+- Without `--layers`, every clip is a state of one layer, and an event with the clip's name starts it with a blend of 0.5 s. `idle` plays first, or else the first clip that repeats.
+- `--loop idle,walk` names the clips that repeat.
+- `--layers layers.json` takes the state machine from a file instead: a list of layers, or a whole clip file with `layers` in it, as plain JSON. A gun needs this for its `fire` and `reload` events.
+- An uneven scale above a joint that turns would shear it. That is an error.
+
 ## The atlas
+
+`--own-uvs` skips all of this: the parts keep their UVs and their materials, by name. Use it for a creature with several textures, or for a loaded model. `--textures` does not work with it.
 
 - The islands come from the packer that `sculta-gamedev compile --uv0-mode atlas` uses. An island never crosses from one material to another.
 - Equal pieces share one patch, so repeated screws or ribs cost the space of one. A piece is a connected group of faces. It may be moved, turned or mirrored, and it may be in another part or on another joint.
@@ -90,7 +126,7 @@ The name of a material picks the zone. An ending after `_` makes a material of i
 | `body` | 1 | paint that chips |
 
 - The wear mask is level on flat faces (110 for metal, 128 for the others). Edges, chips and scratches lie above, crevices and grime below. The weapon shader turns that into chipped paint, bare steel and dirt.
-- Edges are looked for among the parts of one joint, shadows among all parts, 25 mm far.
+- Edges are looked for among the parts on the same joint or joints, shadows among all parts, 25 mm far.
 - Scratches and chips are cut into the normals too.
 - Equal pieces on one patch show the bake of the first of them in the script.
 - Gaps between islands are filled with the nearest surface.
