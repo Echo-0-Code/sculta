@@ -33,7 +33,7 @@ Workspace crates (`Cargo.toml`, `members`):
 | `sculta-cine` | Shot renderer behind `sculta shot` |
 | `sculta-server` | Opt-in headless HTTP worker (`cargo build --release -p sculta-server`) |
 | `sculta-gamedev` | Opt-in game-asset compiler and MCP server |
-| `sculta-hellforge` | Opt-in exporter: moving parts under the exact joints of a skeleton file ([docs](docs/hellforge.md)) |
+| `sculta-hellforge` | Opt-in exporter for HellForge: rigid and bending parts on exact joints, and clips ([docs](docs/hellforge.md)) |
 | `sculta-texture` | Opt-in cooker for tiling PBR textures from text recipes ([docs](docs/textures.md)) |
 | `sculta-print` | Opt-in 3D printing DFM addon |
 | `sculta-cad` | Opt-in CAD, NURBS and CNC addon |

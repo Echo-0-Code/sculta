@@ -54,6 +54,30 @@ impl Trs {
         let same = back.iter().flatten().zip(m.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-6 * (1.0 + b.abs()));
         same.then_some(out)
     }
+
+    /// Without the rounding noise of a turn or scale that is none, so that the file stays short.
+    pub fn tidy(mut self) -> Self {
+        let near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+        if near(&self.r, &Self::IDENTITY.r) {
+            self.r = Self::IDENTITY.r;
+        }
+        if near(&self.s, &Self::IDENTITY.s) {
+            self.s = Self::IDENTITY.s;
+        }
+        self
+    }
+
+    /// [`Trs::from_matrix`] with the axes mirrored that `rest` has mirrored, where there is a choice.
+    pub fn from_matrix_like(m: &Mat4, rest: &Self) -> Option<Self> {
+        let signs = rest.s.map(f64::signum);
+        let mut plain = *m;
+        for row in plain.iter_mut().take(3) {
+            row.iter_mut().zip(signs).for_each(|(v, sign)| *v *= sign);
+        }
+        let mut out = Self::from_matrix(&plain)?;
+        out.s.iter_mut().zip(signs).for_each(|(v, sign)| *v *= sign);
+        Some(out)
+    }
 }
 
 pub fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
@@ -103,4 +127,15 @@ pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 pub fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     let d = sub(a, b);
     dot(d, d).sqrt()
+}
+
+/// The turn that is `f` of the way from `a` to `b`, the short way round.
+pub fn slerp(a: [f64; 4], b: [f64; 4], f: f64) -> [f64; 4] {
+    let cos: f64 = a.iter().zip(b).map(|(a, b)| a * b).sum();
+    let (b, cos) = if cos < 0.0 { (b.map(|v| -v), -cos) } else { (b, cos) };
+    let angle = cos.min(1.0).acos();
+    let (u, v) = if angle < 1e-6 { (1.0 - f, f) } else { (((1.0 - f) * angle).sin(), (f * angle).sin()) };
+    let out: [f64; 4] = std::array::from_fn(|i| a[i] * u + b[i] * v);
+    let len = out.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+    out.map(|v| v / len)
 }

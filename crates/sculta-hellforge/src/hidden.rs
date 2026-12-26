@@ -36,7 +36,8 @@ pub(crate) fn drop_hidden(scene: &mut Scene) -> Result<Hidden, String> {
     let mm = scene.unit.meters_per_unit() * 1000.0;
     let mut joints: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in scene.part_names() {
-        if let Some(joint) = scene.rig.bind.get(&name).and_then(|b| b.bones().first()) {
+        // A part that bends may uncover what it covers, so it is left as it is.
+        if let Some([joint]) = scene.rig.bind.get(&name).map(|b| b.bones()) {
             joints.entry(joint.to_string()).or_default().push(name);
         }
     }

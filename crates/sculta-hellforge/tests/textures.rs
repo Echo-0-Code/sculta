@@ -236,7 +236,7 @@ fn pieces_on_one_patch_get_the_bake_of_the_first() {
         format!("units(\"m\")\na = box(0.04, 0.04, 0.04) | mat(\"poly\")\nb = box(0.04, 0.04, 0.04, at=(0, 0, 0.3)) | mat(\"poly\")\n{posts}bind(\"a\", \"boss\")\nbind(\"b\", \"bolt\")\n")
     };
     let baked = bake(&copies(""));
-    assert_eq!(baked.export.report.atlas.shared_copies, 1);
+    assert_eq!(baked.export.report.atlas.as_ref().unwrap().shared_copies, 1);
     // Covering the copy leaves the patch as it was: nothing shades the first piece.
     let covered = bake(&copies("wall = box(0.2, 0.2, 0.01, at=(0, 0, 0.326)) | mat(\"poly\")\nbind(\"wall\", \"bolt\")\n"));
     let top = |b: &Baked| b.mean("mesh_boss", 2, |at| at[1] > 0.0199);
@@ -289,4 +289,12 @@ fn the_colour_rows_cover_the_zones_of_the_model() {
     assert_eq!(rows["6"]["0"], "#26292D");
     assert_eq!(rows["5"]["6"], "#D9B25A");
     assert_eq!(rows["0"]["0"], rows["6"]["0"], "row 0 is metal too");
+}
+
+#[test]
+fn a_part_that_bends_gets_its_textures_too() {
+    let model = "units(\"m\")\nhose = tube([(0, 0, i / 10) for i in range(7)], r=0.03) | mat(\"poly\", color=(0, 0, 0))\nbind(\"hose\", [\"boss\", \"bolt\"])\n";
+    let done = try_bake(model, true).unwrap();
+    assert_eq!(done.report.meshes[0].node, "skin");
+    assert_eq!(done.report.textures.unwrap().zones[0].zone, "poly");
 }

@@ -27,14 +27,25 @@ pub struct Joint {
 #[derive(Debug, Clone)]
 pub struct Skeleton {
     pub(crate) joints: Vec<Joint>,
+    /// Size of the joints that the script brings, if the script makes the skeleton.
+    pub(crate) own: Option<f64>,
 }
+
+/// The joint that a scaled skeleton hangs from.
+pub(crate) const SCALE_JOINT: &str = "model_scale";
 
 impl Skeleton {
     /// Read the joints from `root` down. Without `root`, a text file starts at the node named
     /// `root` if it has one (above it, game exports have helper nodes that turn the axes), and a
     /// `.glb` keeps all its nodes. Without `axes`, a text file is Z-up and a `.glb` Y-up.
-    /// Nodes that only carry a mesh are left out.
+    /// Nodes that only carry a mesh are left out, unless a skin follows them.
     pub fn read(bytes: &[u8], root: Option<&str>, axes: Option<Axes>) -> Result<Self, String> {
+        Self::read_keeping(bytes, root, axes, &[])
+    }
+
+    /// [`Skeleton::read`], but the mesh nodes named in `keep` are joints too: a mod may move such a
+    /// node itself. A name can end in `*`.
+    pub fn read_keeping(bytes: &[u8], root: Option<&str>, axes: Option<Axes>, keep: &[String]) -> Result<Self, String> {
         let binary = bytes.starts_with(b"glTF");
         let json: Value = if binary {
             split(bytes)?.0
@@ -64,7 +75,17 @@ impl Skeleton {
         };
         let axes = axes.unwrap_or(if binary { Axes::YUp } else { Axes::ZUp });
 
-        let mut out = Self { joints: Vec::new() };
+        let followed: BTreeSet<usize> = json["skins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s["joints"].as_array().into_iter().flatten().filter_map(index))
+            .collect();
+        let fits = |name: &str, keep: &str| keep.strip_suffix('*').map_or(name == keep, |start| name.starts_with(start));
+        if let Some(none) = keep.iter().find(|k| !nodes.iter().any(|n| n["name"].as_str().is_some_and(|name| fits(name, k)))) {
+            return Err(format!("the skeleton file has no node '{none}' to keep"));
+        }
+        let mut out = Self { joints: Vec::new(), own: None };
         let mut seen = BTreeSet::new();
         let mut open: Vec<(usize, Option<usize>)> = starts.into_iter().rev().map(|i| (i, None)).collect();
         while let Some((i, parent)) = open.pop() {
@@ -72,7 +93,8 @@ impl Skeleton {
             if !seen.insert(i) {
                 return Err("the skeleton file has a loop, or a joint with two parents".into());
             }
-            if !node["mesh"].is_null() && children[i].is_empty() {
+            let kept = || node["name"].as_str().is_some_and(|name| keep.iter().any(|k| fits(name, k)));
+            if !node["mesh"].is_null() && children[i].is_empty() && !followed.contains(&i) && !kept() {
                 continue;
             }
             let name = node["name"].as_str().ok_or_else(|| format!("joint {i} of the skeleton file has no name"))?;
@@ -84,6 +106,22 @@ impl Skeleton {
             return Err("the skeleton file has no joints, only nodes with a mesh".into());
         }
         check_names(out.joints.iter().map(|j| j.name.as_str()))?;
+        Ok(out)
+    }
+
+    /// No joints yet: every bone and marker of the script becomes one, on the model's axes.
+    ///
+    /// Clips hold positions of up to 10 m from joint to joint. With a `scale` other than 1 the
+    /// joints hang from one that is scaled so much, and all below it is as much smaller. The model
+    /// keeps its size.
+    pub fn from_script(scale: f64) -> Result<Self, String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!("the joint scale must be over 0, not {scale}"));
+        }
+        let mut out = Self { joints: Vec::new(), own: Some(scale) };
+        if (scale - 1.0).abs() > 1e-12 {
+            out.push(SCALE_JOINT, None, Trs { s: [scale; 3], ..Trs::IDENTITY });
+        }
         Ok(out)
     }
 
