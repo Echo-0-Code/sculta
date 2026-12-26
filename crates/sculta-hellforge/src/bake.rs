@@ -60,6 +60,77 @@ pub struct TextureReport {
     pub wear_percentiles: [u8; 5],
 }
 
+/// What a material of a name of your own stands for.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ZoneUse {
+    /// The zone whose wear and relief it takes.
+    pub like: String,
+    /// The row of the colour table it uses, 0 to 7.
+    pub row: usize,
+    /// Cut panel seams and rows of rivets into the relief.
+    #[serde(default)]
+    pub panels: Option<Panels>,
+}
+
+/// Staggered sheet panels, in metres.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(default)]
+pub struct Panels {
+    pub width: f64,
+    pub height: f64,
+    /// Width of the seam between two panels.
+    pub groove: f64,
+    /// Rivets sit this far apart, within `band` of a seam.
+    pub rivet: f64,
+    pub rivet_radius: f64,
+    pub band: f64,
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        Self { width: 1.1, height: 0.55, groove: 0.009, rivet: 0.09, rivet_radius: 0.009, band: 0.04 }
+    }
+}
+
+/// Depth of a seam and height of a rivet, in millimetres.
+const SEAM_DEPTH: f64 = 1.5;
+const RIVET_HEIGHT: f64 = 1.5;
+
+impl Panels {
+    /// Height in millimetres at `at` (millimetres) on a face that looks along `normal`. The pattern
+    /// is laid along the axis the face looks most along.
+    fn height_at(&self, at: Vec3, normal: Vec3) -> f64 {
+        let [x, y, z] = (at * (1.0 / MM)).to_array();
+        let [a, b, c] = normal.to_array().map(f64::abs);
+        let (u, v) = if a >= b && a >= c {
+            (y, z)
+        } else if b >= c {
+            (x, z)
+        } else {
+            (x, y)
+        };
+        let row = (v / self.height).floor();
+        let along = u + self.width * 0.5 * row.rem_euclid(2.0);
+        let gap = |value: f64, pitch: f64| {
+            let over = value.rem_euclid(pitch);
+            over.min(pitch - over)
+        };
+        let seam = gap(v, self.height).min(gap(along, self.width));
+        let half = self.groove * 0.5;
+        if seam < half {
+            return -SEAM_DEPTH * (1.0 - (seam / half).powi(2));
+        }
+        if seam > half + self.band {
+            return 0.0;
+        }
+        let out = (gap(u, self.rivet).powi(2) + gap(v, self.rivet).powi(2)).sqrt() / self.rivet_radius;
+        RIVET_HEIGHT * (1.0 - out * out).max(0.0)
+    }
+}
+
+/// By material name. A name that is not here is read as a zone name.
+pub type ZoneMap = BTreeMap<String, ZoneUse>;
+
 /// A part with its final UVs.
 pub struct Part<'a> {
     pub name: &'a str,
@@ -76,6 +147,9 @@ struct Triangle {
     uv: [[f64; 2]; 3],
     /// Number in [`ZONES`].
     zone: usize,
+    /// Row of the colour table.
+    row: usize,
+    panels: Option<Panels>,
     /// Edges are looked for among the parts of one joint.
     joint: usize,
     own_patch: bool,
@@ -91,8 +165,8 @@ struct Place<'a> {
 }
 
 /// Bake the textures of `parts`, whose lengths are in units of `metres`.
-pub fn bake(parts: &[Part], size: u32, metres: f64) -> Result<(Textures, TextureReport), String> {
-    let triangles = triangles(parts, size, metres * MM)?;
+pub fn bake(parts: &[Part], size: u32, metres: f64, zones: &ZoneMap) -> Result<(Textures, TextureReport), String> {
+    let triangles = triangles(parts, size, metres * MM, zones)?;
     let side = size as usize;
     let owners = owners(&triangles, side);
     let used: Vec<usize> = (0..owners.len()).filter(|&i| owners[i] != NOBODY).collect();
@@ -113,7 +187,7 @@ pub fn bake(parts: &[Part], size: u32, metres: f64) -> Result<(Textures, Texture
             let mid = |k: usize| (k as f64 + 0.5) / FINE as f64;
             let place = place(i, mid(s % FINE), mid(s / FINE));
             wear += zone.wear(place.at * (1.0 / MM), place.triangle.normal, &shapes[i]);
-            normal += relief(zone, &place, &shapes[i]);
+            normal += seams(&place, relief(zone, &place, &shapes[i]));
         }
         let occlusion = byte(shapes[i].open[1]).max(zone.occlusion_floor);
         let [x, y] = encode(normal);
@@ -127,14 +201,14 @@ pub fn bake(parts: &[Part], size: u32, metres: f64) -> Result<(Textures, Texture
     let mut zones = [vec![0_u8; half * half * 4], vec![0_u8; half * half * 4]];
     for i in 0..half * half {
         let texel = nearest[i / half * 2 * side + i % half * 2];
-        let row = ZONES[triangles[owners[texel] as usize].zone].row;
+        let row = triangles[owners[texel] as usize].row;
         zones[row / 4][i * 4 + row % 4] = 255;
     }
     let textures = Textures { base_data: png(&data, size)?, zones: [png(&zones[0], size / 2)?, png(&zones[1], size / 2)?], lut_rows: lut_rows()? };
     Ok((textures, report))
 }
 
-fn triangles(parts: &[Part], size: u32, mm: f64) -> Result<Vec<Triangle>, String> {
+fn triangles(parts: &[Part], size: u32, mm: f64, map: &ZoneMap) -> Result<Vec<Triangle>, String> {
     let mut joints: Vec<&str> = Vec::new();
     let mut out = Vec::new();
     for part in parts {
@@ -144,7 +218,13 @@ fn triangles(parts: &[Part], size: u32, mm: f64) -> Result<Vec<Triangle>, String
         });
         for (f, face) in part.mesh.faces.iter().enumerate() {
             let material = part.mesh.materials.get(usize::from(face.mat_id)).or(part.mesh.materials.last());
-            let zone = material.and_then(|m| Zone::of(&m.name)).ok_or_else(|| no_zone(part.name, material.map(|m| m.name.as_str())))?;
+            let name = material.map(|m| m.name.as_str());
+            let own = name.and_then(|n| map.get(n));
+            let zone = own.map_or(name, |u| Some(u.like.as_str())).and_then(Zone::of).ok_or_else(|| no_zone(part.name, name))?;
+            let row = own.map_or(zone.row, |u| u.row);
+            if row > 7 {
+                return Err(format!("zone '{}' uses row {row}; the colour table has rows 0 to 7", name.unwrap_or_default()));
+            }
             let zone = ZONES.iter().position(|z| z == zone).unwrap_or_default();
             for t in part.mesh.triangulate_face_corners(f) {
                 let corners = t.map(|c| part.mesh.verts[face.verts[c]] * mm);
@@ -153,7 +233,7 @@ fn triangles(parts: &[Part], size: u32, mm: f64) -> Result<Vec<Triangle>, String
                     let [u, v] = face.uvs[c].map(f64::from);
                     [u * f64::from(size), (1.0 - v) * f64::from(size)]
                 });
-                out.push(Triangle { corners, normal: normal.normalized(), uv, zone, joint, own_patch: part.own_patch[f] });
+                out.push(Triangle { corners, normal: normal.normalized(), uv, zone, row, panels: own.and_then(|u| u.panels), joint, own_patch: part.own_patch[f] });
             }
         }
     }
@@ -383,6 +463,21 @@ fn relief(zone: &Zone, place: &Place, shape: &Shape) -> Vec3 {
     (tilted * zone.relief + Vec3::Z * (1.0 - zone.relief)).normalized()
 }
 
+/// Tilt `normal` by the slope of the panel seams and rivets at `place`.
+fn seams(place: &Place, normal: Vec3) -> Vec3 {
+    let Some(panels) = place.triangle.panels else {
+        return normal;
+    };
+    let height = |at: Vec3| panels.height_at(at, place.triangle.normal);
+    let here = height(place.at);
+    // Height and way are both in millimetres. The step stays inside a seam also on a coarse texture.
+    let slope = |way: Vec3| {
+        let step = way * (0.5 / way.len()).min(1.0);
+        (height(place.at + step) - here) / step.len().max(1e-9)
+    };
+    (normal + Vec3::new(-slope(place.right), -slope(place.up), 0.0)).normalized()
+}
+
 /// Red and green of a normal. The weapon shader turns x round, so it is stored turned round.
 fn encode(normal: Vec3) -> [u8; 2] {
     let n = normal.normalized();
@@ -456,6 +551,8 @@ mod tests {
             normal: Vec3::Z,
             uv: [[0.0, 64.0], [64.0, 64.0], [0.0, 0.0]],
             zone: 0,
+            row: 0,
+            panels: None,
             joint: 0,
             own_patch: true,
         }

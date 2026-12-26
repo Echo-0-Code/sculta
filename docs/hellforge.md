@@ -133,6 +133,14 @@ The name of a material picks the zone. An ending after `_` makes a material of i
 - `textures` in the report has the share of each zone and the spread of the wear mask (1, 5, 50, 95 and 99 %).
 - The same script gives the same textures.
 
+`--zones file.json` gives materials of other names a zone to wear like and a row of the colour table: `{"PAINT": {"like": "body", "row": 3}}`. A vehicle body needs this, since its colour table has other rows than a weapon's.
+
+Add `"panels": {}` to an entry to cut staggered panel seams and rows of rivets into its relief. The sizes, in metres, are `width` (1.1), `height` (0.55), `groove` (0.009), `rivet` (spacing, 0.09), `rivet_radius` (0.009) and `band` (0.04, how far from a seam rivets sit).
+
+## Hidden faces
+
+`--drop-hidden` looks from the open air at every face, one joint at a time. A face that neither side can be seen is dropped, and one that only its back can be seen is turned round. It runs before the atlas, so hidden faces get no texture space. The report counts both under `hidden`. Do not use it for see-through parts.
+
 ## The checks
 
 `check` prints them, and `export` has them under `checks` in its report. They look at all parts where the script puts them, and take well under a second for a gun. A finding does not stop the export, since it can be meant: a bolt may float in its port.

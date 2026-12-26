@@ -29,6 +29,8 @@ USAGE:
       --atlas-size <px>     Texture side the UV atlas is laid out for (default: 2048)
       --textures            Bake the textures too, next to the model: <file>_data.png (relief, shadow,
                             wear), <file>_zones_0.png, <file>_zones_1.png and <file>_lut_rows.json
+      --zones <file.json>   Materials of your own names: {\"PAINT\": {\"like\": \"body\", \"row\": 3}, ...}
+      --drop-hidden         Drop faces no one can see, and turn faces that only show their back
       --root <joint>        First joint to read (default: `root` in a .gltf, every node in a .glb)
       --keep <node,...>     Nodes of the skeleton file that carry a mesh and are joints too, because the
                             mod moves them; a name can end in *
@@ -104,6 +106,11 @@ fn parse(args: &[String], exporting: bool) -> Result<Args, Stop> {
             "--body" if exporting => out.options.body = Some(value()?),
             "--material" if exporting => out.options.material = value()?,
             "--textures" if exporting => out.options.textures = true,
+            "--drop-hidden" if exporting => out.options.drop_hidden = true,
+            "--zones" if exporting => {
+                let path = value()?;
+                out.options.zones = serde_json::from_slice(&read(&path)?).map_err(|e| Stop::Usage(format!("{path}: {e}")))?;
+            }
             "--one-mesh" if exporting => out.options.one_mesh = true,
             "--own-uvs" if exporting => out.options.own_uvs = true,
             "--loop" if exporting => out.options.loops.extend(value()?.split(',').map(|c| c.trim().to_string())),

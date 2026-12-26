@@ -5,7 +5,8 @@ use crate::atlas;
 use crate::check::{check, Checks};
 use crate::clips::{self, Bone, Clip, Path};
 use crate::glb::{index, read, split, Writer};
-use crate::bake::{bake, Part, TextureReport, Textures};
+use crate::hidden::{drop_hidden, Hidden};
+use crate::bake::{bake, Part, TextureReport, Textures, ZoneMap};
 use crate::math::{apply, cross, determinant, distance, dot, inverse, mul, sub, Mat4, Trs, IDENTITY};
 use crate::skeleton::{check_names, Skeleton};
 use sculta_core::{Scene, MAX_ATLAS_SIZE};
@@ -33,6 +34,10 @@ pub struct Options {
     pub atlas_size: u32,
     /// Bake the textures too. Every material must be named after a zone then.
     pub textures: bool,
+    /// Drop faces that cannot be seen, and turn faces that only show their back.
+    pub drop_hidden: bool,
+    /// Zones for materials of other names, when textures are baked.
+    pub zones: ZoneMap,
     /// Put all parts into the skinned mesh, also those that follow one joint.
     pub one_mesh: bool,
     /// Keep the UVs and materials of the parts instead of laying out an atlas for one material.
@@ -45,7 +50,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { material: "m_weapon".into(), body: None, atlas_size: MAX_ATLAS_SIZE, textures: false, one_mesh: false, own_uvs: false, loops: Vec::new(), layers: None }
+        Self { material: "m_weapon".into(), body: None, atlas_size: MAX_ATLAS_SIZE, textures: false, drop_hidden: false, zones: ZoneMap::new(), one_mesh: false, own_uvs: false, loops: Vec::new(), layers: None }
     }
 }
 
@@ -106,6 +111,8 @@ pub struct Report {
     pub clips: Vec<ClipReport>,
     /// Shapes (morph targets) of the script; the game's models have none.
     pub shapes_left_out: usize,
+    /// What was done about faces that cannot be seen.
+    pub hidden: Option<Hidden>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +131,16 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
     if options.own_uvs && options.textures {
         return Err("textures are baked onto the atlas that the export lays out, so not onto UVs of your own".into());
     }
-    let mut report = Report { checks: check(scene), ..Report::default() };
+    let mut seen;
+    let mut hidden = None;
+    let scene = if options.drop_hidden {
+        seen = scene.clone();
+        hidden = Some(drop_hidden(&mut seen)?);
+        &seen
+    } else {
+        scene
+    };
+    let mut report = Report { checks: check(scene), hidden, ..Report::default() };
     let mut laid = Vec::new();
     let metres = scene.unit.meters_per_unit();
     let rigged = if options.own_uvs {
@@ -239,7 +255,7 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
             .zip(&bound)
             .map(|((name, mesh, own_patch), joint)| Part { name, mesh, own_patch, joint })
             .collect();
-        let (images, spread) = bake(&parts, options.atlas_size, metres)?;
+        let (images, spread) = bake(&parts, options.atlas_size, metres, &options.zones)?;
         textures = Some(images);
         report.textures = Some(spread);
     }
