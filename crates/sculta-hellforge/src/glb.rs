@@ -64,8 +64,28 @@ pub struct Writer {
 impl Writer {
     /// Add a vertex attribute and return its accessor.
     pub fn attribute<const N: usize>(&mut self, values: &[[f32; N]]) -> usize {
-        let kind = ["SCALAR", "SCALAR", "VEC2", "VEC3", "VEC4"][N];
-        let i = self.push(values.iter().flatten().flat_map(|v| v.to_le_bytes()), 34962, FLOAT, values.len(), kind);
+        self.floats(values, Some(34962))
+    }
+
+    /// Add numbers that are no vertices: key times, key values, bind matrices.
+    pub fn numbers<const N: usize>(&mut self, values: &[[f32; N]]) -> usize {
+        self.floats(values, None)
+    }
+
+    /// Add the skin joints of each vertex, `JOINTS_0`.
+    pub fn slots(&mut self, values: &[[u16; 4]]) -> usize {
+        self.push(values.iter().flatten().flat_map(|v| v.to_le_bytes()), Some(34962), 5123, values.len(), "VEC4")
+    }
+
+    fn floats<const N: usize>(&mut self, values: &[[f32; N]], target: Option<u32>) -> usize {
+        let kind = match N {
+            2 => "VEC2",
+            3 => "VEC3",
+            4 => "VEC4",
+            16 => "MAT4",
+            _ => "SCALAR",
+        };
+        let i = self.push(values.iter().flatten().flat_map(|v| v.to_le_bytes()), target, FLOAT, values.len(), kind);
         let ends = |pick: fn(f32, f32) -> f32| -> Vec<f32> {
             (0..N).map(|c| values.iter().map(|v| v[c]).reduce(pick).unwrap_or(0.0)).collect()
         };
@@ -75,14 +95,18 @@ impl Writer {
     }
 
     pub fn indices(&mut self, values: &[u32]) -> usize {
-        self.push(values.iter().flat_map(|v| v.to_le_bytes()), 34963, 5125, values.len(), "SCALAR")
+        self.push(values.iter().flat_map(|v| v.to_le_bytes()), Some(34963), 5125, values.len(), "SCALAR")
     }
 
-    fn push(&mut self, data: impl Iterator<Item = u8>, target: u32, component: u64, count: usize, kind: &str) -> usize {
-        // Every component here has 4 bytes, so the data stays aligned.
+    fn push(&mut self, data: impl Iterator<Item = u8>, target: Option<u32>, component: u64, count: usize, kind: &str) -> usize {
+        // Every element here has a multiple of 4 bytes, so the data stays aligned.
         let start = self.bin.len();
         self.bin.extend(data);
-        self.views.push(json!({"buffer": 0, "byteOffset": start, "byteLength": self.bin.len() - start, "target": target}));
+        let mut view = json!({"buffer": 0, "byteOffset": start, "byteLength": self.bin.len() - start});
+        if let Some(target) = target {
+            view["target"] = json!(target);
+        }
+        self.views.push(view);
         self.accessors.push(json!({"bufferView": self.views.len() - 1, "componentType": component, "count": count, "type": kind}));
         self.accessors.len() - 1
     }
