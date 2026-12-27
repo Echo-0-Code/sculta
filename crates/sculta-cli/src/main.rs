@@ -122,7 +122,8 @@ fn print_help() {
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso|uv (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
-                                 and ortho_height or fov_y_degrees)\n\
+                                 and ortho_height or fov_y_degrees; optional transparent,\n\
+                                 ground_shadow [x,y,z] light direction)\n\
            --rigged              Write a skinned .glb with skeleton and animation clips (needs a rig;\n\
                                  implies --scene; spring bones go to <out>.springs.json)\n\
            --game-ready          With --rigged: join all bound parts into one skinned mesh with one material\n\
