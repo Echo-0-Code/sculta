@@ -19,11 +19,21 @@ pip install mathutils numpy pillow
 PYTHONPATH=tools/sprite-bpy SCULTA=target/release/sculta python3 recipe.py
 ```
 
-It covers: meshes from `from_pydata`, ico spheres and planes, Bevel and Edge Split,
-parenting, one sun, a plain world, a tilted orthographic camera, Principled and Emission
-materials with Noise, Math, Vector Math, Separate XYZ, Color Ramp, Map Range, Mix and Bump
-nodes, camera and shadow visibility, and a shadow catcher. Anything else raises an error
-that names it. `SCULTA_SPP=2` doubles the samples; `SCULTA_SPP=0.5` halves them in every pass (about 1.7 times
+It covers:
+
+- meshes from `from_pydata`, ico spheres (Blender's own vertex order), planes and circles,
+  `join` and `transform_apply`;
+- Bevel, Edge Split, voxel Remesh and Smooth modifiers;
+- point and corner attributes named `rest` and `panel` (dirt and panel lines that stay on a model);
+- one sun, a plain world, a tilted orthographic camera, render borders and the resolution percentage;
+- Principled and Emission materials, a Mix Shader that fades to transparent, and the nodes Noise,
+  Math, Vector Math, Separate XYZ, Color Ramp, Map Range, Mix, Bump, Mapping, Brick, Image Texture,
+  Geometry (position, normal), Object Info (location), Attribute, Ambient Occlusion and Bevel;
+- camera and shadow visibility, holdouts, and shadow catchers on the ground or on objects.
+
+An unknown node, math operation or modifier raises an error that names it. A setting the
+stand-in has never heard of is only stored, so compare a new kind of recipe with Blender once.
+`SCULTA_SPP=2` doubles the samples; `SCULTA_SPP=0.5` halves them in every pass (about 1.7 times
 faster, noise about as far off as another seed would be); `SCULTA_JOBS=dir` keeps the job files.
 
 ## The job file
@@ -50,13 +60,19 @@ faster, noise about as far off as another seed would be); `SCULTA_JOBS=dir` keep
 | `sun`, `world` | Linear colours. `energy` is irradiance like Blender's sun strength; `angle` is the disc in degrees. |
 | `samples`, `bounces`, `seed` | Paths per pixel (64), bounces (4), noise pattern. `shadow_samples` defaults to a quarter. |
 | `denoise` | Filter the remaining noise, keeping surface colour and edges (default `true`). |
-| `materials` | `base` (linear), `roughness`, `metallic`, `emission`, `alpha`, `bump {height, strength, distance}`, `team`, and `nodes`. A value is a number, a colour, or `{"n": i}` for node `i`; a node only reads earlier ones. |
+| `materials` | `base` (linear), `roughness`, `metallic`, `specular`, `emission`, `alpha`, `bump {height, strength, distance}`, `team`, and `nodes`. A value is a number, a colour, or `{"n": i}` for node `i`; a node only reads earlier ones. |
 | `objects` | `matrix` is row-major object to world, so noise follows the object. `smooth`, `split` (Edge Split, degrees), `bevel` (width, two segments, edges over 30°), `shadow: false` for what throws none. |
+| `objects` (more) | `camera: false` hides it from the camera only; `holdout` cuts a hole in the picture; `catcher` shows the shadow on it instead of on the ground; `rest` is the matrix that `rest` nodes read; `remesh {voxel, iterations, factor}`; `slots` and `face_slot` for a material per face. |
+| `border` | `[left, top, right, bottom]` in pixels: only these are drawn. |
 | `picture`, `team`, `shadow` | PNG paths relative to the job file. Leave one out to skip that pass. |
 
 ## What matches Cycles
 
 Perlin fBM as in the Noise Texture, the colour ramp, the Bump node's tilt, GGX over Lambert,
-the Blackman-Harris pixel filter (1.5 px), the Standard view, transparent film and the
+the Brick Texture, one-sample
+Ambient Occlusion, the Blackman-Harris pixel filter (1.5 px), the Standard view, transparent film and the
 shadow catcher's alpha. The noise filter is not OpenImageDenoise, and very fine texture can
 come out a little crisper.
+
+The Bevel node and `bounces: 0` are close rather than equal: the rounded normal comes from a
+simpler probe than Cycles', and direct sky light is measured with four rays.
