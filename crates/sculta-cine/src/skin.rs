@@ -606,6 +606,8 @@ pub fn load(scene: &mut Scene, bytes: &[u8], clip: Option<&ClipRef>, start: f32,
     let mats = g.json["materials"].as_array().cloned().unwrap_or_default();
     let mat_base = scene.mats.len() as u32;
     let (mut cut, mut images) = (Vec::new(), crate::Embeds::default());
+    let colours: Vec<_> = mats.iter().filter_map(|m| g.image(&m["pbrMetallicRoughness"]["baseColorTexture"], &mut cut)).map(|(d, _)| d).collect();
+    images.prefetch(&colours);
     // What each material's images sample `TEXCOORD_0` through (`KHR_texture_transform`).
     let mut uv_xfs = Vec::with_capacity(mats.len());
     for m in &mats {
