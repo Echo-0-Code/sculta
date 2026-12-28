@@ -27,6 +27,7 @@ pub mod ps1;
 mod reuse;
 pub mod sheet;
 pub mod shot;
+pub mod sprite;
 pub mod skin;
 pub mod speech;
 pub mod strands;
