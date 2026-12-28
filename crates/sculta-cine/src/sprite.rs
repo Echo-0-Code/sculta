@@ -44,6 +44,8 @@ pub struct Job {
     pub shadow: Option<String>,
     /// Paths per pixel of the shadow pass (default a quarter of `samples`).
     pub shadow_samples: Option<usize>,
+    /// Render only the pixels inside `[left, top, right, bottom]`; the rest stays clear.
+    pub border: Option<[usize; 4]>,
 }
 
 fn samples() -> usize {
@@ -113,9 +115,34 @@ impl Default for Value {
 pub enum Node {
     /// The point in the object's own coordinates.
     Object,
+    /// The point in the world.
+    Position,
+    /// The smooth shading normal in the world, before any bump.
+    Normal,
+    /// Where the object's origin lies.
+    Location,
+    /// Where the point lies when the model rests: the object's `rest` matrix.
+    Rest,
+    /// `a` (a `rest` position) laid flat along the face's main axis, as `[u, v, 0]`.
+    Planar { a: Value },
+    /// Cycles' Ambient Occlusion node with one sample: 1 if a ray over the hemisphere gets `distance` far.
+    Occlusion { distance: f32 },
+    /// Cycles' Bevel node with one sample: the normal as if edges were rounded by `radius`.
+    Rounded { radius: f32 },
+    /// Mortar share (`Fac`) of Blender's Brick Texture.
+    Brick { vector: Value, scale: f32, mortar: f32, smooth: f32, width: f32, height: f32, offset: f32 },
+    /// A repeating sRGB picture, read at `vector`'s x and y (y up).
+    Image { vector: Value, path: String },
     /// Cycles' fractal Perlin noise at `vector`, 0..1.
     Noise { vector: Value, scale: f32, detail: f32, #[serde(default = "half")] roughness: f32 },
-    Math { f: String, a: Value, #[serde(default)] b: Value },
+    Math {
+        f: String,
+        a: Value,
+        #[serde(default)]
+        b: Value,
+        #[serde(default)]
+        c: Value,
+    },
     VectorMath { f: String, a: Value, #[serde(default)] b: Value },
     Separate { a: Value, axis: usize },
     /// Linear colour ramp.
@@ -142,9 +169,12 @@ pub struct Material {
     /// Linear RGB.
     pub base: Value,
     #[serde(default = "rough")]
-    pub roughness: f32,
+    pub roughness: Value,
     #[serde(default)]
     pub metallic: f32,
+    /// Blender's "Specular IOR Level": 0.5 reflects 4 % head on, 0 nothing.
+    #[serde(default = "half")]
+    pub specular: f32,
     #[serde(default)]
     pub emission: Value,
     #[serde(default)]
@@ -158,8 +188,8 @@ pub struct Material {
     pub nodes: Vec<Node>,
 }
 
-fn rough() -> f32 {
-    0.5
+fn rough() -> Value {
+    Value::Number(0.5)
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,6 +210,36 @@ pub struct Object {
     /// Whether it throws shadows.
     #[serde(default = "yes")]
     pub shadow: bool,
+    /// Whether the camera sees it; hidden from the camera it still throws shadows and bounces light.
+    #[serde(default = "yes")]
+    pub camera: bool,
+    /// Catches shadows: the shadow pass shows on it what the others take from its light.
+    #[serde(default)]
+    pub catcher: bool,
+    /// A hole in the picture: the camera sees nothing here, nor what lies behind.
+    #[serde(default)]
+    pub holdout: bool,
+    /// Further materials; `face_slot` picks one per face, 0 being `material`.
+    #[serde(default)]
+    pub slots: Vec<String>,
+    #[serde(default)]
+    pub face_slot: Vec<usize>,
+    /// Row-major 4x4, object to the model at rest (default `matrix`): what `rest` nodes read.
+    pub rest: Option<[f32; 16]>,
+    /// Melt the pieces into one surface first.
+    pub remesh: Option<Remesh>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remesh {
+    /// Voxel size in object units.
+    pub voxel: f32,
+    /// Then this many smoothing steps, each moving a vertex `factor` of the way to its neighbours' middle.
+    #[serde(default)]
+    pub iterations: usize,
+    #[serde(default)]
+    pub factor: f32,
 }
 
 fn yes() -> bool {
@@ -253,6 +313,9 @@ fn get(v: &Value, done: &[V3]) -> V3 {
     }
 }
 
+const MATHS: [&str; 11] =
+    ["add", "subtract", "multiply", "divide", "power", "absolute", "minimum", "maximum", "sine", "less_than", "greater_than"];
+
 fn math(f: &str, a: f32, b: f32) -> f32 {
     match f {
         "add" => a + b,
@@ -270,40 +333,28 @@ fn math(f: &str, a: f32, b: f32) -> f32 {
         "minimum" => a.min(b),
         "maximum" => a.max(b),
         "sine" => a.sin(),
+        "less_than" => f32::from(u8::from(a < b)),
+        "greater_than" => f32::from(u8::from(a > b)),
         _ => a,
     }
 }
 
-/// Every node's value at object point `p`. Nodes only look at earlier ones.
-fn run(nodes: &[Node], p: V3, out: &mut Vec<V3>) {
-    out.clear();
-    for node in nodes {
-        let value = match node {
-            Node::Object => p,
-            Node::Noise { vector, scale: size, detail, roughness } => [fbm(scale(get(vector, out), *size), *detail, *roughness); 3],
-            Node::Math { f, a, b } => [math(f, get(a, out)[0], get(b, out)[0]); 3],
-            Node::VectorMath { f, a, b } => {
-                let (a, b) = (get(a, out), get(b, out));
-                [math(f, a[0], b[0]), math(f, a[1], b[1]), math(f, a[2], b[2])]
-            }
-            Node::Separate { a, axis } => [get(a, out)[(*axis).min(2)]; 3],
-            Node::Ramp { a, stops } => ramp(stops, get(a, out)[0]),
-            Node::MapRange { a, from, to, smooth } => {
-                let span = from[1] - from[0];
-                let mut t = if span == 0.0 { 0.0 } else { ((get(a, out)[0] - from[0]) / span).clamp(0.0, 1.0) };
-                if *smooth {
-                    t = t * t * (3.0 - 2.0 * t);
-                }
-                [to[0] + (to[1] - to[0]) * t; 3]
-            }
-            Node::Mix { factor, a, b } => {
-                let t = get(factor, out)[0].clamp(0.0, 1.0);
-                let (a, b) = (get(a, out), get(b, out));
-                add(scale(a, 1.0 - t), scale(b, t))
-            }
-        };
-        out.push(value);
+/// Blender's Brick Texture mortar share at `p` (already scaled).
+fn brick(p: V3, mortar: f32, smooth: f32, width: f32, height: f32, offset: f32) -> f32 {
+    let row = (p[1] / height).floor();
+    let shift = if (row as i64).rem_euclid(2) == 0 { offset * width } else { 0.0 };
+    let x = p[0] + shift - width * ((p[0] + shift) / width).floor();
+    let y = p[1] - height * row;
+    let near = x.min(y).min(width - x).min(height - y);
+    if near >= mortar {
+        return 0.0;
     }
+    let depth = 1.0 - near / mortar;
+    if smooth <= 0.0 || depth >= smooth {
+        return 1.0;
+    }
+    let t = (depth / smooth).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn ramp(stops: &[(f32, V3)], x: f32) -> V3 {
@@ -321,21 +372,86 @@ fn ramp(stops: &[(f32, V3)], x: f32) -> V3 {
     stops[stops.len() - 1].1
 }
 
+// ---------------------------------------------------------------- textures
+
+/// A picture for `image` nodes, in linear colour.
+struct Texture {
+    w: usize,
+    h: usize,
+    px: Vec<V3>,
+}
+
+impl Texture {
+    fn open(path: &str) -> Result<Self, String> {
+        let img = image::open(path).map_err(|e| format!("{path}: {e}"))?.to_rgb8();
+        let linear = |c: u8| {
+            let c = f32::from(c) / 255.0;
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        Ok(Texture { w: img.width() as usize, h: img.height() as usize, px: img.pixels().map(|p| p.0.map(linear)).collect() })
+    }
+
+    /// Linear interpolation, repeating; `v` runs up the picture.
+    fn at(&self, u: f32, v: f32) -> V3 {
+        let (x, y) = (u * self.w as f32 - 0.5, (1.0 - v) * self.h as f32 - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let get = |dx: i64, dy: i64| {
+            let i = (x0 as i64 + dx).rem_euclid(self.w as i64) as usize;
+            let j = (y0 as i64 + dy).rem_euclid(self.h as i64) as usize;
+            self.px[j * self.w + i]
+        };
+        let near = add(scale(get(0, 0), 1.0 - fx), scale(get(1, 0), fx));
+        let far = add(scale(get(0, 1), 1.0 - fx), scale(get(1, 1), fx));
+        add(scale(near, 1.0 - fy), scale(far, fy))
+    }
+}
+
 // ---------------------------------------------------------------- geometry
 
 /// Per triangle: what shading needs.
 struct Face {
+    /// Index of the material.
     object: u32,
+    /// Index of the job's object.
+    piece: u32,
     /// Corner positions in object coordinates.
     local: [V3; 3],
     /// Corner normals in world space.
     normal: [V3; 3],
 }
 
+/// What one job object gives its material nodes.
+struct Piece {
+    location: V3,
+    rest: [f32; 16],
+    rest_normal: [V3; 3],
+    camera: bool,
+    catcher: bool,
+    holdout: bool,
+}
+
+/// The point a material is evaluated at.
+#[derive(Clone, Copy)]
+struct At<'f> {
+    local: V3,
+    world: V3,
+    normal: V3,
+    face: &'f Face,
+}
+
 struct Scene<'a> {
     job: &'a Job,
     materials: Vec<&'a Material>,
     faces: Vec<Face>,
+    pieces: Vec<Piece>,
+    textures: BTreeMap<String, Texture>,
+    /// Per material: the nodes its bump height reads.
+    bump_needs: Vec<Vec<bool>>,
     bvh: Option<Bvh>,
     sun: V3,
     sun_rgb: V3,
@@ -361,6 +477,11 @@ fn cofactor(m: &[f32; 16]) -> [V3; 3] {
 /// The object's vertices and faces, bevelled by Sculta's kernel when asked for.
 /// A mesh the kernel will not bevel (open, or too thin) is drawn as it is.
 fn shape(o: &Object) -> (Vec<V3>, Vec<Vec<usize>>) {
+    if let Some(r) = &o.remesh {
+        if let Some(out) = melted(o, r) {
+            return out;
+        }
+    }
     if o.bevel > 0.0 {
         let mut mesh = sculta_core::PolyMesh::new();
         for v in &o.verts {
@@ -378,6 +499,38 @@ fn shape(o: &Object) -> (Vec<V3>, Vec<Vec<usize>>) {
         }
     }
     (o.verts.clone(), o.faces.clone())
+}
+
+/// Voxel remesh and smooth, as Blender's Remesh and Smooth modifiers.
+fn melted(o: &Object, r: &Remesh) -> Option<(Vec<V3>, Vec<Vec<usize>>)> {
+    let mut mesh = sculta_core::PolyMesh::new();
+    for v in &o.verts {
+        mesh.add_vert(sculta_core::math::Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2])));
+    }
+    for f in &o.faces {
+        mesh.add_face(f.to_vec(), 0, None);
+    }
+    mesh.ensure_outward_winding();
+    let out = sculta_core::remesh::remesh_voxel(&mesh, f64::from(r.voxel), 0).ok()?;
+    let mut verts: Vec<V3> = out.verts.iter().map(|v| [v.x as f32, v.y as f32, v.z as f32]).collect();
+    let faces: Vec<Vec<usize>> = out.faces.iter().map(|f| f.verts.to_vec()).collect();
+    for _ in 0..r.iterations {
+        let mut sum = vec![([0.0; 3], 0u32); verts.len()];
+        for f in &faces {
+            for i in 0..f.len() {
+                let (a, b) = (f[i], f[(i + 1) % f.len()]);
+                sum[a] = (add(sum[a].0, verts[b]), sum[a].1 + 1);
+                sum[b] = (add(sum[b].0, verts[a]), sum[b].1 + 1);
+            }
+        }
+        for (v, (total, n)) in verts.iter_mut().zip(sum) {
+            if n > 0 {
+                let middle = scale(total, 1.0 / n as f32);
+                *v = add(*v, scale(sub(middle, *v), r.factor));
+            }
+        }
+    }
+    Some((verts, faces))
 }
 
 /// Turn faces so that neighbours agree and closed pieces face outward, as Blender's
@@ -443,20 +596,39 @@ impl<'a> Scene<'a> {
         let materials: Vec<&Material> = job.materials.values().collect();
         for (name, m) in &job.materials {
             let used = m.nodes.iter().enumerate().all(|(i, n)| refs(n).iter().all(|v| !matches!(v, Value::Node { n } if *n >= i)));
-            let outputs = [Some(&m.base), Some(&m.emission), m.alpha.as_ref(), m.bump.as_ref().map(|b| &b.height)];
+            let outputs =
+                [Some(&m.base), Some(&m.roughness), Some(&m.emission), m.alpha.as_ref(), m.bump.as_ref().map(|b| &b.height)];
             if !used || outputs.iter().flatten().any(|v| matches!(v, Value::Node { n } if *n >= m.nodes.len())) {
                 return Err(format!("material {name}: a node refers to one that does not come before it"));
             }
         }
+        for node in job.materials.values().flat_map(|m| &m.nodes) {
+            let known = |f: &str| MATHS.contains(&f);
+            let f = match node {
+                Node::Math { f, .. } if f != "multiply_add" && !known(f) => f,
+                Node::VectorMath { f, .. } if f != "dot_product" && f != "length" && !known(f) => f,
+                _ => continue,
+            };
+            return Err(format!("unknown math operation {f}"));
+        }
         let mut materials = materials;
         let mut faces = Vec::new();
+        let mut pieces = Vec::new();
+        let mut textures = BTreeMap::new();
+        for node in job.materials.values().flat_map(|m| &m.nodes) {
+            if let Node::Image { path, .. } = node {
+                if !textures.contains_key(path) {
+                    textures.insert(path.clone(), Texture::open(path)?);
+                }
+            }
+        }
         let mut tris = Vec::new();
         if let Some(ground) = ground {
             let (a, b, c, d) = ([-30.0, -30.0, 0.0], [30.0, -30.0, 0.0], [30.0, 30.0, 0.0], [-30.0, 30.0, 0.0]);
             for w in [[a, b, c], [a, c, d]] {
                 // Not a caster: the sun's rays never need to meet it.
                 tris.push(Tri { v0: w[0], e1: sub(w[1], w[0]), e2: sub(w[2], w[0]), part: 1, tri: faces.len() as u32, solid: false });
-                faces.push(Face { object: materials.len() as u32, local: w, normal: [[0.0, 0.0, 1.0]; 3] });
+                faces.push(Face { object: materials.len() as u32, piece: u32::MAX, local: w, normal: [[0.0, 0.0, 1.0]; 3] });
             }
             materials.push(ground);
         }
@@ -479,10 +651,34 @@ impl<'a> Scene<'a> {
             }
             // A bevelled solid is shaded smooth across the bevel only.
             let limit = o.split.unwrap_or(180.0).to_radians().cos();
-            let object = material as u32;
+            // The material of each face that came out; a bevel makes new faces, which take the nearest one's.
+            let mut used = vec![material as u32];
+            for slot in &o.slots {
+                let i = names.iter().position(|n| *n == slot).ok_or_else(|| format!("no material {slot}"))?;
+                used.push(i as u32);
+            }
+            let middle = |v: &[V3], f: &[usize]| scale(f.iter().fold([0.0; 3], |s, &i| add(s, v[i])), 1.0 / f.len() as f32);
+            let before: Vec<(V3, u32)> = o
+                .faces
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (middle(&o.verts, f), used[o.face_slot.get(i).copied().unwrap_or(0).min(used.len() - 1)]))
+                .collect();
+            let of_face = |f: &[usize]| {
+                if used.len() == 1 {
+                    return used[0];
+                }
+                let at = middle(&verts, f);
+                let far = |p: V3| dot(sub(p, at), sub(p, at));
+                before.iter().min_by(|a, b| far(a.0).total_cmp(&far(b.0))).map_or(used[0], |b| b.1)
+            };
             let casts = o.shadow;
+            let piece = pieces.len() as u32;
+            let rest = o.rest.unwrap_or(o.matrix);
+            pieces.push(Piece { location: [o.matrix[3], o.matrix[7], o.matrix[11]], rest, rest_normal: cofactor(&rest), camera: o.camera, catcher: o.catcher, holdout: o.holdout });
             for (fi, f) in polys.iter().enumerate() {
                 let own = norm(local_n[fi]);
+                let object = of_face(f);
                 let corner = |v: usize| {
                     let n = if o.smooth {
                         on[v].iter().filter(|&&g| dot(norm(local_n[g]), own) >= limit - 1e-4).fold([0.0; 3], |s, &g| add(s, local_n[g]))
@@ -494,12 +690,16 @@ impl<'a> Scene<'a> {
                 for [a, b, c] in triangles(&verts, f, own) {
                     let w = [world[a], world[b], world[c]];
                     tris.push(Tri { v0: w[0], e1: sub(w[1], w[0]), e2: sub(w[2], w[0]), part: u32::from(!casts), tri: faces.len() as u32, solid: casts });
-                    faces.push(Face { object, local: [verts[a], verts[b], verts[c]], normal: [corner(a), corner(b), corner(c)] });
+                    faces.push(Face { object, piece, local: [verts[a], verts[b], verts[c]], normal: [corner(a), corner(b), corner(c)] });
                 }
             }
         }
         let c = job.sun.color;
+        let bump_needs = materials.iter().map(|m| needs(m)).collect();
         Ok(Scene {
+            pieces,
+            textures,
+            bump_needs,
             job,
             materials,
             faces,
@@ -513,12 +713,39 @@ impl<'a> Scene<'a> {
 
 fn refs(n: &Node) -> Vec<&Value> {
     match n {
-        Node::Object => vec![],
+        Node::Object | Node::Position | Node::Normal | Node::Location | Node::Rest => vec![],
+        Node::Occlusion { .. } | Node::Rounded { .. } => vec![],
+        Node::Planar { a } => vec![a],
+        Node::Brick { vector, .. } | Node::Image { vector, .. } => vec![vector],
         Node::Noise { vector, .. } => vec![vector],
-        Node::Math { a, b, .. } | Node::VectorMath { a, b, .. } => vec![a, b],
+        Node::Math { a, b, c, .. } => vec![a, b, c],
+        Node::VectorMath { a, b, .. } => vec![a, b],
         Node::Separate { a, .. } | Node::Ramp { a, .. } | Node::MapRange { a, .. } => vec![a],
         Node::Mix { factor, a, b } => vec![factor, a, b],
     }
+}
+
+/// Which nodes the bump height reads, so that bumping does not run the rest again.
+fn needs(m: &Material) -> Vec<bool> {
+    let mut wanted = vec![false; m.nodes.len()];
+    let mark = |v: &Value, wanted: &mut Vec<bool>| {
+        if let Value::Node { n } = v {
+            if let Some(w) = wanted.get_mut(*n) {
+                *w = true;
+            }
+        }
+    };
+    if let Some(b) = &m.bump {
+        mark(&b.height, &mut wanted);
+        for i in (0..m.nodes.len()).rev() {
+            if wanted[i] {
+                for v in refs(&m.nodes[i]) {
+                    mark(v, &mut wanted);
+                }
+            }
+        }
+    }
+    wanted
 }
 
 /// Cut a flat polygon into triangles (ear clipping, so dished outlines work).
@@ -588,6 +815,8 @@ struct Surf {
     alpha: f32,
     rough: f32,
     metal: f32,
+    specular: f32,
+    catcher: bool,
     team: bool,
 }
 
@@ -616,7 +845,7 @@ impl Surf {
         let r = self.rough.clamp(0.04, 1.0);
         let [a, b] = albedo(r, nv);
         let ess = (a + b).clamp(0.05, 1.0);
-        let dielectric = 0.04;
+        let dielectric = 0.08 * self.specular;
         let f0 = add(scale([dielectric; 3], 1.0 - self.metal), scale(self.base, self.metal));
         // Energy that bounces between the facets comes out again.
         let boost = f0.map(|f| 1.0 + f * (1.0 - ess) / ess);
@@ -680,7 +909,127 @@ impl Scene<'_> {
         self.bvh.as_ref()?.closest(o, d, 1e4)
     }
 
-    fn surface(&self, hit: &Hit, o: V3, d: V3, work: &mut Vec<V3>) -> Surf {
+    /// Every node's value at `at`. Nodes only look at earlier ones; those not `wanted` are skipped.
+    fn run(&self, nodes: &[Node], at: At, wanted: Option<&[bool]>, dice: &mut Dice, out: &mut Vec<V3>) {
+        out.clear();
+        for (i, node) in nodes.iter().enumerate() {
+            if wanted.is_some_and(|w| !w[i]) {
+                out.push([0.0; 3]);
+                continue;
+            }
+            let piece = self.pieces.get(at.face.piece as usize);
+            let value = match node {
+                Node::Object => at.local,
+                Node::Position => at.world,
+                Node::Normal => at.normal,
+                Node::Location => piece.map_or([0.0; 3], |p| p.location),
+                Node::Rest => piece.map_or(at.world, |p| point(&p.rest, at.local)),
+                Node::Planar { a } => {
+                    let p = get(a, out);
+                    let flat = cross(sub(at.face.local[1], at.face.local[0]), sub(at.face.local[2], at.face.local[0]));
+                    let n = piece.map_or(flat, |q| [dot(q.rest_normal[0], flat), dot(q.rest_normal[1], flat), dot(q.rest_normal[2], flat)]);
+                    let [x, y, z] = n.map(f32::abs);
+                    if x > y.max(z) {
+                        [p[1], p[2], 0.0]
+                    } else if y > z {
+                        [p[0], p[2], 0.0]
+                    } else {
+                        [p[0], p[1], 0.0]
+                    }
+                }
+                Node::Occlusion { distance } => [self.open(at, *distance, dice); 3],
+                Node::Rounded { radius } => self.rounded(at, *radius, dice),
+                Node::Brick { vector, scale: size, mortar, smooth, width, height, offset } => {
+                    [brick(scale(get(vector, out), *size), *mortar, *smooth, *width, *height, *offset); 3]
+                }
+                Node::Image { vector, path } => {
+                    let v = get(vector, out);
+                    self.textures.get(path).map_or([0.0; 3], |t| t.at(v[0], v[1]))
+                }
+                Node::Noise { vector, scale: size, detail, roughness } => [fbm(scale(get(vector, out), *size), *detail, *roughness); 3],
+                Node::Math { f, a, b, c } => {
+                    let (a, b) = (get(a, out)[0], get(b, out)[0]);
+                    [if f == "multiply_add" { a * b + get(c, out)[0] } else { math(f, a, b) }; 3]
+                }
+                Node::VectorMath { f, a, b } => {
+                    let (a, b) = (get(a, out), get(b, out));
+                    match f.as_str() {
+                        "dot_product" => [dot(a, b); 3],
+                        "length" => [dot(a, a).sqrt(); 3],
+                        _ => [math(f, a[0], b[0]), math(f, a[1], b[1]), math(f, a[2], b[2])],
+                    }
+                }
+                Node::Separate { a, axis } => [get(a, out)[(*axis).min(2)]; 3],
+                Node::Ramp { a, stops } => ramp(stops, get(a, out)[0]),
+                Node::MapRange { a, from, to, smooth } => {
+                    let span = from[1] - from[0];
+                    let mut t = if span == 0.0 { 0.0 } else { ((get(a, out)[0] - from[0]) / span).clamp(0.0, 1.0) };
+                    if *smooth {
+                        t = t * t * (3.0 - 2.0 * t);
+                    }
+                    [to[0] + (to[1] - to[0]) * t; 3]
+                }
+                Node::Mix { factor, a, b } => {
+                    let t = get(factor, out)[0].clamp(0.0, 1.0);
+                    let (a, b) = (get(a, out), get(b, out));
+                    add(scale(a, 1.0 - t), scale(b, t))
+                }
+            };
+            out.push(value);
+        }
+    }
+
+    /// 1 if a cosine-weighted ray over the hemisphere travels `distance` without meeting anything.
+    fn open(&self, at: At, distance: f32, dice: &mut Dice) -> f32 {
+        let l = around(at.normal, dice.one().sqrt(), dice.one());
+        let from = add(at.world, scale(at.normal, 1e-4));
+        let near = self.closest(from, l).is_some_and(|h| h.t < distance);
+        f32::from(u8::from(!near))
+    }
+
+    /// Cycles' Bevel node: probe a small disk around the point along one of three axes and average
+    /// the normals of the same object's surfaces found within `radius`.
+    fn rounded(&self, at: At, radius: f32, dice: &mut Dice) -> V3 {
+        let (t, b) = basis(at.normal);
+        let pick = dice.one();
+        let (axis, one, two) = if pick < 0.5 {
+            (at.normal, t, b)
+        } else if pick < 0.75 {
+            (t, b, at.normal)
+        } else {
+            (b, at.normal, t)
+        };
+        let r = radius * dice.one().sqrt();
+        let (sin, cos) = (TAU * dice.one()).sin_cos();
+        let height = (radius * radius - r * r).max(0.0).sqrt();
+        let mut o = add(add(add(at.world, scale(one, r * cos)), scale(two, r * sin)), scale(axis, height));
+        let down = scale(axis, -1.0);
+        let (mut sum, mut left) = ([0.0; 3], 2.0 * height);
+        for _ in 0..6 {
+            let Some(hit) = self.closest(o, down) else { break };
+            if hit.t > left {
+                break;
+            }
+            let face = &self.faces[hit.tri.tri as usize];
+            let p = add(o, scale(down, hit.t));
+            if face.piece == at.face.piece && dot(sub(p, at.world), sub(p, at.world)) <= radius * radius {
+                let [b1, b2] = hit.b;
+                let n = norm(add(add(scale(face.normal[0], 1.0 - b1 - b2), scale(face.normal[1], b1)), scale(face.normal[2], b2)));
+                // Weighted as one hit of three ways to find it.
+                let chance = 0.5 * dot(n, at.normal).abs() + 0.25 * dot(n, t).abs() + 0.25 * dot(n, b).abs();
+                sum = add(sum, scale(n, 1.0 / chance.max(0.05)));
+            }
+            o = add(p, scale(down, 1e-4));
+            left -= hit.t + 1e-4;
+        }
+        if dot(sum, sum) < 1e-12 {
+            at.normal
+        } else {
+            norm(sum)
+        }
+    }
+
+    fn surface(&self, hit: &Hit, o: V3, d: V3, dice: &mut Dice, work: &mut Vec<V3>) -> Surf {
         let face = &self.faces[hit.tri.tri as usize];
         let m = self.materials[face.object as usize];
         let [b1, b2] = hit.b;
@@ -695,12 +1044,15 @@ impl Scene<'_> {
         if dot(n, flat) < 0.0 {
             n = scale(n, -1.0);
         }
-        run(&m.nodes, local, work);
+        let at = At { local, world: p, normal: n, face };
+        self.run(&m.nodes, at, None, dice, work);
+        let rough = get(&m.roughness, work)[0].clamp(0.0, 1.0);
         let base = get(&m.base, work);
         let emission = get(&m.emission, work);
         let alpha = m.alpha.as_ref().map_or(1.0, |a| get(a, work)[0].clamp(0.0, 1.0));
         if let Some(bump) = &m.bump {
-            n = self.bumped(bump, m, face, hit, n, get(&bump.height, work)[0], work);
+            let here = get(&bump.height, work)[0];
+            n = self.bumped(bump, m, &self.bump_needs[face.object as usize], at, hit, n, here, dice, work);
         }
         // A smoothed or bumped normal turned away from the ray would shade black.
         let v = scale(d, -1.0);
@@ -708,12 +1060,24 @@ impl Scene<'_> {
         if away < 0.02 {
             n = norm(add(n, scale(v, 0.02 - away)));
         }
-        Surf { p, flat, n, base, emission, alpha, rough: m.roughness, metal: m.metallic, team: m.team }
+        Surf { p, flat, n, base, emission, alpha, catcher: self.pieces.get(face.piece as usize).is_some_and(|p| p.catcher), rough, metal: m.metallic, specular: m.specular, team: m.team }
     }
 
     /// Cycles' Bump node: tilt the normal by how the height changes over about a pixel.
     #[expect(clippy::too_many_arguments, reason = "the inputs are independent")]
-    fn bumped(&self, bump: &Bump, m: &Material, face: &Face, hit: &Hit, n: V3, here: f32, work: &mut Vec<V3>) -> V3 {
+    fn bumped(
+        &self,
+        bump: &Bump,
+        m: &Material,
+        wanted: &[bool],
+        here_at: At,
+        hit: &Hit,
+        n: V3,
+        here: f32,
+        dice: &mut Dice,
+        work: &mut Vec<V3>,
+    ) -> V3 {
+        let face = here_at.face;
         let step = 1.0 / self.job.camera.px_per_unit;
         let (t, b) = basis(n);
         // World step to object step, by way of the triangle's own two edges.
@@ -729,11 +1093,11 @@ impl Scene<'_> {
             let (u, v) = ((c * p - bb * q) / det, (a * q - bb * p) / det);
             add(scale(l1, u), scale(l2, v))
         };
-        let [b1, b2] = hit.b;
-        let at = add(add(scale(face.local[0], 1.0 - b1 - b2), scale(face.local[1], b1)), scale(face.local[2], b2));
         let mut slope = [0.0; 3];
         for axis in [t, b] {
-            run(&m.nodes, add(at, local_step(scale(axis, step))), work);
+            let moved = scale(axis, step);
+            let there = At { local: add(here_at.local, local_step(moved)), world: add(here_at.world, moved), ..here_at };
+            self.run(&m.nodes, there, Some(wanted), dice, work);
             let rise = get(&bump.height, work)[0] - here;
             slope = add(slope, scale(axis, rise / step));
         }
@@ -747,15 +1111,22 @@ impl Scene<'_> {
         around(self.sun, 1.0 - dice.one() * (1.0 - half), dice.one())
     }
 
-    fn lit(&self, p: V3, l: V3, dice: &mut Dice, work: &mut Vec<V3>) -> bool {
+    /// The nearest surface among the objects to `keep` (the built-in ground always counts).
+    fn closest_of(&self, o: V3, d: V3, keep: impl Fn(&Piece) -> bool) -> Option<Hit> {
+        let of = |tri: &Tri| self.pieces.get(self.faces[tri.tri as usize].piece as usize).is_none_or(&keep);
+        self.bvh.as_ref()?.closest_where(o, d, 1e4, of)
+    }
+
+    /// With `only_catchers`, as if the casters were not there.
+    fn lit(&self, p: V3, l: V3, only_catchers: bool, dice: &mut Dice, work: &mut Vec<V3>) -> bool {
         let mut o = p;
         for _ in 0..16 {
-            let Some(hit) = self.closest(o, l) else { return true };
+            let Some(hit) = self.closest_of(o, l, |p| p.catcher || !only_catchers) else { return true };
             let m = self.materials[self.faces[hit.tri.tri as usize].object as usize];
             if hit.tri.solid && m.alpha.is_none() {
                 return false;
             }
-            let s = self.surface(&hit, o, l, work);
+            let s = self.surface(&hit, o, l, dice, work);
             if hit.tri.solid && dice.one() < s.alpha {
                 return false;
             }
@@ -764,11 +1135,18 @@ impl Scene<'_> {
         false
     }
 
-    /// The first surface along a ray that is not looked through.
-    fn first(&self, mut o: V3, d: V3, dice: &mut Dice, work: &mut Vec<V3>) -> Option<Surf> {
+    /// The first surface along a ray that is not looked through. A `camera` ray passes what it cannot see.
+    fn first(&self, mut o: V3, d: V3, camera: bool, dice: &mut Dice, work: &mut Vec<V3>) -> Option<Surf> {
+        // A camera ray passes what it cannot see; other rays pass holdout sheets.
+        let seen = |p: &Piece| if camera { p.camera } else { !p.holdout };
         for _ in 0..16 {
-            let hit = self.closest(o, d)?;
-            let s = self.surface(&hit, o, d, work);
+            let mut hit = self.closest_of(o, d, seen)?;
+            if camera && self.pieces.get(self.faces[hit.tri.tri as usize].piece as usize).is_some_and(|p| p.holdout) {
+                // What lies in the sheet's own plane still shows.
+                let near = self.closest_of(o, d, |p| p.camera && !p.holdout).filter(|h| h.t < hit.t + 1e-3)?;
+                hit = near;
+            }
+            let s = self.surface(&hit, o, d, dice, work);
             if s.alpha >= 1.0 || dice.one() < s.alpha {
                 return Some(s);
             }
@@ -793,10 +1171,10 @@ impl Scene<'_> {
             let from = add(s.p, scale(s.flat, 1e-4));
             let l = self.sunward(dice);
             let (f, _) = s.send(&lobes, v, l);
-            if f != [0.0; 3] && self.lit(from, l, dice, work) {
+            if f != [0.0; 3] && self.lit(from, l, false, dice, work) {
                 add_light(mul(through, mul(f, self.sun_rgb)));
             }
-            if bounce == self.job.bounces {
+            if bounce == self.job.bounces && self.job.bounces > 0 {
                 break;
             }
             let l = s.pick(&lobes, v, dice);
@@ -805,7 +1183,14 @@ impl Scene<'_> {
                 break;
             }
             through = mul(through, scale(f, 1.0 / chance));
-            match self.first(from, l, dice, work) {
+            if self.job.bounces == 0 {
+                // Direct light only: the sky still counts, as a light does in Cycles.
+                if self.first(from, l, false, dice, work).is_none() {
+                    got = add(got, mul(through, self.sky));
+                }
+                break;
+            }
+            match self.first(from, l, false, dice, work) {
                 Some(next) => {
                     s = next;
                     v = scale(l, -1.0);
@@ -830,14 +1215,36 @@ impl Scene<'_> {
         let sun = scale(self.sun_rgb, self.sun[2].max(0.0) / std::f32::consts::PI);
         let open = weight(sun) + weight(self.sky);
         let l = self.sunward(dice);
-        let mut left = if self.lit(from, l, dice, work) { weight(sun) } else { 0.0 };
+        let mut left = if self.lit(from, l, false, dice, work) { weight(sun) } else { 0.0 };
         let l = around(up, dice.one().sqrt(), dice.one());
         // A bounce ray also meets what throws no shadow, as Cycles' diffuse rays do.
-        left += match self.first(from, l, dice, work) {
+        left += match self.first(from, l, false, dice, work) {
             Some(s) => weight(self.radiance(s, scale(l, -1.0), dice, work)),
             None => weight(self.sky),
         };
         (1.0 - left / open.max(1e-6)).clamp(-1.0, 1.0)
+    }
+}
+
+impl Scene<'_> {
+    /// Like `taken`, on a catcher's own surface: the light the casters take away there.
+    fn taken_from(&self, s: &Surf, dice: &mut Dice, work: &mut Vec<V3>) -> f32 {
+        let weight = |c: V3| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let from = add(s.p, scale(s.flat, 1e-4));
+        let sun = scale(self.sun_rgb, dot(s.n, self.sun).max(0.0) / std::f32::consts::PI);
+        let open = weight(sun) + weight(self.sky);
+        let mut taken = 0.0;
+        let l = self.sunward(dice);
+        if dot(s.flat, l) > 0.0 && self.lit(from, l, true, dice, work) && !self.lit(from, l, false, dice, work) {
+            taken += weight(sun);
+        }
+        let l = around(s.n, dice.one().sqrt(), dice.one());
+        if let Some(hit) = self.first(from, l, false, dice, work) {
+            if !hit.catcher {
+                taken += weight(self.sky) - weight(self.radiance(hit, scale(l, -1.0), dice, work));
+            }
+        }
+        (taken / open.max(1e-6)).clamp(-1.0, 1.0)
     }
 }
 
@@ -1060,6 +1467,8 @@ pub fn render(job: &Job, threads: usize) -> Result<(), String> {
     if w == 0 || h == 0 || w > 8192 || h > 8192 || cam.px_per_unit <= 0.0 || cam.pixel_aspect <= 0.0 || job.samples == 0 {
         return Err("width, height, px_per_unit, pixel_aspect and samples must be positive (at most 8192 pixels)".into());
     }
+    let [left, top, right, bottom] = job.border.unwrap_or([0, 0, w, h]);
+    let inside = |x: usize, y: usize| x >= left && x < right && y >= top && y < bottom;
     let scene = Scene::new(job, None)?;
     let filter = Filter::new();
     let (sin, cos) = cam.elevation.to_radians().sin_cos();
@@ -1092,10 +1501,10 @@ pub fn render(job: &Job, threads: usize) -> Result<(), String> {
         let mut px = over(w, h, threads, |x, y, work| {
             let mut dice = seed(x, y, 1);
             let mut sum = Sum::default();
-            for k in 0..job.samples {
+            for k in 0..if inside(x, y) { job.samples } else { 0 } {
                 let [jx, jy] = jitter(k, job.samples, &mut dice);
                 let o = eye(x as f32 + 0.5 + jx, y as f32 + 0.5 + jy);
-                if let Some(s) = scene.first(o, forward, &mut dice, work) {
+                if let Some(s) = scene.first(o, forward, true, &mut dice, work) {
                     // Glows are not surface colour: leave them in the light.
                     let albedo = if s.emission == [0.0; 3] { s.base } else { [1.0; 3] };
                     let guide = (albedo, s.n, s.p);
@@ -1114,10 +1523,10 @@ pub fn render(job: &Job, threads: usize) -> Result<(), String> {
         let rgba = over(w, h, threads, |x, y, work| {
             let mut dice = seed(x, y, 2);
             let (mut team, mut covered) = (0.0f32, 0.0f32);
-            for k in 0..n {
+            for k in 0..if inside(x, y) { n } else { 0 } {
                 let [jx, jy] = jitter(k, n, &mut dice);
                 let o = eye(x as f32 + 0.5 + jx, y as f32 + 0.5 + jy);
-                if let Some(s) = scene.first(o, forward, &mut dice, work) {
+                if let Some(s) = scene.first(o, forward, true, &mut dice, work) {
                     team += f32::from(u8::from(s.team));
                     covered += 1.0;
                 }
@@ -1130,22 +1539,31 @@ pub fn render(job: &Job, threads: usize) -> Result<(), String> {
         // Blender's default material, which its shadow catcher plane has.
         let ground = Material {
             base: Value::Number(0.8),
-            roughness: 0.5,
+            roughness: Value::Number(0.5),
             metallic: 0.0,
+            specular: 0.5,
             emission: Value::default(),
             alpha: None,
             bump: None,
             team: false,
             nodes: Vec::new(),
         };
-        let scene = Scene::new(job, Some(&ground))?;
+        let own = job.objects.iter().any(|o| o.catcher);
+        let scene = Scene::new(job, (!own).then_some(&ground))?;
         let n = job.shadow_samples.unwrap_or(job.samples / 4).max(8);
         let mut px = over(w, h, threads, |x, y, work| {
             let mut dice = seed(x, y, 3);
             let mut sum = Sum::default();
-            for k in 0..n {
+            for k in 0..if inside(x, y) { n } else { 0 } {
                 let [jx, jy] = jitter(k, n, &mut dice);
                 let o = eye(x as f32 + 0.5 + jx, y as f32 + 0.5 + jy);
+                if own {
+                    if let Some(s) = scene.first(o, forward, true, &mut dice, work).filter(|s| s.catcher) {
+                        let guide = Some(([0.98; 3], s.n, s.p));
+                        sum.add([scene.taken_from(&s, &mut dice, work); 3], guide);
+                    }
+                    continue;
+                }
                 // Where the ray meets the ground, a plane 60 units square.
                 let p = add(o, scale(forward, -o[2] / forward[2]));
                 let taken = if p[0].abs() < 30.0 && p[1].abs() < 30.0 { scene.taken(p, &mut dice, work) } else { 0.0 };
@@ -1159,7 +1577,7 @@ pub fn render(job: &Job, threads: usize) -> Result<(), String> {
         let rgba: Vec<[u8; 4]> = px
             .iter()
             .map(|p| {
-                let alpha = byte(p.light[0]);
+                let alpha = byte(p.light[0] * if own { p.cover } else { 1.0 });
                 if alpha < 6 {
                     [0; 4]
                 } else {
@@ -1177,7 +1595,11 @@ pub fn run_file(path: &Path, threads: usize) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut job: Job = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let root = path.parent().unwrap_or(Path::new("."));
-    for out in [&mut job.picture, &mut job.team, &mut job.shadow].into_iter().flatten() {
+    let pictures = job.materials.values_mut().flat_map(|m| &mut m.nodes).filter_map(|n| match n {
+        Node::Image { path, .. } => Some(path),
+        _ => None,
+    });
+    for out in [&mut job.picture, &mut job.team, &mut job.shadow].into_iter().flatten().chain(pictures) {
         *out = root.join(&*out).to_string_lossy().into_owned();
     }
     render(&job, threads).map_err(|e| format!("{}: {e}", path.display()))
