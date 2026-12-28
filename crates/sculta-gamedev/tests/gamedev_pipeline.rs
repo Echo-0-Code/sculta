@@ -1,5 +1,6 @@
 use sculta_core::primitives::{make_box, make_sphere, make_torus};
-use sculta_core::Scene;
+use sculta_core::math::Vec3;
+use sculta_core::{PolyMesh, Scene};
 use sculta_gamedev::{merge_parts_non_boolean, 
     analyze_vertex_cache, audit_game_scene, bake_vertex_colors, batch_compile_paths,
     build_asset_manifest, build_vertex_fetch_remap, compile_game_mesh, compile_game_scene,
@@ -1177,4 +1178,24 @@ fn lods_keep_thin_parts_of_a_multi_part_model() {
     // The leg cannot shrink, so the top must not be cut further to make up for it.
     let width = levels[1].mesh.verts.iter().fold(0.0_f64, |w, v| w.max(v.x.abs()));
     assert!(width <= 1.001, "LOD1 top grew to half-width {width}");
+}
+
+/// Two bent quads and a fin share the diagonal of the first quad, so no two triangles are alone at that edge.
+#[test]
+fn uv_atlas_keeps_a_face_whole_where_three_triangles_meet() {
+    let mut mesh = PolyMesh::new();
+    for (x, y, z) in [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 1.0), (0.5, 0.5, 2.0)] {
+        mesh.verts.push(Vec3::new(x, y, z));
+    }
+    mesh.add_face(vec![0, 1, 2, 3], 0, None);
+    for diagonal in [[0, 2], [2, 0], [1, 3], [3, 1]] {
+        mesh.add_face(vec![diagonal[0], diagonal[1], 4], 0, None);
+    }
+
+    let (uvs, _) = unwrap_hullyeah_atlas(&mesh, 45.0, 512, 4.0);
+    let length = |a: usize, b: usize| (mesh.verts[a] - mesh.verts[b]).len();
+    let side = |a: usize, b: usize| f64::from((uvs[0][a][0] - uvs[0][b][0]).hypot(uvs[0][a][1] - uvs[0][b][1]));
+    let scales: Vec<f64> = (0..4).map(|i| side(i, (i + 1) % 4) / length(i, (i + 1) % 4)).collect();
+    let (least, most) = scales.iter().fold((f64::MAX, 0.0_f64), |(lo, hi), &s| (lo.min(s), hi.max(s)));
+    assert!(most < 2.0 * least, "the corners of the quad lie on different charts: {scales:?}");
 }
