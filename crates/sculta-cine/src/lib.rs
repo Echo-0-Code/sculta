@@ -173,7 +173,8 @@ pub(crate) struct Embeds {
 
 impl Embeds {
     fn slot(&mut self, data: &std::sync::Arc<[u8]>) -> &mut Embedded {
-        let i = match self.decoded.iter().position(|d| std::sync::Arc::ptr_eq(&d.0, data)) {
+        // Parts read from one file hold equal bytes in separate allocations.
+        let i = match self.decoded.iter().position(|d| std::sync::Arc::ptr_eq(&d.0, data) || d.0 == *data) {
             Some(i) => i,
             None => {
                 self.decoded.push((std::sync::Arc::clone(data), None, None));
@@ -181,6 +182,25 @@ impl Embeds {
             }
         };
         &mut self.decoded[i]
+    }
+
+    /// Decode a model's base colour maps on every core, ahead of the materials that ask for them
+    /// one by one. An image that fails is left for [`Embeds::base`] to warn about.
+    pub(crate) fn prefetch<'a>(&mut self, images: impl IntoIterator<Item = &'a std::sync::Arc<[u8]>>) {
+        let mut new: Vec<std::sync::Arc<[u8]>> = Vec::new();
+        for data in images {
+            let known = self.decoded.iter().any(|d| d.0 == *data && d.1.is_some());
+            if !known && !new.contains(data) {
+                new.push(std::sync::Arc::clone(data));
+            }
+        }
+        let maps = par_map(&new, |data| tex::PbrMaps::embedded(data).ok());
+        for (data, maps) in new.into_iter().zip(maps) {
+            if let Some(mut m) = maps {
+                m.source = Some(std::sync::Arc::clone(&data));
+                self.slot(&data).1 = Some(std::sync::Arc::new(m));
+            }
+        }
     }
 
     /// A base colour map; `owner` and `label` name it in a warning if it cannot be decoded.
@@ -226,8 +246,12 @@ impl Scene {
 
     /// Add a mesh as a part. Smooth corner normals follow the mesh's `smooth_angle_deg`.
     pub fn add_mesh(&mut self, name: &str, group: Option<String>, mesh: &PolyMesh) {
+        self.add_mesh_with(name, group, mesh, &mut Embeds::default());
+    }
+
+    /// [`Scene::add_mesh`] for one of several parts, which decode the images they share once.
+    fn add_mesh_with(&mut self, name: &str, group: Option<String>, mesh: &PolyMesh, images: &mut Embeds) {
         let mat_base = self.mats.len() as u32;
-        let mut images = Embeds::default();
         for m in &mesh.materials {
             let em = m.emissive_strength.max(0.0);
             let maps = m.base_color_tex.as_ref().and_then(|t| images.base(name, &t.name, &t.data));
@@ -456,6 +480,7 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
     let mut wanted: Vec<(TexKey, Vec<usize>)> = Vec::new();
     // Emissive images to read, by path, and the materials that glow with each.
     let mut glows: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+    let mut embeds = Embeds::default();
     for m in &shot.models {
         let path = root.join(&m.glb);
         let first_mat = scene.mats.len();
@@ -475,8 +500,9 @@ pub fn load_scene(shot: &Shot, root: &Path) -> Result<Scene, String> {
         } else {
             let parts = sculta_core::import::read_glb_parts_file(&path, None)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
+            embeds.prefetch(parts.iter().flat_map(|p| &p.1.materials).filter_map(|m| m.base_color_tex.as_ref().map(|t| &t.data)));
             for (name, mesh) in parts {
-                scene.add_mesh(&name, m.group.clone(), &mesh);
+                scene.add_mesh_with(&name, m.group.clone(), &mesh, &mut embeds);
             }
         }
         set_alpha_modes(&mut scene.mats[first_mat..], shot, &path)?;
@@ -2719,5 +2745,35 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod embed_tests {
+    use super::*;
+    use image::ImageEncoder;
+    use sculta_core::mesh::{Texture, TextureAlpha};
+    use std::sync::Arc;
+
+    /// A model's parts each carry their own copy of the images they share.
+    #[test]
+    fn parts_of_one_model_share_each_decoded_image() {
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[200u8; 4 * 4 * 3], 4, 4, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let part = || {
+            let mut mesh = sculta_core::primitives::make_box(1.0, 1.0, 1.0, 0);
+            let data: Arc<[u8]> = Arc::from(png.as_slice());
+            let tex = Texture { name: "skin".into(), mime: "image/png", data, sampler: [0; 4], alpha: TextureAlpha::Opaque };
+            mesh.materials = vec![sculta_core::mesh::Material { base_color_tex: Some(tex), ..Default::default() }];
+            mesh
+        };
+        let mut scene = Scene::new();
+        let mut images = Embeds::default();
+        scene.add_mesh_with("a", None, &part(), &mut images);
+        scene.add_mesh_with("b", None, &part(), &mut images);
+        let maps = |i: usize| scene.mats[i].maps.clone().unwrap();
+        assert!(Arc::ptr_eq(&maps(0), &maps(1)));
     }
 }

@@ -6,6 +6,7 @@ use glam::{Vec3, Vec3A};
 use crate::Mesh;
 
 mod stored_bvh;
+mod wide;
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
@@ -33,6 +34,8 @@ pub struct Bvh {
     tris: Vec<[Vec3; 3]>,
     /// Original triangle index of each entry in `tris`.
     order: Vec<u32>,
+    /// `nodes` folded four wide, which ray casts walk.
+    wide: Vec<wide::Wide>,
 }
 
 const LEAF: usize = 4;
@@ -252,7 +255,8 @@ impl Bvh {
                 *triangle = original_indices[*triangle as usize];
             }
         }
-        Bvh { nodes, tris, order }
+        let wide = wide::fold(&nodes);
+        Bvh { nodes, tris, order, wide }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -359,10 +363,11 @@ impl Bvh {
 
     fn traverse(&self, o: Vec3, d: Vec3, mut tmax: f32, any: bool, filter: &dyn Fn(u32) -> bool) -> Option<Hit> {
         let root = self.nodes.first().filter(|_| !self.tris.is_empty())?;
-        let (oa, inv) = (Vec3A::from(o), Vec3A::ONE / Vec3A::from(d));
+        let (oa, inv) = (Vec3A::from(o), Vec3::ONE / d);
+        let ray = wide::Spread::new(o, d);
         let mut best = None;
         let mut stack = Stack::default();
-        stack.push((0, Self::slab(root.lo, root.hi, oa, inv, tmax)?));
+        Self::slab(root.lo, root.hi, oa, Vec3A::from(inv), tmax)?;
 
         // The root bounds every origin-to-vertex offset used in the scalar triple products
         let offset_size = (oa - root.lo).abs().max((oa - root.hi).abs()).max(root.hi - root.lo).max_element();
@@ -371,13 +376,43 @@ impl Bvh {
         const NUMERATOR_ROUNDOFF: f32 = 32.0 * f32::EPSILON;
         let ray_roundoff = NUMERATOR_ROUNDOFF * offset_size * d.abs().max_element();
 
-        // Skip nodes that a closer hit has already ruled out
-        while let Some((ni, tn)) = stack.pop() {
-            let Some(n) = self.nodes.get(ni as usize).filter(|_| tn <= tmax) else { continue };
-            if n.count > 0 {
+        // Stack entries name a slot of a wide node: node * 4 + slot
+        let mut node = 0;
+        loop {
+            if let Some(w) = self.wide.get(node) {
+                // Push the hit children farthest first, so the nearest is searched next.
+                let (near, mut mask) = w.slabs(&ray, tmax);
+                let mut hits = [(0u32, 0.0f32); 4];
+                let mut len = 0;
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize & 3;
+                    mask &= mask - 1;
+                    let entry = ((node * 4 + slot) as u32, near[slot]);
+                    let mut at = len;
+                    while at > 0 && hits[(at - 1) & 3].1 <= entry.1 {
+                        hits[at & 3] = hits[(at - 1) & 3];
+                        at -= 1;
+                    }
+                    hits[at & 3] = entry;
+                    len += 1;
+                }
+                for &hit in hits.iter().take(len) {
+                    stack.push(hit);
+                }
+            }
+
+            // Take leaves until an inner node turns up, skipping what a closer hit has ruled out
+            node = loop {
+                let Some((entry, tn)) = stack.pop() else { return best };
+                let (at, slot) = (entry as usize / 4, entry as usize & 3);
+                let Some(w) = self.wide.get(at).filter(|_| tn <= tmax) else { continue };
+                if w.count[slot] == 0 {
+                    break w.first[slot] as usize;
+                }
+
                 // A leaf's extent bounds both triangle edges
-                let numerator_roundoff = ray_roundoff * (n.hi - n.lo).max_element();
-                let (f, c) = (n.first as usize, n.count as usize);
+                let numerator_roundoff = ray_roundoff * w.extent[slot];
+                let (f, c) = (w.first[slot] as usize, w.count[slot] as usize);
                 for i in f..(f + c).min(self.tris.len()) {
                     let (Some(tri), Some(&orig)) = (self.tris.get(i), self.order.get(i)) else { continue };
                     if let Some((t, u, v)) = Self::hit_tri(tri, o, d, numerator_roundoff)
@@ -391,27 +426,8 @@ impl Bvh {
                         }
                     }
                 }
-            } else {
-                // Visit the nearer child first.
-                let (l, r) = (n.first, n.first + 1);
-                let dl = self.nodes.get(l as usize).and_then(|c| Self::slab(c.lo, c.hi, oa, inv, tmax));
-                let dr = self.nodes.get(r as usize).and_then(|c| Self::slab(c.lo, c.hi, oa, inv, tmax));
-                match (dl, dr) {
-                    (Some(a), Some(b)) if a <= b => {
-                        stack.push((r, b));
-                        stack.push((l, a));
-                    }
-                    (Some(a), Some(b)) => {
-                        stack.push((l, a));
-                        stack.push((r, b));
-                    }
-                    (Some(a), None) => stack.push((l, a)),
-                    (None, Some(b)) => stack.push((r, b)),
-                    (None, None) => {}
-                }
-            }
+            };
         }
-        best
     }
 
     /// Closest hit along `o + t·d` for `t` in (0, tmax).
@@ -568,7 +584,7 @@ mod tests {
 
     #[test]
     fn bvh_depth_counts_levels_and_rejects_cycles() {
-        let tree = |nodes| Bvh { nodes, tris: Vec::new(), order: Vec::new() };
+        let tree = |nodes| Bvh { nodes, tris: Vec::new(), order: Vec::new(), wide: Vec::new() };
         let leaf = Node { lo: Vec3A::ZERO, hi: Vec3A::ONE, first: 0, count: 1 };
         let inner = Node { first: 1, count: 0, ..leaf };
 
@@ -663,6 +679,39 @@ mod tests {
                 (Some(a), Some(b)) => assert!((a - b).abs() < 1e-4, "{a} {b}"),
                 (None, None) => {}
                 other => panic!("mismatch {other:?}"),
+            }
+        }
+    }
+
+    /// Rays along one axis lie in the planes of box faces, where the slab test divides 0 by 0.
+    #[test]
+    fn axis_aligned_rays_match_brute_force() {
+        let m = primitives::plane(2.0, 8);
+        let ball = primitives::rounded_box(Vec3::new(1.0, 0.75, 0.5), 0.25);
+        for mesh in [&m, &ball] {
+            let bvh = Bvh::new(mesh);
+            let (lo, hi) = mesh.bounds();
+            for i in 0..=16 {
+                for j in 0..=16 {
+                    let (x, z) = (i as f32 * 0.125 - 1.0, j as f32 * 0.125 - 1.0);
+                    for (o, d) in [(Vec3::new(x, 8.0, z), Vec3::NEG_Y), (Vec3::new(8.0, x, z), Vec3::NEG_X), (Vec3::new(x, z, 8.0), Vec3::NEG_Z)] {
+                        let fast = bvh.closest(o, d, 1e9).map(|h| h.t);
+                        let slow = (0..mesh.triangle_count())
+                            .filter_map(|t| {
+                                let [a, b, c] = mesh.tri(t).unwrap();
+                                Bvh::hit_tri(&[mesh.positions[a], mesh.positions[b], mesh.positions[c]], o, d, 0.0)
+                            })
+                            .map(|h| h.0)
+                            // Slivers report hits far outside the mesh when tested one by one.
+                            .filter(|&hit| (o + d * hit).clamp(lo - 1e-3, hi + 1e-3) == o + d * hit)
+                            .reduce(f32::min);
+                        match (fast, slow) {
+                            (Some(a), Some(b)) => assert!((a - b).abs() < 1e-4, "{o} {d}: {a} {b}"),
+                            (None, None) => {}
+                            other => panic!("{o} {d}: mismatch {other:?}"),
+                        }
+                    }
+                }
             }
         }
     }

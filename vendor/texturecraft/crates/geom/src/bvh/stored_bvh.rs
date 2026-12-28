@@ -84,7 +84,8 @@ impl Bvh {
             order.iter().map(|&triangle| mesh.tri(triangle as usize).map_or([Vec3::ZERO; 3], |[a, b, c]| [position(a), position(b), position(c)])).collect();
         check_tree(&nodes, &tris)?;
 
-        Ok(Bvh { nodes, tris, order })
+        let wide = super::wide::fold(&nodes);
+        Ok(Bvh { nodes, tris, order, wide })
     }
 }
 
