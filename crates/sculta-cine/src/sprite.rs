@@ -487,7 +487,10 @@ fn shape(o: &Object) -> (Vec<V3>, Vec<Vec<usize>>) {
         for v in &o.verts {
             mesh.add_vert(sculta_core::math::Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2])));
         }
-        for f in &o.faces {
+        // The kernel only bevels a mesh whose faces agree.
+        let mut faces = o.faces.clone();
+        orient(&o.verts, &mut faces);
+        for f in &faces {
             mesh.add_face(f.to_vec(), 0, None);
         }
         mesh.ensure_outward_winding();
@@ -1177,19 +1180,25 @@ impl Scene<'_> {
             if bounce == self.job.bounces && self.job.bounces > 0 {
                 break;
             }
+            if self.job.bounces == 0 {
+                // Direct light only: the sky still counts, as a light does in Cycles. A few rays,
+                // for a pass that measures shadow from this light would show their noise.
+                const RAYS: usize = 4;
+                for _ in 0..RAYS {
+                    let l = s.pick(&lobes, v, dice);
+                    let (f, chance) = s.send(&lobes, v, l);
+                    if chance > 0.0 && self.lit(from, l, false, dice, work) {
+                        got = add(got, mul(through, mul(scale(f, 1.0 / (chance * RAYS as f32)), self.sky)));
+                    }
+                }
+                break;
+            }
             let l = s.pick(&lobes, v, dice);
             let (f, chance) = s.send(&lobes, v, l);
             if chance <= 0.0 {
                 break;
             }
             through = mul(through, scale(f, 1.0 / chance));
-            if self.job.bounces == 0 {
-                // Direct light only: the sky still counts, as a light does in Cycles.
-                if self.first(from, l, false, dice, work).is_none() {
-                    got = add(got, mul(through, self.sky));
-                }
-                break;
-            }
             match self.first(from, l, false, dice, work) {
                 Some(next) => {
                     s = next;
