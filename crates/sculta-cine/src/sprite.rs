@@ -283,8 +283,89 @@ fn perlin(p: V3) -> f32 {
     0.982 * lerp(near, far, w)
 }
 
+/// [`perlin`] with the eight corners in one AVX2 register: the same arithmetic, the same result.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn perlin_avx2(p: V3) -> f32 {
+    use std::arch::x86_64::{
+        __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256, _mm256_blendv_ps, _mm256_castsi256_ps,
+        _mm256_cmpeq_epi32, _mm256_cmpgt_epi32, _mm256_cvtepi32_ps, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_ps,
+        _mm256_setr_epi32, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_ps, _mm256_sub_epi32, _mm256_sub_ps,
+        _mm256_xor_ps, _mm256_xor_si256,
+    };
+    let cell = p.map(f32::floor);
+    let [fx, fy, fz] = sub(p, cell);
+    let [x, y, z] = cell.map(|c| c as i32);
+    let init = 0xdead_beefu32.wrapping_add(3 << 2).wrapping_add(13) as i32;
+    let xs = _mm256_setr_epi32(0, 1, 0, 1, 0, 1, 0, 1);
+    let ys = _mm256_setr_epi32(0, 0, 1, 1, 0, 0, 1, 1);
+    let zs = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+    let mut a = _mm256_add_epi32(_mm256_set1_epi32(init.wrapping_add(x)), xs);
+    let mut b = _mm256_add_epi32(_mm256_set1_epi32(init.wrapping_add(y)), ys);
+    let mut c = _mm256_add_epi32(_mm256_set1_epi32(init.wrapping_add(z)), zs);
+    macro_rules! mix {
+        ($a:ident, $b:ident, $k:literal) => {
+            let turned = _mm256_or_si256(_mm256_slli_epi32::<$k>($b), _mm256_srli_epi32::<{ 32 - $k }>($b));
+            $a = _mm256_sub_epi32(_mm256_xor_si256($a, $b), turned);
+        };
+    }
+    mix!(c, b, 14);
+    mix!(a, c, 11);
+    mix!(b, a, 25);
+    mix!(c, b, 16);
+    mix!(a, c, 4);
+    mix!(b, a, 14);
+    mix!(c, b, 24);
+    let h = _mm256_and_si256(c, _mm256_set1_epi32(15));
+    let dx = _mm256_sub_ps(_mm256_set1_ps(fx), _mm256_cvtepi32_ps(xs));
+    let dy = _mm256_sub_ps(_mm256_set1_ps(fy), _mm256_cvtepi32_ps(ys));
+    let dz = _mm256_sub_ps(_mm256_set1_ps(fz), _mm256_cvtepi32_ps(zs));
+    let below = |n: i32| _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(n), h));
+    let is = |n: i32| _mm256_cmpeq_epi32(h, _mm256_set1_epi32(n));
+    let u = _mm256_blendv_ps(dy, dx, below(8));
+    let vt = _mm256_blendv_ps(dz, dx, _mm256_castsi256_ps(_mm256_or_si256(is(12), is(14))));
+    let v = _mm256_blendv_ps(vt, dy, below(4));
+    let flip = |x: __m256, bit: __m256i| _mm256_xor_ps(x, _mm256_castsi256_ps(bit));
+    let u = flip(u, _mm256_slli_epi32::<31>(h));
+    let v = flip(v, _mm256_slli_epi32::<30>(_mm256_and_si256(h, _mm256_set1_epi32(2))));
+    let mut at = [0.0f32; 8];
+    let sum = _mm256_add_ps(u, v);
+    // SAFETY: `at` holds eight floats.
+    unsafe { _mm256_storeu_ps(at.as_mut_ptr(), sum) };
+    blend(at, [fx, fy, fz])
+}
+
+/// Between the eight corners' values.
+#[inline(always)]
+fn blend(at: [f32; 8], [fx, fy, fz]: V3) -> f32 {
+    let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let [u, v, w] = [fade(fx), fade(fy), fade(fz)];
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let near = lerp(lerp(at[0], at[1], u), lerp(at[2], at[3], u), v);
+    let far = lerp(lerp(at[4], at[5], u), lerp(at[6], at[7], u), v);
+    0.982 * lerp(near, far, w)
+}
+
+
 /// Blender's Noise Texture "Fac" (fBM, lacunarity 2, normalized).
 fn fbm(p: V3, detail: f32, roughness: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { fbm_avx2(p, detail, roughness) };
+    }
+    fbm_by(p, detail, roughness, perlin)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn fbm_avx2(p: V3, detail: f32, roughness: f32) -> f32 {
+    fbm_by(p, detail, roughness, |q| perlin_avx2(q))
+}
+
+#[inline(always)]
+fn fbm_by(p: V3, detail: f32, roughness: f32, perlin: impl Fn(V3) -> f32) -> f32 {
     let (mut size, mut amp, mut most, mut sum) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
     let whole = detail.clamp(0.0, 15.0) as usize;
     for _ in 0..=whole {
@@ -815,7 +896,6 @@ struct Surf {
     n: V3,
     base: V3,
     emission: V3,
-    alpha: f32,
     rough: f32,
     metal: f32,
     specular: f32,
@@ -1032,13 +1112,12 @@ impl Scene<'_> {
         }
     }
 
-    fn surface(&self, hit: &Hit, o: V3, d: V3, dice: &mut Dice, work: &mut Vec<V3>) -> Surf {
+    /// The hit as a point of its material, with the geometric and the shading normal, both
+    /// toward the ray's side.
+    fn point_of(&self, hit: &Hit, o: V3, d: V3) -> (At<'_>, V3) {
         let face = &self.faces[hit.tri.tri as usize];
-        let m = self.materials[face.object as usize];
         let [b1, b2] = hit.b;
         let mix = |v: &[V3; 3]| add(add(scale(v[0], 1.0 - b1 - b2), scale(v[1], b1)), scale(v[2], b2));
-        let p = add(o, scale(d, hit.t));
-        let local = mix(&face.local);
         let mut flat = norm(cross(hit.tri.e1, hit.tri.e2));
         let mut n = norm(mix(&face.normal));
         if dot(flat, d) > 0.0 {
@@ -1047,12 +1126,31 @@ impl Scene<'_> {
         if dot(n, flat) < 0.0 {
             n = scale(n, -1.0);
         }
-        let at = At { local, world: p, normal: n, face };
+        (At { local: mix(&face.local), world: add(o, scale(d, hit.t)), normal: n, face }, flat)
+    }
+
+    /// Where a ray meets a surface and how much of it is there. Opaque materials are not
+    /// worked out for this; the others leave their nodes in `work`.
+    fn seen(&self, hit: &Hit, o: V3, d: V3, dice: &mut Dice, work: &mut Vec<V3>) -> (V3, f32) {
+        let m = self.materials[self.faces[hit.tri.tri as usize].object as usize];
+        let Some(alpha) = &m.alpha else { return (add(o, scale(d, hit.t)), 1.0) };
+        let (at, _) = self.point_of(hit, o, d);
         self.run(&m.nodes, at, None, dice, work);
+        (at.world, get(alpha, work)[0].clamp(0.0, 1.0))
+    }
+
+    /// The rest of what a ray has [`seen`](Self::seen), for a surface that is not looked through.
+    fn surface(&self, hit: &Hit, o: V3, d: V3, dice: &mut Dice, work: &mut Vec<V3>) -> Surf {
+        let (at, flat) = self.point_of(hit, o, d);
+        let (face, p) = (at.face, at.world);
+        let m = self.materials[face.object as usize];
+        let mut n = at.normal;
+        if m.alpha.is_none() {
+            self.run(&m.nodes, at, None, dice, work);
+        }
         let rough = get(&m.roughness, work)[0].clamp(0.0, 1.0);
         let base = get(&m.base, work);
         let emission = get(&m.emission, work);
-        let alpha = m.alpha.as_ref().map_or(1.0, |a| get(a, work)[0].clamp(0.0, 1.0));
         if let Some(bump) = &m.bump {
             let here = get(&bump.height, work)[0];
             n = self.bumped(bump, m, &self.bump_needs[face.object as usize], at, hit, n, here, dice, work);
@@ -1063,7 +1161,7 @@ impl Scene<'_> {
         if away < 0.02 {
             n = norm(add(n, scale(v, 0.02 - away)));
         }
-        Surf { p, flat, n, base, emission, alpha, catcher: self.pieces.get(face.piece as usize).is_some_and(|p| p.catcher), rough, metal: m.metallic, specular: m.specular, team: m.team }
+        Surf { p, flat, n, base, emission, catcher: self.pieces.get(face.piece as usize).is_some_and(|p| p.catcher), rough, metal: m.metallic, specular: m.specular, team: m.team }
     }
 
     /// Cycles' Bump node: tilt the normal by how the height changes over about a pixel.
@@ -1129,11 +1227,11 @@ impl Scene<'_> {
             if hit.tri.solid && m.alpha.is_none() {
                 return false;
             }
-            let s = self.surface(&hit, o, l, dice, work);
-            if hit.tri.solid && dice.one() < s.alpha {
+            let (p, alpha) = self.seen(&hit, o, l, dice, work);
+            if hit.tri.solid && dice.one() < alpha {
                 return false;
             }
-            o = add(s.p, scale(l, 1e-4));
+            o = add(p, scale(l, 1e-4));
         }
         false
     }
@@ -1149,11 +1247,11 @@ impl Scene<'_> {
                 let near = self.closest_of(o, d, |p| p.camera && !p.holdout).filter(|h| h.t < hit.t + 1e-3)?;
                 hit = near;
             }
-            let s = self.surface(&hit, o, d, dice, work);
-            if s.alpha >= 1.0 || dice.one() < s.alpha {
-                return Some(s);
+            let (p, alpha) = self.seen(&hit, o, d, dice, work);
+            if alpha >= 1.0 || dice.one() < alpha {
+                return Some(self.surface(&hit, o, d, dice, work));
             }
-            o = add(s.p, scale(d, 1e-4));
+            o = add(p, scale(d, 1e-4));
         }
         None
     }
@@ -1612,4 +1710,28 @@ pub fn run_file(path: &Path, threads: usize) -> Result<(), String> {
         *out = root.join(&*out).to_string_lossy().into_owned();
     }
     render(&job, threads).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod noise_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_wide_noise_is_the_plain_noise() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut dice = Dice(1);
+        for i in 0..20_000 {
+            // Cell corners too, where the gradients' signs show.
+            let p: V3 = std::array::from_fn(|_| {
+                let x = (dice.one() - 0.5) * 600.0;
+                if i % 7 == 0 { x.floor() } else { x }
+            });
+            // SAFETY: the CPU has AVX2.
+            let wide = unsafe { perlin_avx2(p) };
+            assert_eq!(wide.to_bits(), perlin(p).to_bits(), "at {p:?}");
+        }
+    }
 }
