@@ -420,6 +420,7 @@ class Vertex:
 
 class Polygon:
     def __init__(self, mesh, vertices, start):
+        self.index = len(mesh.polygons)
         self.mesh, self.vertices, self.use_smooth, self.material_index = mesh, vertices, False, 0
         self.loop_indices = range(start, start + len(vertices))
 
