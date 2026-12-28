@@ -33,7 +33,8 @@ It covers:
 
 An unknown node, math operation or modifier raises an error that names it. A setting the
 stand-in has never heard of is only stored, so compare a new kind of recipe with Blender once.
-`SCULTA_SPP=2` doubles the samples; `SCULTA_JOBS=dir` keeps the job files.
+`SCULTA_SPP=2` doubles the samples; `SCULTA_SPP=0.5` halves them in every pass (about 1.7 times
+faster, noise about as far off as another seed would be); `SCULTA_JOBS=dir` keeps the job files.
 
 ## The job file
 

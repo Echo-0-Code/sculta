@@ -9,7 +9,8 @@ It keeps the scene in Python. `bpy.ops.render.render` turns it into one `sculta 
 the picture, the team mask (materials named mask_on / mask_off) or the shadow (a shadow
 catcher plane in the scene). Anything it does not know raises, so nothing is silently dropped.
 
-SCULTA_SPP   multiplies the recipe's Cycles samples (default 1)
+SCULTA_SPP   multiplies the recipe's Cycles samples (default 1); 0.5 halves every
+             pass for a quicker render with a little more noise
 SCULTA_JOBS  keeps the job files in this folder, for looking at
 """
 import json
@@ -825,9 +826,10 @@ def _render(write_still=False):
     _view(job, s.render)
     mask = any(name in ('mask_on', 'mask_off') for name in job['materials'])
     target = os.path.abspath(s.render.filepath)
-    spp = max(1, int(s.cycles.samples * float(os.environ.get('SCULTA_SPP', '1'))))
+    factor = float(os.environ.get('SCULTA_SPP', '1'))
+    spp = max(1, int(s.cycles.samples * factor))
     if catching:
-        job.update(shadow=target, samples=spp, shadow_samples=max(32, spp))
+        job.update(shadow=target, samples=spp, shadow_samples=int(max(32, spp) * min(factor, 1)))
     elif mask:
         job.update(team=target, samples=max(16, spp))
     else:
