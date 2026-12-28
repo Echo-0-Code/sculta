@@ -17,10 +17,47 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 
 from mathutils import Euler, Matrix, Quaternion, Vector
+
+
+class BVHTree:
+    """`mathutils.bvhtree.BVHTree`, as far as recipes use it: which polygons of two
+    shapes cut through each other. The pip `mathutils` package leaves it out."""
+
+    def __init__(self, verts, polygons):
+        self.triangles = []
+        for i, f in enumerate(polygons):
+            for a, b in zip(f[1:], f[2:]):
+                t = (Vector(verts[f[0]]), Vector(verts[a]), Vector(verts[b]))
+                lo, hi = [min(p[k] for p in t) for k in range(3)], [max(p[k] for p in t) for k in range(3)]
+                self.triangles.append((lo[0], hi[0], lo, hi, t, i))
+        self.triangles.sort(key=lambda t: t[0])
+
+    @classmethod
+    def FromPolygons(cls, vertices, polygons, **_):
+        return cls(vertices, polygons)
+
+    def overlap(self, other):
+        from mathutils.geometry import intersect_ray_tri
+
+        def pierces(a, b):
+            return any((hit := intersect_ray_tri(*b, a[(k + 1) % 3] - a[k], a[k], True)) is not None
+                       and (hit - a[k]).length <= (a[(k + 1) % 3] - a[k]).length for k in range(3))
+        pairs = set()
+        for x0, x1, lo, hi, t, i in self.triangles:
+            for y0, _, lo2, hi2, u, j in other.triangles:
+                if y0 > x1:
+                    break
+                if all(lo[k] <= hi2[k] and lo2[k] <= hi[k] for k in range(3)) and (pierces(t, u) or pierces(u, t)):
+                    pairs.add((i, j))
+        return list(pairs)
+
+
+sys.modules.setdefault('mathutils.bvhtree', SimpleNamespace(BVHTree=BVHTree))
 
 
 class Bag:
