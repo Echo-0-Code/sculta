@@ -500,6 +500,19 @@ fn unwrap_with_config(
         }
     }
 
+    // Where three or more triangles meet at an edge, none of them are neighbours above. The triangles of
+    // one face still belong together: a face cut across two charts gets corners from both places.
+    for ts in flat.edge_tris.values().filter(|ts| ts.len() > 2) {
+        for (i, &a) in ts.iter().enumerate() {
+            for &b in &ts[i + 1..] {
+                if flat.tri_face[a] == flat.tri_face[b] {
+                    adj[a].push((b, 0.0));
+                    adj[b].push((a, 0.0));
+                }
+            }
+        }
+    }
+
     // Seed flood-fill from largest-area triangles first so major surfaces claim coherent charts
     let mut seed_order: Vec<usize> = (0..n).collect();
     seed_order.sort_by(|&a, &b| flat.areas[b].total_cmp(&flat.areas[a]));
