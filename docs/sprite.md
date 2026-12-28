@@ -23,7 +23,8 @@ It covers: meshes from `from_pydata`, ico spheres and planes, Bevel and Edge Spl
 parenting, one sun, a plain world, a tilted orthographic camera, Principled and Emission
 materials with Noise, Math, Vector Math, Separate XYZ, Color Ramp, Map Range, Mix and Bump
 nodes, camera and shadow visibility, and a shadow catcher. Anything else raises an error
-that names it. `SCULTA_SPP=2` doubles the samples; `SCULTA_JOBS=dir` keeps the job files.
+that names it. `SCULTA_SPP=2` doubles the samples; `SCULTA_SPP=0.5` halves them in every pass (about 1.7 times
+faster, noise about as far off as another seed would be); `SCULTA_JOBS=dir` keeps the job files.
 
 ## The job file
 
