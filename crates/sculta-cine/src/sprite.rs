@@ -409,7 +409,14 @@ fn math(f: &str, a: f32, b: f32) -> f32 {
                 a / b
             }
         }
-        "power" => a.abs().powf(b),
+        // As Blender: a negative number only has whole powers.
+        "power" => {
+            if a < 0.0 && b.fract() != 0.0 {
+                0.0
+            } else {
+                a.powf(b)
+            }
+        }
         "absolute" => a.abs(),
         "minimum" => a.min(b),
         "maximum" => a.max(b),
@@ -556,11 +563,12 @@ fn cofactor(m: &[f32; 16]) -> [V3; 3] {
 }
 
 /// The object's vertices and faces, bevelled by Sculta's kernel when asked for.
-/// A mesh the kernel will not bevel (open, or too thin) is drawn as it is.
-fn shape(o: &Object) -> (Vec<V3>, Vec<Vec<usize>>) {
+/// A mesh the kernel will not bevel (open, or too thin) is drawn as it is, which the flag says:
+/// its faces are the job's, in their order.
+fn shape(o: &Object) -> (Vec<V3>, Vec<Vec<usize>>, bool) {
     if let Some(r) = &o.remesh {
-        if let Some(out) = melted(o, r) {
-            return out;
+        if let Some((verts, faces)) = melted(o, r) {
+            return (verts, faces, false);
         }
     }
     if o.bevel > 0.0 {
@@ -579,10 +587,10 @@ fn shape(o: &Object) -> (Vec<V3>, Vec<Vec<usize>>) {
         if let Ok(out) = sculta_core::ops::bevel_edges(&mesh, &sharp, f64::from(o.bevel), 2, 1) {
             let verts = out.verts.iter().map(|v| [v.x as f32, v.y as f32, v.z as f32]).collect();
             let faces = out.faces.iter().map(|f| f.verts.to_vec()).collect();
-            return (verts, faces);
+            return (verts, faces, false);
         }
     }
-    (o.verts.clone(), o.faces.clone())
+    (o.verts.clone(), o.faces.clone(), true)
 }
 
 /// Voxel remesh and smooth, as Blender's Remesh and Smooth modifiers.
@@ -721,7 +729,7 @@ impl<'a> Scene<'a> {
             if o.faces.iter().any(|f| f.len() < 3 || f.iter().any(|&i| i >= o.verts.len())) {
                 return Err("a face needs three or more of the object's vertices".into());
             }
-            let (verts, mut polys) = shape(o);
+            let (verts, mut polys, as_given) = shape(o);
             orient(&verts, &mut polys);
             let world: Vec<V3> = verts.iter().map(|&v| point(&o.matrix, v)).collect();
             let cof = cofactor(&o.matrix);
@@ -748,9 +756,12 @@ impl<'a> Scene<'a> {
                 .enumerate()
                 .map(|(i, f)| (middle(&o.verts, f), used[o.face_slot.get(i).copied().unwrap_or(0).min(used.len() - 1)]))
                 .collect();
-            let of_face = |f: &[usize]| {
+            let of_face = |fi: usize, f: &[usize]| {
                 if used.len() == 1 {
                     return used[0];
+                }
+                if as_given {
+                    return before[fi].1;
                 }
                 let at = middle(&verts, f);
                 let far = |p: V3| dot(sub(p, at), sub(p, at));
@@ -762,7 +773,7 @@ impl<'a> Scene<'a> {
             pieces.push(Piece { location: [o.matrix[3], o.matrix[7], o.matrix[11]], rest, rest_normal: cofactor(&rest), camera: o.camera, catcher: o.catcher, holdout: o.holdout });
             for (fi, f) in polys.iter().enumerate() {
                 let own = norm(local_n[fi]);
-                let object = of_face(f);
+                let object = of_face(fi, f);
                 let corner = |v: usize| {
                     let n = if o.smooth {
                         on[v].iter().filter(|&&g| dot(norm(local_n[g]), own) >= limit - 1e-4).fold([0.0; 3], |s, &g| add(s, local_n[g]))

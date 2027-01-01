@@ -166,6 +166,12 @@ struct Place<'a> {
 
 /// Bake the textures of `parts`, whose lengths are in units of `metres`.
 pub fn bake(parts: &[Part], size: u32, metres: f64, zones: &ZoneMap) -> Result<(Textures, TextureReport), String> {
+    for (name, panels) in zones.iter().filter_map(|(name, zone)| Some((name, zone.panels?))) {
+        let Panels { width, height, groove, rivet, rivet_radius, band } = panels;
+        if [width, height, rivet, rivet_radius].iter().any(|v| *v <= 0.0) || groove < 0.0 || band < 0.0 {
+            return Err(format!("the panels of zone '{name}' need sizes over 0"));
+        }
+    }
     let triangles = triangles(parts, size, metres * MM, zones)?;
     let side = size as usize;
     let owners = owners(&triangles, side);
@@ -194,7 +200,10 @@ pub fn bake(parts: &[Part], size: u32, metres: f64, zones: &ZoneMap) -> Result<(
         *out = [x, y, occlusion, zone.level(wear / (FINE * FINE) as f64)];
     });
 
-    let report = report(size, &used, &data, |i| triangles[owners[i] as usize].zone);
+    let report = report(size, &used, &data, |i| {
+        let t = &triangles[owners[i] as usize];
+        (t.zone, t.row)
+    });
     let nearest = fill(&used, side);
     let data: Vec<u8> = nearest.iter().flat_map(|&i| data[i]).collect();
     let half = side / 2;
@@ -508,18 +517,21 @@ fn fill(used: &[usize], side: usize) -> Vec<usize> {
     out
 }
 
-fn report(size: u32, used: &[usize], data: &[[u8; 4]], zone: impl Fn(usize) -> usize) -> TextureReport {
-    let mut texels = [0_usize; ZONES.len()];
+fn report(size: u32, used: &[usize], data: &[[u8; 4]], zone: impl Fn(usize) -> (usize, usize)) -> TextureReport {
+    // By zone and row: materials of other names may use a zone with a row of their own.
+    let mut texels: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut wear: Vec<u8> = Vec::with_capacity(used.len());
     for &i in used {
-        texels[zone(i)] += 1;
+        *texels.entry(zone(i)).or_default() += 1;
         wear.push(data[i][3]);
     }
     wear.sort_unstable();
-    let zones = ZONES.iter().zip(texels).filter(|(_, n)| *n > 0);
     TextureReport {
         size,
-        zones: zones.map(|(z, n)| ZoneReport { zone: z.name.into(), row: z.row, share: n as f64 / used.len() as f64 }).collect(),
+        zones: texels
+            .into_iter()
+            .map(|((zone, row), n)| ZoneReport { zone: ZONES[zone].name.into(), row, share: n as f64 / used.len() as f64 })
+            .collect(),
         wear_percentiles: [1, 5, 50, 95, 99].map(|p| wear[(wear.len() - 1) * p / 100]),
     }
 }

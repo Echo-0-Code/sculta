@@ -189,11 +189,13 @@ class Node:
         inputs, outputs = NODES[kind]
         self.kind, self.inputs, self.outputs = kind, _sockets(self, inputs), _sockets(self, outputs)
         self.operation, self.data_type, self.interpolation_type, self.clamp = 'ADD', 'FLOAT', 'LINEAR', False
+        if kind == 'ShaderNodeMapRange':
+            self.clamp = True
         self.blend_type, self.use_clamp, self.attribute_name, self.offset, self.samples = 'MIX', False, '', .5, 16
         self.image = None
         self.bl_rna = Bag(properties={'operation': Bag(enum_items=MATH_OPS)})
         if kind == 'ShaderNodeValToRGB':
-            self.color_ramp = Bag(elements=[Bag(position=0.0, color=[0, 0, 0, 1]), Bag(position=1.0, color=[1, 1, 1, 1])])
+            self.color_ramp = Bag(interpolation='LINEAR', elements=[Bag(position=0.0, color=[0, 0, 0, 1]), Bag(position=1.0, color=[1, 1, 1, 1])])
 
 
 class Nodes(list):
@@ -324,9 +326,14 @@ def _compile(material):
         if kind == 'SeparateXYZ':
             return emit({'op': 'separate', 'a': value(i[0]), 'axis': 'XYZ'.index(out.name)})
         if kind == 'ValToRGB' and out.name == 'Color':
-            stops = [[e.position, list(e.color[:3])] for e in n.color_ramp.elements]
+            if n.color_ramp.interpolation != 'LINEAR':
+                raise NotImplementedError('Color Ramp interpolation %s is not supported' % n.color_ramp.interpolation)
+            # Blender keeps them in order of position.
+            stops = sorted(([e.position, list(e.color[:3])] for e in n.color_ramp.elements), key=lambda stop: stop[0])
             return emit({'op': 'ramp', 'a': value(i[0]), 'stops': stops})
         if kind == 'MapRange':
+            if not n.clamp or n.interpolation_type not in ('LINEAR', 'SMOOTHSTEP'):
+                raise NotImplementedError('Map Range is only supported clamped, and linear or smoothstep')
             return emit({'op': 'map_range', 'a': value(i['Value']), 'from': [value(i['From Min']), value(i['From Max'])],
                          'to': [value(i['To Min']), value(i['To Max'])], 'smooth': n.interpolation_type == 'SMOOTHSTEP'})
         if kind == 'Mix' and n.data_type == 'RGBA':
@@ -338,6 +345,11 @@ def _compile(material):
                 raise NotImplementedError('Mix blend %s is not supported' % n.blend_type)
             return emit({'op': 'mix', 'factor': value(i['Factor']), 'a': a, 'b': b})
         raise NotImplementedError('material node %s.%s is not supported' % (kind, out.name))
+
+    def glow(color, strength):
+        if color.links or strength.links:
+            return emit({'op': 'vector_math', 'f': 'multiply', 'a': value(color), 'b': value(strength)})
+        return [c * strength.default_value for c in color.default_value[:3]]
 
     tree = material.node_tree.nodes
     output = next((n for n in tree if n.kind == 'ShaderNodeOutputMaterial' and n.inputs[0].links), None)
@@ -351,14 +363,14 @@ def _compile(material):
         clear = value(fac)
         emitter = first.links[0].from_socket.node
     if emitter is not None and emitter.kind == 'ShaderNodeEmission':
-        out.update(base=[0, 0, 0], emission=value(emitter.inputs['Color']))
+        out.update(base=[0, 0, 0], emission=glow(emitter.inputs['Color'], emitter.inputs['Strength']))
     else:
         p = tree['Principled BSDF']
         out.update(base=value(p.inputs['Base Color']), roughness=value(p.inputs['Roughness']), metallic=value(p.inputs['Metallic']),
                    specular=value(p.inputs['Specular IOR Level']))
-        strength = p.inputs['Emission Strength'].default_value
-        if strength:
-            out['emission'] = [c * strength for c in p.inputs['Emission Color'].default_value[:3]]
+        strength = p.inputs['Emission Strength']
+        if strength.links or strength.default_value:
+            out['emission'] = glow(p.inputs['Emission Color'], strength)
         alpha = p.inputs['Alpha']
         if alpha.links or alpha.default_value < 1:
             out['alpha'] = value(alpha)
@@ -491,9 +503,13 @@ class Object(Props):
         object.__setattr__(self, key, value)
 
     @property
-    def matrix_world(self):
+    def matrix_basis(self):
         turn = self.rotation_quaternion if self.rotation_mode == 'QUATERNION' else self.rotation_euler
-        own = Matrix.LocRotScale(self.location, turn, self.scale)
+        return Matrix.LocRotScale(self.location, turn, self.scale)
+
+    @property
+    def matrix_world(self):
+        own = self.matrix_basis
         return self.parent.matrix_world @ self.matrix_parent_inverse @ own if self.parent else own
 
     @matrix_world.setter
@@ -705,23 +721,34 @@ def _transform_apply(location=True, rotation=True, scale=True):
         raise NotImplementedError('transform_apply applies all of location, rotation and scale')
     for ob in context.scene.objects:
         if ob.__dict__.get('selected') and ob.type == 'MESH':
-            m = ob.matrix_world
+            m = ob.matrix_basis                                   # what a parent does to it stays
             for v in ob.data.vertices:
                 v.co = m @ v.co
             ob.location, ob.rotation_euler, ob.scale = (0, 0, 0), (0, 0, 0), (1, 1, 1)
+            ob.rotation_quaternion = Quaternion()
 
 
 def _join():
     into = context.view_layer.objects.active
     verts = [v.co.copy() for v in into.data.vertices]
     faces = [list(p.vertices) for p in into.data.polygons]
+    slots = into.data.materials
+    looks = [(p.use_smooth, p.material_index) for p in into.data.polygons]
     back = into.matrix_world.inverted()
     for ob in [o for o in context.scene.objects if o.__dict__.get('selected') and o is not into and o.type == 'MESH']:
         start, m = len(verts), back @ ob.matrix_world
         verts += [m @ v.co for v in ob.data.vertices]
         faces += [[start + v for v in p.vertices] for p in ob.data.polygons]
+        places = []                                               # its material slots among those of the joined mesh
+        for material in ob.data.materials:
+            if not any(material is other for other in slots):
+                slots.append(material)
+            places.append(next(i for i, other in enumerate(slots) if other is material))
+        looks += [(p.use_smooth, places[p.material_index] if p.material_index < len(places) else 0) for p in ob.data.polygons]
         data.objects.remove(ob)
     into.data.from_pydata(verts, [], faces)
+    for p, (smooth, slot) in zip(into.data.polygons, looks):
+        p.use_smooth, p.material_index = smooth, slot
 
 
 def _add(verts, faces, location):
@@ -739,8 +766,10 @@ def _job():
     cam, lens = s.camera, s.camera.data
     if lens.type != 'ORTHO' or cam.rotation_euler.y or cam.rotation_euler.z:
         raise NotImplementedError('only an orthographic camera tilted about X is supported')
-    ppu = (w if lens.sensor_fit != 'VERTICAL' else h) / lens.ortho_scale
     aspect = s.render.pixel_aspect_x / s.render.pixel_aspect_y
+    # As Blender: the scale spans the width or the height, AUTO the longer of the two as shown.
+    across = lens.sensor_fit == 'HORIZONTAL' or lens.sensor_fit == 'AUTO' and w * aspect >= h
+    ppu = (w if across else h / aspect) / lens.ortho_scale
     seen = cam.matrix_world.inverted() @ Vector((0, 0, 0))
     lamps = [o for o in s.objects if o.type == 'LIGHT']
     if len(lamps) != 1 or lamps[0].data.type != 'SUN':
@@ -748,6 +777,8 @@ def _job():
     sun = lamps[0]
     toward = sun.matrix_world.to_3x3() @ Vector((0, 0, -1))
     sky = s.world.node_tree.nodes['Background']
+    if sky.inputs[0].links or sky.inputs[1].links:
+        raise NotImplementedError('only a plain world is supported')
     return dict(
         width=w, height=h,
         camera=dict(px_per_unit=ppu, elevation=90 - math.degrees(cam.rotation_euler.x), pixel_aspect=aspect,
@@ -784,8 +815,8 @@ def _view(job, r):
 def _render(write_still=False):
     s = context.scene
     job = _job()
-    catching = any(o.is_shadow_catcher for o in s.objects)
     catchers = [o for o in s.objects if o.type == 'MESH' and o.is_shadow_catcher and not o.hide_render]
+    catching = bool(catchers)
     # A lone wide plane under everything is the renderer's own ground; other catchers go along as objects.
     ground = all(o.data.__dict__.get('wide_plane') for o in catchers)
     meshes = [o for o in s.objects if o.type == 'MESH' and not o.hide_render and o.data.polygons
@@ -829,7 +860,7 @@ def _render(write_still=False):
     factor = float(os.environ.get('SCULTA_SPP', '1'))
     spp = max(1, int(s.cycles.samples * factor))
     if catching:
-        job.update(shadow=target, samples=spp, shadow_samples=int(max(32, spp) * min(factor, 1)))
+        job.update(shadow=target, samples=spp, shadow_samples=int(max(32, s.cycles.samples * factor) if factor > 1 else max(32, s.cycles.samples) * factor))
     elif mask:
         job.update(team=target, samples=max(16, spp))
     else:

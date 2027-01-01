@@ -7,3 +7,5 @@ See [docs/sprite.md](../../docs/sprite.md).
 pip install mathutils numpy pillow
 PYTHONPATH=tools/sprite-bpy SCULTA=target/release/sculta python3 recipe.py
 ```
+
+Tests: `python3 tools/sprite-bpy/test_bpy.py`.
