@@ -257,7 +257,14 @@ pub fn export(scene: &Scene, skeleton: &Skeleton, options: &Options) -> Result<E
     if !images.textures.is_empty() {
         file["images"] = json!(images.images);
         file["textures"] = json!(images.textures);
-        file["samplers"] = json.get("samplers").cloned().unwrap_or_else(|| json!([]));
+        // An empty list is not allowed.
+        if let Some(samplers) = json.get("samplers") {
+            file["samplers"] = samplers.clone();
+        }
+    }
+    let extensions = images.extensions(&json, &materials);
+    if !extensions.is_empty() {
+        file["extensionsUsed"] = json!(extensions);
     }
     if !skins.is_empty() {
         file["skins"] = json!(skins);
@@ -447,6 +454,21 @@ impl Images {
         };
         self.follow(&mut out, json, bin, writer);
         out
+    }
+
+    /// The glTF extensions of the rigged model that `materials` use; viewers skip those not listed.
+    fn extensions(&self, json: &Value, materials: &[Value]) -> Vec<String> {
+        fn uses(v: &Value, name: &str) -> bool {
+            match v {
+                Value::Object(fields) => {
+                    fields.get("extensions").is_some_and(|e| !e[name].is_null()) || fields.values().any(|v| uses(v, name))
+                }
+                Value::Array(all) => all.iter().any(|v| uses(v, name)),
+                _ => false,
+            }
+        }
+        let all = json["extensionsUsed"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        all.filter(|name| materials.iter().chain(&self.textures).any(|v| uses(v, name))).map(String::from).collect()
     }
 
     /// Point every texture reference below `v` at its copy.

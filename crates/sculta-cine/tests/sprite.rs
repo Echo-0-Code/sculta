@@ -128,3 +128,24 @@ fn an_unknown_math_operation_is_refused() {
     assert!(render(&job, 1).is_err_and(|e| e.contains("modulo")));
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// Two faces with their middles in one place: each keeps its own material.
+#[test]
+fn faces_keep_the_slot_they_were_given() {
+    let dir = folder("slots");
+    let flat = |name: &str, slots: [usize; 2]| {
+        let extra = serde_json::json!({
+            "materials": {"no": {"base": 0.5}, "yes": {"base": 0.5, "team": true}},
+            "objects": [{"material": "no", "slots": ["yes"], "face_slot": slots,
+                "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+                "verts": [[-0.2, -0.2, 0], [0.2, -0.2, 0], [0.2, 0.2, 0], [-0.2, 0.2, 0],
+                          [-0.6, -0.6, 0], [0.6, -0.6, 0], [0.6, 0.6, 0], [-0.6, 0.6, 0]],
+                "faces": [[0, 1, 2, 3], [4, 5, 6, 7]]}],
+            "team": dir.join(name)});
+        render(&job(&dir, extra), 2).unwrap();
+        image::open(dir.join(name)).unwrap().to_rgba8()
+    };
+    let bright = |img: &image::RgbaImage| img.pixels().filter(|p| p.0[3] > 200 && p.0[0] > 200).count();
+    let (small, large) = (flat("small.png", [1, 0]), flat("large.png", [0, 1]));
+    assert!(bright(&large) > bright(&small), "{} {}", bright(&large), bright(&small));
+}

@@ -112,12 +112,15 @@ impl Tree {
 
 /// Whether the ray meets the box before `far`.
 fn enters(b: &Aabb, start: Vec3, inverse: Vec3, far: f64) -> bool {
-    let (x0, x1) = ((b.min.x - start.x) * inverse.x, (b.max.x - start.x) * inverse.x);
-    let (y0, y1) = ((b.min.y - start.y) * inverse.y, (b.max.y - start.y) * inverse.y);
-    let (z0, z1) = ((b.min.z - start.z) * inverse.z, (b.max.z - start.z) * inverse.z);
-    let enter = x0.min(x1).max(y0.min(y1)).max(z0.min(z1)).max(0.0);
-    let leave = x0.max(x1).min(y0.max(y1)).min(z0.max(z1)).min(far);
-    enter <= leave
+    let slab = |lo: f64, hi: f64, start: f64, inverse: f64| {
+        let (a, b) = ((lo - start) * inverse, (hi - start) * inverse);
+        // A ray that runs in a side of the box gives 0 * infinity, which is not a number: it is inside there.
+        if a.is_nan() || b.is_nan() { (f64::NEG_INFINITY, f64::INFINITY) } else { (a.min(b), a.max(b)) }
+    };
+    let (x0, x1) = slab(b.min.x, b.max.x, start.x, inverse.x);
+    let (y0, y1) = slab(b.min.y, b.max.y, start.y, inverse.y);
+    let (z0, z1) = slab(b.min.z, b.max.z, start.z, inverse.z);
+    x0.max(y0).max(z0).max(0.0) <= x1.min(y1).min(z1).min(far)
 }
 
 impl Facet {
@@ -258,5 +261,29 @@ mod tests {
             2.0
         });
         assert_eq!(count, 5000);
+    }
+
+    /// Many small squares side by side: rays straight down between them run in the sides of boxes.
+    #[test]
+    fn a_ray_in_the_side_of_a_box_still_hits() {
+        let mut triangles = Vec::new();
+        for i in 0..16 {
+            for j in 0..16 {
+                let at = |x: i32, y: i32| Vec3::new(f64::from(i + x), f64::from(j + y), 0.0);
+                triangles.push([at(0, 0), at(1, 0), at(1, 1)]);
+                triangles.push([at(0, 0), at(1, 1), at(0, 1)]);
+            }
+        }
+        let tree = Tree::new(triangles.into_iter().enumerate());
+        for i in 0..=32 {
+            for j in 0..=32 {
+                let mut hit = false;
+                tree.hits(Vec3::new(f64::from(i) * 0.5, f64::from(j) * 0.5, 5.0), Vec3::new(0.0, 0.0, -1.0), f64::INFINITY, |t, _| {
+                    hit = true;
+                    t
+                });
+                assert!(hit, "{i} {j}");
+            }
+        }
     }
 }

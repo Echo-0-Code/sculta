@@ -93,7 +93,9 @@ impl Source {
             let start = if cubic { (key * 3 + group) * width } else { key * width };
             std::array::from_fn(|i| if i < width { self.values.get(start + i).copied().unwrap_or(0.0) } else { 0.0 })
         };
-        let next = self.times.partition_point(|t| *t <= time);
+        // Samples lie on whole milliseconds, and a jump must not fall behind the one its key is rounded to.
+        let early = if self.curve == "STEP" { 0.000_49 } else { 0.0 };
+        let next = self.times.partition_point(|t| *t <= time + early);
         if next == 0 || next == self.times.len() || self.curve == "STEP" {
             return get(next.saturating_sub(1), 1);
         }
@@ -301,4 +303,26 @@ fn row(ms: u32, [x, y, z, w]: [f64; 4], path: Path) -> Vec<f64> {
 pub fn seconds(ms: u32) -> f64 {
     let plain = f64::from(ms) / 1000.0;
     if (plain as f32 * 1000.0) as u32 >= ms { plain } else { plain + 0.0002 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0.1 s is a little over 100 ms in the file's 32 bits, and a third of a second is no whole millisecond.
+    #[test]
+    fn a_jump_lands_on_the_sample_of_its_key() {
+        for key in [f64::from(0.1_f32), f64::from(1.0_f32 / 3.0), f64::from(0.7_f32)] {
+            let source = Source {
+                bone: 0,
+                path: Path::Translation,
+                curve: "STEP".into(),
+                times: vec![0.0, key, 1.0],
+                values: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            };
+            let ms = (key * 1000.0).round();
+            assert_eq!(source.at((ms - 1.0) / 1000.0)[0], 0.0, "{key}");
+            assert_eq!(source.at(ms / 1000.0)[0], 1.0, "{key}");
+        }
+    }
 }
